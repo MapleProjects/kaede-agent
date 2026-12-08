@@ -1,0 +1,13 @@
+//! Streaming OpenAI-compatible & CheaperInference LLM client with vision,
+//! reasoning_content support, and prefix-cache telemetry.
+
+pub mod client;
+pub mod types;
+pub mod vision;
+
+pub use client::{LlmClient, StreamObserver};
+pub use types::{
+    ApiToolCall, ApiToolFunction, ChatMessage, CompletionRequest, CompletionResult, ContentPart,
+    MessageContent, ToolDefinition,
+};
+pub use vision::encode_image_attachment;

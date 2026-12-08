@@ -1,0 +1,11 @@
+/target/
+**/*.rs.bk
+*.db
+*.db-shm
+*.db-wal
+*.env
+.env.*
+config.toml
+bridges/whatsapp/kaede-wa-bridge
+bridges/whatsapp/*.db
+.DS_Store

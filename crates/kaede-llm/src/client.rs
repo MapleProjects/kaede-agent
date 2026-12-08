@@ -1,0 +1,344 @@
+use crate::types::{ChatMessage, CompletionRequest, CompletionResult, ToolDefinition};
+use anyhow::{Context, bail};
+use futures::StreamExt;
+use kaede_core::config::ProviderConfig;
+use kaede_core::protocol::{ToolCallRecord, UsageMetrics};
+use reqwest::Client;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+/// Streaming deltas emitted while an LLM completion is in flight.
+#[derive(Debug, Clone)]
+pub enum StreamObserver {
+    Reasoning(String),
+    Text(String),
+}
+
+#[derive(Clone)]
+pub struct LlmClient {
+    client: Client,
+    endpoints: Vec<EndpointSpec>,
+    timeout: Duration,
+}
+
+#[derive(Clone)]
+struct EndpointSpec {
+    name: String,
+    base_url: String,
+    api_key: String,
+    default_model: String,
+}
+
+impl LlmClient {
+    pub fn new(
+        cfg: &ProviderConfig,
+        primary_key: String,
+        fallback_keys: Vec<String>,
+    ) -> anyhow::Result<Self> {
+        let timeout = Duration::from_secs(cfg.timeout_secs.max(15));
+        let client = Client::builder()
+            .timeout(timeout)
+            .build()
+            .context("failed to initialize HTTP client for LLM")?;
+
+        let mut endpoints = vec![EndpointSpec {
+            name: cfg.name.clone(),
+            base_url: cfg.base_url.trim_end_matches('/').to_string(),
+            api_key: primary_key,
+            default_model: cfg.model.clone(),
+        }];
+
+        for (idx, fb) in cfg.fallbacks.iter().enumerate() {
+            if fb.base_url.trim().is_empty() || fb.model.trim().is_empty() {
+                continue;
+            }
+            let key = fallback_keys.get(idx).cloned().unwrap_or_default();
+            endpoints.push(EndpointSpec {
+                name: fb.name.clone(),
+                base_url: fb.base_url.trim_end_matches('/').to_string(),
+                api_key: key,
+                default_model: fb.model.clone(),
+            });
+        }
+
+        Ok(Self {
+            client,
+            endpoints,
+            timeout,
+        })
+    }
+
+    pub fn primary_model(&self) -> &str {
+        &self.endpoints[0].default_model
+    }
+
+    /// Stream chat completions, falling back cleanly on transient upstream failures.
+    pub async fn stream_chat(
+        &self,
+        req: &CompletionRequest,
+        observer: Option<mpsc::UnboundedSender<StreamObserver>>,
+    ) -> anyhow::Result<CompletionResult> {
+        let mut last_err = None;
+        for (ep_idx, ep) in self.endpoints.iter().enumerate() {
+            let model = if ep_idx == 0 && !req.model.trim().is_empty() {
+                req.model.as_str()
+            } else {
+                ep.default_model.as_str()
+            };
+
+            for attempt in 0..3u32 {
+                match self
+                    .stream_once(ep, model, req, observer.as_ref())
+                    .await
+                {
+                    Ok(res) => return Ok(res),
+                    Err(err) => {
+                        tracing::warn!(
+                            provider = %ep.name,
+                            attempt = attempt + 1,
+                            error = %err,
+                            "LLM request attempt failed"
+                        );
+                        last_err = Some(err);
+                        if attempt < 2 {
+                            tokio::time::sleep(Duration::from_millis(400 * (attempt as u64 + 1))).await;
+                        }
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("all LLM providers failed")))
+    }
+
+    /// Convenience non-streaming/silent call (used by compaction and background memory extraction).
+    pub async fn complete_text(
+        &self,
+        model: &str,
+        messages: Vec<ChatMessage>,
+        temperature: f32,
+        max_tokens: u32,
+    ) -> anyhow::Result<CompletionResult> {
+        let req = CompletionRequest {
+            model: model.to_string(),
+            messages,
+            tools: Vec::new(),
+            temperature,
+            max_tokens,
+        };
+        self.stream_chat(&req, None).await
+    }
+
+    async fn stream_once(
+        &self,
+        ep: &EndpointSpec,
+        model: &str,
+        req: &CompletionRequest,
+        observer: Option<&mpsc::UnboundedSender<StreamObserver>>,
+    ) -> anyhow::Result<CompletionResult> {
+        let url = format!("{}/chat/completions", ep.base_url);
+        let payload = build_payload(model, &req.messages, &req.tools, req.temperature, req.max_tokens);
+
+        let mut builder = self
+            .client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("User-Agent", "kaede-agent/0.1")
+            .timeout(self.timeout)
+            .json(&payload);
+        if !ep.api_key.is_empty() {
+            builder = builder.bearer_auth(&ep.api_key);
+        }
+
+        let resp = builder.send().await.context("LLM HTTP send failed")?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            bail!("provider {} returned {status}: {text}", ep.name);
+        }
+
+        let mut stream = resp.bytes_stream();
+        let mut buffer = String::new();
+        let mut result = CompletionResult::default();
+        let mut tool_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+
+        while let Some(chunk_res) = stream.next().await {
+            let bytes = chunk_res.context("stream chunk error")?;
+            let chunk = String::from_utf8_lossy(&bytes);
+            buffer.push_str(&chunk);
+
+            while let Some(newline_pos) = buffer.find('\n') {
+                let line = buffer[..newline_pos].trim().to_string();
+                buffer.drain(..=newline_pos);
+                if line.is_empty() || line.starts_with(':') {
+                    continue;
+                }
+                let Some(data) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                if data == "[DONE]" {
+                    break;
+                }
+                if let Ok(val) = serde_json::from_str::<Value>(data) {
+                    apply_sse_frame(&val, &mut result, &mut tool_acc, observer);
+                }
+            }
+        }
+
+        result.tool_calls = tool_acc
+            .into_values()
+            .filter(|(_, name, _)| !name.is_empty())
+            .map(|(id, name, arguments)| ToolCallRecord {
+                id: if id.is_empty() {
+                    format!("call_{}", result.content.len())
+                } else {
+                    id
+                },
+                name,
+                arguments: if arguments.trim().is_empty() {
+                    "{}".to_string()
+                } else {
+                    arguments
+                },
+            })
+            .collect();
+
+        Ok(result)
+    }
+}
+
+pub fn build_payload(
+    model: &str,
+    messages: &[ChatMessage],
+    tools: &[ToolDefinition],
+    temperature: f32,
+    max_tokens: u32,
+) -> Value {
+    let mut body = json!({
+        "model": model,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "stream": true,
+        "stream_options": { "include_usage": true }
+    });
+    if !tools.is_empty() {
+        body["tools"] = json!(tools);
+        body["tool_choice"] = json!("auto");
+    }
+    body
+}
+
+fn apply_sse_frame(
+    val: &Value,
+    result: &mut CompletionResult,
+    tool_acc: &mut BTreeMap<usize, (String, String, String)>,
+    observer: Option<&mpsc::UnboundedSender<StreamObserver>>,
+) {
+    if let Some(usage) = val.get("usage").filter(|u| u.is_object()) {
+        let prompt_toks = usage.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let completion_toks = usage
+            .get("completion_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let cache_read = usage
+            .get("prompt_tokens_details")
+            .and_then(|d| d.get("cached_tokens"))
+            .and_then(|v| v.as_u64())
+            .or_else(|| usage.get("cache_read_input_tokens").and_then(|v| v.as_u64()))
+            .unwrap_or(0);
+        let cache_write = usage
+            .get("cache_creation_input_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let reasoning_toks = usage
+            .get("completion_tokens_details")
+            .and_then(|d| d.get("reasoning_tokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+
+        result.usage = UsageMetrics {
+            input_tokens: prompt_toks.saturating_sub(cache_read),
+            output_tokens: completion_toks,
+            cache_read_tokens: cache_read,
+            cache_write_tokens: cache_write,
+            reasoning_tokens: reasoning_toks,
+        };
+    }
+
+    let Some(choice) = val.get("choices").and_then(|c| c.as_array()).and_then(|a| a.first()) else {
+        return;
+    };
+    if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str()) {
+        result.finish_reason = fr.to_string();
+    }
+    let Some(delta) = choice.get("delta") else {
+        return;
+    };
+
+    if let Some(rc) = delta.get("reasoning_content").and_then(|v| v.as_str())
+        && !rc.is_empty()
+    {
+        result.reasoning.push_str(rc);
+        if let Some(tx) = observer {
+            let _ = tx.send(StreamObserver::Reasoning(rc.to_string()));
+        }
+    }
+
+    if let Some(txt) = delta.get("content").and_then(|v| v.as_str())
+        && !txt.is_empty()
+    {
+        result.content.push_str(txt);
+        if let Some(tx) = observer {
+            let _ = tx.send(StreamObserver::Text(txt.to_string()));
+        }
+    }
+
+    if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+        for tc in tcs {
+            let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let entry = tool_acc.entry(idx).or_default();
+            if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
+                entry.0.push_str(id);
+            }
+            if let Some(func) = tc.get("function") {
+                if let Some(name) = func.get("name").and_then(|v| v.as_str()) {
+                    entry.1.push_str(name);
+                }
+                if let Some(args) = func.get("arguments").and_then(|v| v.as_str()) {
+                    entry.2.push_str(args);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sse_assembler_collects_reasoning_text_tool_calls_and_cache_usage() {
+        let mut res = CompletionResult::default();
+        let mut acc = BTreeMap::new();
+        let frames = [
+            json!({"choices":[{"delta":{"reasoning_content":"Think "}}]}),
+            json!({"choices":[{"delta":{"content":"Hi"}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read_file","arguments":"{\"path\":"}}]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a.rs\"}"}}]},"finish_reason":"tool_calls"}]}),
+            json!({"usage":{"prompt_tokens":1000,"completion_tokens":50,"prompt_tokens_details":{"cached_tokens":950},"completion_tokens_details":{"reasoning_tokens":20}}}),
+        ];
+        for f in frames {
+            apply_sse_frame(&f, &mut res, &mut acc, None);
+        }
+        assert_eq!(res.reasoning, "Think ");
+        assert_eq!(res.content, "Hi");
+        assert_eq!(res.usage.cache_read_tokens, 950);
+        assert_eq!(res.usage.input_tokens, 50);
+        assert_eq!(res.usage.reasoning_tokens, 20);
+        assert_eq!(acc.get(&0).unwrap().1, "read_file");
+        assert_eq!(acc.get(&0).unwrap().2, "{\"path\":\"a.rs\"}");
+    }
+}

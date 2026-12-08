@@ -1,0 +1,21 @@
+[package]
+name = "kaede-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+ignore.workspace = true
+kaede-core = { path = "../kaede-core" }
+kaede-llm = { path = "../kaede-llm" }
+kaede-memory = { path = "../kaede-memory" }
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true

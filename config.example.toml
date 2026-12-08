@@ -1,0 +1,100 @@
+# Kaede Agent configuration (~/.config/kaede-agent/config.toml)
+# Secrets can be provided directly or via environment variables / ~/.config/kaede-agent/.env
+
+[daemon]
+bind = "127.0.0.1:7460"
+# unix_socket defaults to ~/.local/share/kaede-agent/kaede.sock
+auth_token = ""
+max_turns = 200
+max_concurrent_subagents = 6
+
+[provider]
+name = "cheaperinference"
+base_url = "https://api.cheaperinference.com/v1"
+api_key_env = "KAEDE_LLM_API_KEY"
+model = "deepseek-v4.1-flash-1017"
+# Leave empty if the main model already supports vision
+vision_model = ""
+temperature = 0.2
+max_tokens = 8192
+timeout_secs = 180
+supports_vision = true
+supports_reasoning = true
+
+# Optional fallback providers used on upstream 429/5xx failures
+# [[provider.fallbacks]]
+# name = "openrouter"
+# base_url = "https://openrouter.ai/api/v1"
+# api_key_env = "OPENROUTER_API_KEY"
+# model = "deepseek/deepseek-chat"
+
+[prompt]
+# Keep system prompt compact and immutable across turns to preserve provider prefix caching
+system_prompt = """
+You are Kaede, a fast technical AI assistant and coding agent.
+Be direct, concise, and factual. Match the user's language; keep technical terms in English.
+When working on a codebase, inspect architecture and symbol callers before editing files.
+Use built-in memory tools (`memory_recall`, `memory_write`, `memory_update`, `memory_delete`) for durable facts, procedures, decisions, and fixes.
+Never fabricate tool output, file paths, or command results.
+"""
+compact_threshold_ratio = 0.85
+keep_recent_messages = 16
+max_tool_output_bytes = 12000
+vision_max_dim = 1568
+
+[memory]
+enabled = true
+# "qdrant" (recommended for production) or "embedded" (zero-dependency local SQLite vector fallback)
+backend = "qdrant"
+qdrant_url = "http://localhost:6333"
+qdrant_api_key_env = "KAEDE_BACKEND_API_KEY"
+collection = "kaede-memory"
+# "http" (calls /embed on a shared daemon like 127.0.0.1:7451), "openai" (/v1/embeddings), or "lexical" (offline zero-model fallback)
+embed_provider = "http"
+embed_url = "http://127.0.0.1:7451/embed"
+invalidate_url = "http://127.0.0.1:7451/invalidate"
+embed_model = "jinaai/jina-embeddings-v2-base-es"
+embed_dim = 768
+preflight_enabled = true
+preflight_max_chars = 1800
+preflight_limit = 4
+auto_learn = true
+# Optional cheaper model for async post-turn extraction (empty = use main provider model)
+learn_model = ""
+
+[channels.telegram]
+enabled = false
+bot_token_env = "TELEGRAM_BOT_TOKEN"
+# Restrict access to explicit numeric Telegram user/chat IDs
+allowed_users = []
+allowed_chats = []
+home_chat_id = ""
+default_session = "main"
+stream_edit_ms = 800
+
+[channels.whatsapp]
+enabled = false
+# Path to Go whatsmeow bridge binary (kaede-wa-bridge)
+bridge_bin = "kaede-wa-bridge"
+# Restrict access to explicit WhatsApp JIDs or phone numbers (e.g. "593999999999@s.whatsapp.net")
+allowed_jids = []
+home_jid = ""
+default_session = "main"
+
+[tools]
+shell_timeout_secs = 300
+obscura_bin = "obscura"
+
+# Optional external MCP servers (stdio JSON-RPC 2.0)
+# Set deferred = true for heavy schemas so they load on demand via tool_search/tool_call
+# [mcp.servers.codebase-memory-mcp]
+# command = "codebase-memory-mcp"
+# args = ["serve"]
+# deferred = false
+# timeout_secs = 120
+#
+# [mcp.servers.chrome-devtools-mcp]
+# command = "npx"
+# args = ["-y", "chrome-devtools-mcp@latest", "--browserUrl", "http://127.0.0.1:9222"]
+# deferred = true
+# timeout_secs = 120

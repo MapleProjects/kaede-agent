@@ -1,0 +1,203 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+pub const DENSE_VECTOR: &str = "dense";
+pub const DEFAULT_DENSE_SIZE: usize = 768;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MemoryKind {
+    Fact,
+    Preference,
+    Profile,
+    Decision,
+    Problem,
+    Procedure,
+    Trace,
+    Doc,
+    Edge,
+}
+
+impl MemoryKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Fact => "fact",
+            Self::Preference => "preference",
+            Self::Profile => "profile",
+            Self::Decision => "decision",
+            Self::Problem => "problem",
+            Self::Procedure => "procedure",
+            Self::Trace => "trace",
+            Self::Doc => "doc",
+            Self::Edge => "edge",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_lowercase().as_str() {
+            "preference" => Self::Preference,
+            "profile" => Self::Profile,
+            "decision" => Self::Decision,
+            "problem" => Self::Problem,
+            "procedure" => Self::Procedure,
+            "trace" => Self::Trace,
+            "doc" => Self::Doc,
+            "edge" => Self::Edge,
+            _ => Self::Fact,
+        }
+    }
+
+    pub fn is_complement(&self) -> bool {
+        matches!(self, Self::Procedure)
+    }
+
+    pub fn is_status(&self) -> bool {
+        matches!(
+            self,
+            Self::Fact | Self::Problem | Self::Trace | Self::Decision
+        )
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecallRequest {
+    pub query: Option<String>,
+    pub ids: Option<Vec<String>>,
+    pub kinds: Option<Vec<String>>,
+    pub scope: Option<String>,
+    pub project: Option<String>,
+    pub limit: usize,
+    pub max_chars: usize,
+    pub walk_depth: usize,
+    pub include_superseded: bool,
+}
+
+impl Default for RecallRequest {
+    fn default() -> Self {
+        Self {
+            query: None,
+            ids: None,
+            kinds: None,
+            scope: None,
+            project: None,
+            limit: 5,
+            max_chars: 3000,
+            walk_depth: 0,
+            include_superseded: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecallHit {
+    pub id: String,
+    pub kind: String,
+    pub score: f32,
+    pub base: f32,
+    pub text: String,
+    pub summary: String,
+    pub entities: Vec<String>,
+    pub payload: serde_json::Map<String, serde_json::Value>,
+    pub via: String,
+}
+
+impl RecallHit {
+    pub fn trigger(&self, limit: usize) -> String {
+        let base = if self.summary.trim().is_empty() {
+            self.text.as_str()
+        } else {
+            self.summary.as_str()
+        };
+        let flat = base.replace('\n', " ");
+        let trimmed = flat.trim();
+        let chars: Vec<char> = trimmed.chars().collect();
+        if chars.len() > limit {
+            let mut s: String = chars[..limit.saturating_sub(1)].iter().collect();
+            s = s.trim_end().to_string();
+            s.push('…');
+            s
+        } else {
+            trimmed.to_string()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WriteRequest {
+    pub kind: String,
+    pub text: String,
+    pub summary: Option<String>,
+    pub scope: String,
+    pub project: Option<String>,
+    pub tags: Vec<String>,
+    pub entities: Vec<String>,
+    pub links: Vec<String>,
+    pub supersedes_id: Option<String>,
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WriteResult {
+    pub id: String,
+    pub kind: String,
+    pub duplicate: bool,
+    pub superseded: Option<String>,
+    pub entities: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateRequest {
+    pub point_id: String,
+    pub text: Option<String>,
+    pub summary: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub entities: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteRequest {
+    pub point_id: Option<String>,
+    pub query: Option<String>,
+    pub limit: usize,
+    pub score_threshold: Option<f32>,
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteHit {
+    pub id: String,
+    pub score: Option<f32>,
+    pub kind: String,
+    pub preview: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryStats {
+    pub backend: String,
+    pub collection: String,
+    pub total_points: usize,
+    pub entities_count: usize,
+    pub cache_entries: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackendPoint {
+    pub id: String,
+    pub score: f32,
+    pub payload: serde_json::Map<String, serde_json::Value>,
+    pub vector: Option<Vec<f32>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BackendFilter {
+    pub kinds: Vec<String>,
+    pub scope: Option<String>,
+    pub project: Option<String>,
+    pub project_is_empty: bool,
+    pub status: Option<String>,
+    pub entities: Vec<String>,
+    pub must_not_superseded: bool,
+    pub must_not_deprecated: bool,
+    pub text_should_any: Vec<String>,
+    pub extra: HashMap<String, serde_json::Value>,
+}

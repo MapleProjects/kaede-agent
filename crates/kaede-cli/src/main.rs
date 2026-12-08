@@ -1,0 +1,458 @@
+mod tui;
+
+use anyhow::{Context, bail};
+use clap::{Parser, Subcommand};
+use kaede_agentd::{DaemonApp, run_daemon};
+use kaede_core::config::AgentConfig;
+use kaede_core::paths::KaedePaths;
+use kaede_core::protocol::{ChannelKind, ClientFrame, ImageAttachment, ServerEvent};
+use kaede_memory::{DeleteRequest, KaedeMemory, RecallRequest, WriteRequest};
+use std::path::PathBuf;
+use std::process::Command;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tracing_subscriber::EnvFilter;
+
+#[derive(Parser)]
+#[command(name = "kaede", version, about = "Kaede Agent CLI, TUI, and daemon")]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Attach interactive TUI to a shared session (default: main)
+    Attach {
+        #[arg(default_value = "main")]
+        session: String,
+        #[arg(long)]
+        ws: Option<String>,
+        #[arg(long)]
+        no_autostart: bool,
+    },
+    /// Send a one-shot prompt and print the response
+    Ask {
+        prompt: String,
+        #[arg(short, long, default_value = "main")]
+        session: String,
+        #[arg(short, long)]
+        image: Vec<String>,
+        #[arg(long)]
+        standalone: bool,
+    },
+    /// Run the central kaede-agentd daemon in foreground
+    Daemon,
+    /// Initialize portable configuration, .env template, and optional user systemd unit
+    Init {
+        #[arg(long)]
+        force: bool,
+    },
+    /// Query or maintain embedded Kaede Memory directly
+    Memory {
+        #[command(subcommand)]
+        action: MemoryCmd,
+    },
+    /// WhatsApp Multi-Device pairing helper
+    Whatsapp {
+        #[command(subcommand)]
+        action: WhatsappCmd,
+    },
+    /// Verify connectivity to Qdrant, embedder, LLM provider, MCP servers, and channels
+    Doctor,
+}
+
+#[derive(Subcommand)]
+enum MemoryCmd {
+    Recall {
+        query: String,
+        #[arg(long, default_value_t = 5)]
+        limit: usize,
+        #[arg(long, default_value_t = 3000)]
+        max_chars: usize,
+    },
+    Write {
+        kind: String,
+        text: String,
+        #[arg(long)]
+        summary: Option<String>,
+        #[arg(long)]
+        entities: Vec<String>,
+    },
+    Delete {
+        point_id: String,
+    },
+    Compact {
+        #[arg(long)]
+        dry_run: bool,
+    },
+    Stats,
+}
+
+#[derive(Subcommand)]
+enum WhatsappCmd {
+    Pair,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let cli = Cli::parse();
+
+    // Keep TUI stdout clean from background tracing logs unless running daemon/doctor.
+    let quiet_logs = matches!(
+        cli.command,
+        None | Some(Commands::Attach { .. }) | Some(Commands::Ask { .. })
+    );
+    if !quiet_logs {
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+    }
+
+    let paths = KaedePaths::resolve()?;
+    let cfg = AgentConfig::load(&paths)?;
+
+    match cli.command {
+        None => tui::run_tui(&cfg, &paths, "main".to_string(), None, true).await,
+        Some(Commands::Attach {
+            session,
+            ws,
+            no_autostart,
+        }) => tui::run_tui(&cfg, &paths, session, ws, !no_autostart).await,
+        Some(Commands::Daemon) => run_daemon(cfg, paths).await,
+        Some(Commands::Init { force }) => cmd_init(&paths, force).await,
+        Some(Commands::Ask {
+            prompt,
+            session,
+            image,
+            standalone,
+        }) => cmd_ask(cfg, paths, session, prompt, image, standalone).await,
+        Some(Commands::Memory { action }) => cmd_memory(&cfg, &paths, action).await,
+        Some(Commands::Whatsapp { action }) => cmd_whatsapp(&cfg, &paths, action),
+        Some(Commands::Doctor) => cmd_doctor(&cfg, &paths).await,
+    }
+}
+
+async fn cmd_ask(
+    cfg: AgentConfig,
+    paths: KaedePaths,
+    session: String,
+    prompt: String,
+    image_paths: Vec<String>,
+    standalone: bool,
+) -> anyhow::Result<()> {
+    let images: Vec<ImageAttachment> = image_paths
+        .into_iter()
+        .map(|source| ImageAttachment {
+            source,
+            mime: "image/jpeg".to_string(),
+            caption: None,
+        })
+        .collect();
+
+    let cwd = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| ".".to_string());
+
+    if standalone {
+        let app = DaemonApp::initialize(cfg, paths).await?;
+        let reply = app
+            .run_turn(&session, &prompt, images, ChannelKind::Cli, Some(cwd))
+            .await?;
+        println!("{reply}");
+        return Ok(());
+    }
+
+    let stream = tui::connect_or_autostart(&cfg, &paths, true).await?;
+    let (reader, mut writer) = stream.into_split();
+    let frame = ClientFrame::SendMessage {
+        session_id: session.clone(),
+        text: prompt,
+        images,
+        channel: ChannelKind::Cli,
+        cwd: Some(cwd),
+    };
+    writer
+        .write_all(format!("{}\n", serde_json::to_string(&frame)?).as_bytes())
+        .await?;
+
+    let mut lines = BufReader::new(reader).lines();
+    let mut streamed = false;
+    while let Ok(Some(line)) = lines.next_line().await {
+        let Ok(ev) = serde_json::from_str::<ServerEvent>(&line) else {
+            continue;
+        };
+        match ev {
+            ServerEvent::TextDelta { session_id, delta, .. } if session_id == session => {
+                print!("{delta}");
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+                streamed = true;
+            }
+            ServerEvent::TurnComplete {
+                session_id,
+                final_text,
+                usage,
+                ..
+            } if session_id == session => {
+                if !streamed && !final_text.is_empty() {
+                    println!("{final_text}");
+                } else {
+                    println!();
+                }
+                eprintln!(
+                    "[tokens: in={} cached={} ({:.1}%) out={}]",
+                    usage.input_tokens,
+                    usage.cache_read_tokens,
+                    usage.cache_hit_ratio() * 100.0,
+                    usage.output_tokens
+                );
+                break;
+            }
+            ServerEvent::Error {
+                session_id,
+                message,
+            } if session_id == session => {
+                bail!("{message}");
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_init(paths: &KaedePaths, force: bool) -> anyhow::Result<()> {
+    paths.ensure_dirs()?;
+    if paths.config_file.exists() && !force {
+        println!(
+            "Config already exists at {} (pass --force to overwrite)",
+            paths.config_file.display()
+        );
+    } else {
+        let mut cfg = AgentConfig::default();
+        // Probe local Qdrant & HTTP embed daemon so fresh installs work cleanly out of the box.
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(800))
+            .build()?;
+        let qdrant_ok = http
+            .get("http://127.0.0.1:6333/collections")
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success());
+        let embed_ok = http
+            .get("http://127.0.0.1:7451/health")
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success());
+        if !qdrant_ok {
+            cfg.memory.backend = "embedded".to_string();
+        }
+        if !embed_ok {
+            cfg.memory.embed_provider = "lexical".to_string();
+        }
+        cfg.save(&paths.config_file)?;
+        println!(
+            "Wrote {} (memory backend={}, embed={})",
+            paths.config_file.display(),
+            cfg.memory.backend,
+            cfg.memory.embed_provider
+        );
+    }
+
+    if !paths.env_file.exists() {
+        let env_template = "# Kaede Agent secrets\n\
+            KAEDE_LLM_API_KEY=\n\
+            TELEGRAM_BOT_TOKEN=\n\
+            KAEDE_BACKEND_API_KEY=\n";
+        std::fs::write(&paths.env_file, env_template)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&paths.env_file, std::fs::Permissions::from_mode(0o600));
+        }
+        println!("Created secrets template at {}", paths.env_file.display());
+    }
+
+    if let Some(cfg_dir) = dirs_systemd_user() {
+        std::fs::create_dir_all(&cfg_dir)?;
+        let exe = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "kaede".to_string());
+        let unit_path = cfg_dir.join("kaede-agentd.service");
+        let unit = format!(
+            "[Unit]\n\
+             Description=Kaede Agent Daemon\n\
+             After=network-online.target\n\
+             \n\
+             [Service]\n\
+             Type=simple\n\
+             ExecStart={exe} daemon\n\
+             Restart=always\n\
+             RestartSec=3\n\
+             \n\
+             [Install]\n\
+             WantedBy=default.target\n"
+        );
+        std::fs::write(&unit_path, unit)?;
+        println!("Installed systemd user unit template at {}", unit_path.display());
+    }
+
+    Ok(())
+}
+
+fn dirs_systemd_user() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join(".config/systemd/user"))
+}
+
+async fn cmd_memory(
+    cfg: &AgentConfig,
+    paths: &KaedePaths,
+    action: MemoryCmd,
+) -> anyhow::Result<()> {
+    let env_map = cfg.load_env_map(paths);
+    let q_key = cfg.resolve_secret(&cfg.memory.qdrant_api_key, &cfg.memory.qdrant_api_key_env, &env_map);
+    let e_key = cfg.resolve_secret(&cfg.memory.embed_api_key, &cfg.memory.embed_api_key_env, &env_map);
+    let mem = KaedeMemory::open(cfg.memory.clone(), &paths.memory_db, q_key, e_key)?;
+
+    match action {
+        MemoryCmd::Recall {
+            query,
+            limit,
+            max_chars,
+        } => {
+            let out = mem
+                .recall(&RecallRequest {
+                    query: Some(query),
+                    limit,
+                    max_chars,
+                    ..Default::default()
+                })
+                .await?;
+            println!("{out}");
+        }
+        MemoryCmd::Write {
+            kind,
+            text,
+            summary,
+            entities,
+        } => {
+            let res = mem
+                .write_node(WriteRequest {
+                    kind,
+                    text,
+                    summary,
+                    scope: "global".into(),
+                    project: None,
+                    tags: Vec::new(),
+                    entities,
+                    links: Vec::new(),
+                    supersedes_id: None,
+                    source: Some("cli".into()),
+                })
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        MemoryCmd::Delete { point_id } => {
+            let hits = mem
+                .delete_nodes(DeleteRequest {
+                    point_id: Some(point_id),
+                    query: None,
+                    limit: 1,
+                    score_threshold: None,
+                    dry_run: false,
+                })
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&hits)?);
+        }
+        MemoryCmd::Compact { dry_run } => {
+            let pairs = mem.compact_offline(dry_run).await?;
+            println!("Found {} pair(s) (dry_run={dry_run})", pairs.len());
+            for (old, new_id, sim) in pairs {
+                println!("  {old} -> {new_id} (sim={sim:.4})");
+            }
+        }
+        MemoryCmd::Stats => {
+            let st = mem.stats().await?;
+            println!("{}", serde_json::to_string_pretty(&st)?);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_whatsapp(cfg: &AgentConfig, paths: &KaedePaths, action: WhatsappCmd) -> anyhow::Result<()> {
+    match action {
+        WhatsappCmd::Pair => {
+            paths.ensure_dirs()?;
+            let status = Command::new(&cfg.channels.whatsapp.bridge_bin)
+                .args([
+                    "--pair",
+                    "--db",
+                    &paths.wa_data_dir.join("whatsmeow.db").display().to_string(),
+                ])
+                .status()
+                .with_context(|| {
+                    format!(
+                        "failed to launch WhatsApp bridge '{}'",
+                        cfg.channels.whatsapp.bridge_bin
+                    )
+                })?;
+            if !status.success() {
+                bail!("WhatsApp bridge exited with {status}");
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_doctor(cfg: &AgentConfig, paths: &KaedePaths) -> anyhow::Result<()> {
+    let env_map = cfg.load_env_map(paths);
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(4))
+        .build()?;
+
+    println!("Config: {} (exists={})", paths.config_file.display(), paths.config_file.exists());
+    println!("Data dir: {}", paths.data_dir.display());
+    println!("Provider: {} ({}) model={}", cfg.provider.name, cfg.provider.base_url, cfg.provider.model);
+
+    let llm_key = cfg.resolve_secret(&cfg.provider.api_key, &cfg.provider.api_key_env, &env_map);
+    println!("LLM API key configured: {}", !llm_key.is_empty());
+
+    let q_key = cfg.resolve_secret(&cfg.memory.qdrant_api_key, &cfg.memory.qdrant_api_key_env, &env_map);
+    let e_key = cfg.resolve_secret(&cfg.memory.embed_api_key, &cfg.memory.embed_api_key_env, &env_map);
+    match KaedeMemory::open(cfg.memory.clone(), &paths.memory_db, q_key, e_key) {
+        Ok(mem) => match mem.stats().await {
+            Ok(st) => println!(
+                "Kaede Memory: OK (backend={}, collection={}, points={}, entities={})",
+                st.backend, st.collection, st.total_points, st.entities_count
+            ),
+            Err(err) => println!("Kaede Memory: ERROR ({err:#})"),
+        },
+        Err(err) => println!("Kaede Memory init ERROR: {err:#}"),
+    }
+
+    let daemon_sock = cfg
+        .daemon
+        .unix_socket
+        .clone()
+        .unwrap_or_else(|| paths.daemon_socket.clone());
+    println!("Daemon socket exists: {} ({})", daemon_sock.exists(), daemon_sock.display());
+    if let Ok(r) = http.get(format!("http://{}/health", cfg.daemon.bind)).send().await {
+        println!("Daemon HTTP health: {}", r.status());
+    }
+
+    let tg_key = cfg.resolve_secret(
+        &cfg.channels.telegram.bot_token,
+        &cfg.channels.telegram.bot_token_env,
+        &env_map,
+    );
+    println!(
+        "Telegram: enabled={}, token_present={}",
+        cfg.channels.telegram.enabled,
+        !tg_key.is_empty()
+    );
+    println!(
+        "WhatsApp: enabled={}, bridge_bin={}",
+        cfg.channels.whatsapp.enabled, cfg.channels.whatsapp.bridge_bin
+    );
+
+    Ok(())
+}
