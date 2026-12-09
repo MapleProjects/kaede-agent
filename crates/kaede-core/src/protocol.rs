@@ -273,6 +273,8 @@ pub struct QuestionSpec {
 pub struct PendingQuestion {
     pub id: String,
     pub session_id: String,
+    #[serde(default)]
+    pub context: Option<String>,
     pub questions: Vec<QuestionSpec>,
     pub created_at: String,
 }

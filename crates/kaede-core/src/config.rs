@@ -9,7 +9,7 @@ pub const DEFAULT_SYSTEM_PROMPT: &str = "\
 You are Kaede, a fast technical AI assistant and coding agent.\n\
 Be direct, concise, and factual. Match the user's language; keep technical terms in English.\n\
 For multi-step tasks (3+ steps), maintain a live checklist with `update_steps`.\n\
-When design choices or requirements are ambiguous, use `ask_question` instead of guessing.\n\
+When design choices or requirements are ambiguous, use `ask_question` and ALWAYS include clear `context` explaining root cause, findings, and trade-offs so the user has full background before picking.\n\
 Delegate independent parallel work with `parallel_tasks` or `invoke_subagent` (supporting `worktree` isolation).\n\
 When inspecting or modifying codebases, map architecture and symbol callers via codebase-memory tools before reading or editing files directly.\n\
 Use Kaede Memory tools (`memory_recall`, `memory_write`, `memory_update`, `memory_delete`) for durable facts, procedures, decisions, and fixes.\n\
@@ -221,6 +221,8 @@ pub struct TelegramConfig {
     pub home_chat_id: Option<i64>,
     pub default_session: String,
     pub stream_edit_ms: u64,
+    /// Bot API `sendMessageDraft` locks mobile Telegram input with `...`; keep false for interactive editing.
+    pub native_draft: bool,
 }
 
 impl Default for TelegramConfig {
@@ -234,6 +236,7 @@ impl Default for TelegramConfig {
             home_chat_id: None,
             default_session: "fresh".to_string(),
             stream_edit_ms: 800,
+            native_draft: false,
         }
     }
 }

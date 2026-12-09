@@ -73,6 +73,11 @@ pub fn parse_control_command(text: &str) -> Option<ControlCommand> {
 /// Format an interactive multiple-choice prompt for text channels (Telegram / WhatsApp).
 pub fn format_question_text(q: &kaede_core::protocol::PendingQuestion) -> String {
     let mut out = vec!["Pregunta pendiente del agente:".to_string()];
+    if let Some(ref ctx) = q.context
+        && !ctx.trim().is_empty()
+    {
+        out.push(format!("\nContexto: {}", ctx.trim()));
+    }
     for (qi, item) in q.questions.iter().enumerate() {
         if q.questions.len() > 1 {
             out.push(format!("\n{}. {}", qi + 1, item.question));
@@ -112,6 +117,24 @@ pub fn parse_question_reply(
             && !indices.is_empty()
         {
             return (vec![indices], None);
+        }
+    } else if !q.questions.is_empty() {
+        let toks: Vec<&str> = trimmed.split([',', ' ', ';']).filter(|s| !s.is_empty()).collect();
+        if toks.len() == q.questions.len() {
+            let mut per_q = Vec::with_capacity(q.questions.len());
+            let mut all_ok = true;
+            for (qi, tok) in toks.iter().enumerate() {
+                let max_opt = q.questions[qi].options.len();
+                if let Some(idx) = tok.parse::<usize>().ok().filter(|&n| n >= 1 && n <= max_opt) {
+                    per_q.push(vec![idx - 1]);
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok {
+                return (per_q, None);
+            }
         }
     }
     (Vec::new(), Some(trimmed.to_string()))

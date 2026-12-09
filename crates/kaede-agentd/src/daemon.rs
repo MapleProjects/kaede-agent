@@ -13,7 +13,7 @@ use kaede_core::protocol::{
 use kaede_core::store::{ScheduledJob, StateStore};
 use kaede_llm::{
     ApiToolCall, ApiToolFunction, ChatMessage, CompletionRequest, ContentPart, LlmClient,
-    MessageContent, StreamObserver, encode_image_attachment, types::ImageUrlRef,
+    MessageContent, StreamObserver, build_payload, encode_image_attachment, types::ImageUrlRef,
 };
 use kaede_memory::{KaedeMemory, WriteRequest};
 use kaede_tools::{
@@ -685,7 +685,20 @@ impl DaemonApp {
             }
 
             let history = self.store.get_messages(session_id, None)?;
-            let api_messages = self.build_api_messages(&system_prompt, &history);
+            let has_images = history.iter().any(|m| !m.images.is_empty());
+            let model_name = if has_images && !self.cfg.provider.vision_model.trim().is_empty() {
+                self.cfg.provider.vision_model.clone()
+            } else {
+                session.model.clone()
+            };
+
+            let mut req = self.prepare_bounded_request(
+                session_id,
+                &system_prompt,
+                &model_name,
+                &tools,
+                &history,
+            ).await?;
 
             let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
             let events_tx = self.events.clone();
@@ -726,22 +739,29 @@ impl DaemonApp {
                 }
             });
 
-            let has_images = history.iter().any(|m| !m.images.is_empty());
-            let model_name = if has_images && !self.cfg.provider.vision_model.trim().is_empty() {
-                self.cfg.provider.vision_model.clone()
-            } else {
-                session.model.clone()
-            };
-
-            let req = CompletionRequest {
-                model: model_name,
-                messages: api_messages,
-                tools: tools.clone(),
-                temperature: self.cfg.provider.temperature,
-                max_tokens: self.cfg.provider.max_tokens,
-            };
-
-            let completion = self.llm.stream_chat(&req, Some(obs_tx)).await;
+            let mut completion = self.llm.stream_chat(&req, Some(obs_tx.clone())).await;
+            if let Err(ref err) = completion
+                && is_payload_too_large_error(err)
+            {
+                tracing::warn!(session_id, "LLM returned 413 Payload Too Large; auto-compacting and stripping older images");
+                let _ = self.events.send(ServerEvent::Notice {
+                    session_id: session_id.to_string(),
+                    level: "warn".into(),
+                    message: "Contexto pesado detectado (413), comprimiendo historial y reintentando".into(),
+                });
+                let _ = self.compact_session(session_id).await;
+                let fresh_hist = self.store.get_messages(session_id, None)?;
+                let api_messages = self.build_api_messages_with_image_limit(&system_prompt, &fresh_hist, 0);
+                req = CompletionRequest {
+                    model: model_name.clone(),
+                    messages: api_messages,
+                    tools: tools.clone(),
+                    temperature: self.cfg.provider.temperature,
+                    max_tokens: self.cfg.provider.max_tokens,
+                };
+                completion = self.llm.stream_chat(&req, Some(obs_tx.clone())).await;
+            }
+            drop(obs_tx);
             let _ = forwarder.await;
 
             let completion = match completion {
@@ -998,17 +1018,83 @@ impl DaemonApp {
         MessageContent::Parts(parts)
     }
 
+    async fn prepare_bounded_request(
+        &self,
+        session_id: &str,
+        system_prompt: &str,
+        model: &str,
+        tools: &[kaede_llm::ToolDefinition],
+        history: &[StoredMessage],
+    ) -> anyhow::Result<CompletionRequest> {
+        const MAX_HTTP_PAYLOAD_BYTES: usize = 3_200_000;
+        for max_imgs in [2usize, 1usize, 0usize] {
+            let msgs = self.build_api_messages_with_image_limit(system_prompt, history, max_imgs);
+            let bytes = measure_payload_bytes(
+                model,
+                &msgs,
+                tools,
+                self.cfg.provider.temperature,
+                self.cfg.provider.max_tokens,
+            );
+            if bytes <= MAX_HTTP_PAYLOAD_BYTES {
+                return Ok(CompletionRequest {
+                    model: model.to_string(),
+                    messages: msgs,
+                    tools: tools.to_vec(),
+                    temperature: self.cfg.provider.temperature,
+                    max_tokens: self.cfg.provider.max_tokens,
+                });
+            }
+        }
+
+        let _ = self.compact_session(session_id).await;
+        let fresh_hist = self.store.get_messages(session_id, None)?;
+        for max_imgs in [1usize, 0usize] {
+            let msgs =
+                self.build_api_messages_with_image_limit(system_prompt, &fresh_hist, max_imgs);
+            let bytes = measure_payload_bytes(
+                model,
+                &msgs,
+                tools,
+                self.cfg.provider.temperature,
+                self.cfg.provider.max_tokens,
+            );
+            if bytes <= MAX_HTTP_PAYLOAD_BYTES || max_imgs == 0 {
+                return Ok(CompletionRequest {
+                    model: model.to_string(),
+                    messages: msgs,
+                    tools: tools.to_vec(),
+                    temperature: self.cfg.provider.temperature,
+                    max_tokens: self.cfg.provider.max_tokens,
+                });
+            }
+        }
+        unreachable!()
+    }
+
     fn build_api_messages(&self, system_prompt: &str, history: &[StoredMessage]) -> Vec<ChatMessage> {
-        const MAX_INLINE_IMAGE_MESSAGES: usize = 6;
+        self.build_api_messages_with_image_limit(system_prompt, history, 2)
+    }
+
+    fn build_api_messages_with_image_limit(
+        &self,
+        system_prompt: &str,
+        history: &[StoredMessage],
+        max_inline_images: usize,
+    ) -> Vec<ChatMessage> {
         let last_user_idx = history.iter().rposition(|m| m.role == "user").unwrap_or(0);
-        let inline_threshold_idx = history
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| (m.role == "user" || m.role == "tool") && !m.images.is_empty())
-            .rev()
-            .nth(MAX_INLINE_IMAGE_MESSAGES - 1)
-            .map(|(i, _)| i)
-            .unwrap_or(0);
+        let inline_threshold_idx = if max_inline_images == 0 {
+            usize::MAX
+        } else {
+            history
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| (m.role == "user" || m.role == "tool") && !m.images.is_empty())
+                .rev()
+                .nth(max_inline_images - 1)
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
 
         let mut out = Vec::with_capacity(history.len() + 4);
         out.push(ChatMessage {
@@ -1042,7 +1128,7 @@ impl DaemonApp {
                     content: Some(MessageContent::Text(text_body)),
                     reasoning_content: None,
                     tool_calls: None,
-                    tool_call_id: msg.tool_call_id.clone(),
+                    tool_call_id: msg.tool_call_id.as_deref().map(collapse_repeated_call_id),
                     name: msg.tool_name.clone(),
                 });
                 continue;
@@ -1071,7 +1157,7 @@ impl DaemonApp {
                     msg.tool_calls
                         .iter()
                         .map(|tc| ApiToolCall {
-                            id: tc.id.clone(),
+                            id: collapse_repeated_call_id(&tc.id),
                             kind: "function".to_string(),
                             function: ApiToolFunction {
                                 name: tc.name.clone(),
@@ -1091,7 +1177,7 @@ impl DaemonApp {
                     None
                 },
                 tool_calls: api_tool_calls,
-                tool_call_id: msg.tool_call_id.clone(),
+                tool_call_id: msg.tool_call_id.as_deref().map(collapse_repeated_call_id),
                 name: msg.tool_name.clone(),
             });
         }
@@ -1441,12 +1527,14 @@ impl AgentCallbacks for DaemonApp {
     async fn ask_question(
         &self,
         session_id: &str,
+        context: Option<String>,
         questions: Vec<QuestionSpec>,
     ) -> anyhow::Result<String> {
         let qid = Uuid::new_v4().to_string()[..8].to_string();
         let pq = PendingQuestion {
             id: qid.clone(),
             session_id: session_id.to_string(),
+            context,
             questions,
             created_at: Utc::now().to_rfc3339(),
         };
@@ -1844,6 +1932,40 @@ fn format_question_answers(
     }
 }
 
+fn measure_payload_bytes(
+    model: &str,
+    messages: &[ChatMessage],
+    tools: &[kaede_llm::ToolDefinition],
+    temperature: f32,
+    max_tokens: u32,
+) -> usize {
+    let payload = build_payload(model, messages, tools, temperature, max_tokens);
+    serde_json::to_vec(&payload).map(|v| v.len()).unwrap_or(0)
+}
+
+fn is_payload_too_large_error(err: &anyhow::Error) -> bool {
+    let s = err.to_string().to_lowercase();
+    s.contains("413") || s.contains("payload too large") || s.contains("request entity too large")
+}
+
+/// Collapses repeated tool call IDs caused by legacy SSE delta concatenation bug.
+fn collapse_repeated_call_id(id: &str) -> String {
+    if id.len() <= 64 || !id.is_ascii() {
+        return id.to_string();
+    }
+    let bytes = id.as_bytes();
+    for unit in 12..=(bytes.len() / 2).min(96) {
+        if !bytes.len().is_multiple_of(unit) {
+            continue;
+        }
+        let pattern = &bytes[..unit];
+        if bytes.chunks_exact(unit).all(|c| c == pattern) {
+            return id[..unit].to_string();
+        }
+    }
+    id.to_string()
+}
+
 async fn create_git_worktree(
     cwd: &Path,
     tag: &str,
@@ -1965,4 +2087,27 @@ pub async fn run_daemon(cfg: AgentConfig, paths: KaedePaths) -> anyhow::Result<(
     }
 
     ws::serve(app).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collapse_repeated_call_id_shrinks_legacy_bloat() {
+        let unit = "call_00_DG0rBGmd3kDyaXJK8TGE4433";
+        let bloated = unit.repeat(180);
+        assert_eq!(collapse_repeated_call_id(&bloated), unit);
+        let normal = "call_aeb4d01b5c90481293a3dabc";
+        assert_eq!(collapse_repeated_call_id(normal), normal);
+    }
+
+    #[test]
+    fn detects_413_payload_too_large_errors() {
+        let err = anyhow::anyhow!(
+            "provider cheaperinference returned 413 Payload Too Large: FUNCTION_PAYLOAD_TOO_LARGE"
+        );
+        assert!(is_payload_too_large_error(&err));
+        assert!(!is_payload_too_large_error(&anyhow::anyhow!("503 Service Unavailable")));
+    }
 }

@@ -2902,7 +2902,17 @@ fn render_question_modal(f: &mut ratatui::Frame, area: Rect, qm: &QuestionModalS
     f.render_widget(Clear, popup_area);
 
     let q = &qm.question.questions[qm.q_idx];
-    let mut lines = vec![
+    let mut lines = Vec::new();
+    if let Some(ref ctx) = qm.question.context
+        && !ctx.trim().is_empty()
+    {
+        lines.push(Line::from(Span::styled(
+            ctx.trim().to_string(),
+            Style::default().fg(Color::White),
+        )));
+        lines.push(Line::from(""));
+    }
+    lines.extend([
         Line::from(Span::styled(
             format!(
                 "{} ({}/{})",
@@ -2915,7 +2925,7 @@ fn render_question_modal(f: &mut ratatui::Frame, area: Rect, qm: &QuestionModalS
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
-    ];
+    ]);
 
     for (idx, opt) in q.options.iter().enumerate() {
         let is_checked = qm.selected[qm.q_idx].contains(&idx);

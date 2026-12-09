@@ -180,6 +180,12 @@ struct DraftPushTarget {
     preview: String,
 }
 
+#[derive(Clone)]
+struct QuestionUi {
+    question: PendingQuestion,
+    selections: Vec<Vec<usize>>,
+}
+
 enum TgWork {
     SendHtml {
         chat_id: i64,
@@ -228,7 +234,8 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
     register_bot_commands(&http, &base).await;
 
     let drafts: Arc<Mutex<HashMap<String, ActiveDraft>>> = Arc::new(Mutex::new(HashMap::new()));
-    let use_native_draft = Arc::new(AtomicBool::new(true));
+    let question_uis: Arc<Mutex<HashMap<String, QuestionUi>>> = Arc::new(Mutex::new(HashMap::new()));
+    let use_native_draft = Arc::new(AtomicBool::new(app.cfg.channels.telegram.native_draft));
     let next_draft_id = Arc::new(AtomicI64::new(next_seed_draft_id()));
     let (work_tx, mut work_rx) = mpsc::unbounded_channel::<TgWork>();
 
@@ -236,6 +243,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
     {
         let ev_app = Arc::clone(&app);
         let ev_drafts = Arc::clone(&drafts);
+        let ev_questions = Arc::clone(&question_uis);
         let ev_draft_seq = Arc::clone(&next_draft_id);
         let tx = work_tx.clone();
         let edit_interval =
@@ -292,7 +300,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                 chat_id,
                                 draft_id,
                                 message_id: None,
-                                allow_native_draft: chat_id > 0,
+                                allow_native_draft: ev_app.cfg.channels.telegram.native_draft && chat_id > 0,
                                 has_pushed_once: false,
                                 buf: String::new(),
                                 last_edit: Instant::now() - edit_interval,
@@ -471,6 +479,9 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                             let _ = tx.send(TgWork::SendQuestion { chat_id, question });
                         }
                     }
+                    ServerEvent::QuestionResolved { question_id, .. } => {
+                        ev_questions.lock().await.remove(&question_id);
+                    }
                     ServerEvent::Error {
                         session_id,
                         message,
@@ -492,6 +503,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
         let out_http = http.clone();
         let out_base = base.clone();
         let out_drafts = Arc::clone(&drafts);
+        let out_questions = Arc::clone(&question_uis);
         let out_draft_seq = Arc::clone(&next_draft_id);
         let out_use_native = Arc::clone(&use_native_draft);
         let edit_interval =
@@ -554,7 +566,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                 let _ = send_chat_action(&out_http, &out_base, chat_id, action).await;
                             }
                             TgWork::SendQuestion { chat_id, question } => {
-                                send_question_prompt(&out_http, &out_base, chat_id, &question).await;
+                                send_question_prompt(&out_http, &out_base, chat_id, &question, &out_questions).await;
                             }
                             TgWork::FlushDraft { run_id } => {
                                 let target = {
@@ -750,7 +762,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
             }
 
             if let Some(cb) = upd.get("callback_query") {
-                handle_callback_query(&app, &http, &base, cb).await;
+                handle_callback_query(&app, &http, &base, &question_uis, cb).await;
                 continue;
             }
 
@@ -770,7 +782,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                     &base,
                     chat_id,
                     &format!(
-                        "⛔ <b>Acceso no autorizado</b>\nID de usuario: <code>{user_id}</code>\nID de chat: <code>{chat_id}</code>"
+                        "<b>Acceso no autorizado</b>\nID de usuario: <code>{user_id}</code>\nID de chat: <code>{chat_id}</code>"
                     ),
                 )
                 .await;
@@ -841,11 +853,12 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                     .await
                 {
                     Ok(summary) => {
+                        question_uis.lock().await.remove(&pq.id);
                         let _ = send_html(
                             &http,
                             &base,
                             chat_id,
-                            &format!("✅ <b>Respondido:</b>\n{}", escape_html_text(&summary)),
+                            &format!("<b>Respondido</b>\n{}", escape_html_text(&summary)),
                         )
                         .await;
                     }
@@ -854,7 +867,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                             &http,
                             &base,
                             chat_id,
-                            &format!("⚠️ <b>Error:</b> {}", escape_html_text(&format!("{err:#}"))),
+                            &format!("<b>Error:</b> {}", escape_html_text(&format!("{err:#}"))),
                         )
                         .await;
                     }
@@ -923,6 +936,7 @@ async fn handle_callback_query(
     app: &Arc<DaemonApp>,
     http: &Client,
     base: &str,
+    question_uis: &Arc<Mutex<HashMap<String, QuestionUi>>>,
     cb: &Value,
 ) {
     let cb_id = cb.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -974,10 +988,91 @@ async fn handle_callback_query(
                     http,
                     base,
                     chat_id,
-                    &format!("⚠️ <b>Error:</b> {}", escape_html_text(&format!("{err:#}"))),
+                    &format!("<b>Error:</b> {}", escape_html_text(&format!("{err:#}"))),
                 )
                 .await;
             }
+        }
+        return;
+    }
+
+    if let Some(rest) = data.strip_prefix("qt:") {
+        let parts: Vec<&str> = rest.split(':').collect();
+        if parts.len() == 3
+            && let (Ok(qi), Ok(oi)) = (parts[1].parse::<usize>(), parts[2].parse::<usize>())
+        {
+            let qid = parts[0];
+            let updated_view = {
+                let mut guard = question_uis.lock().await;
+                if let Some(ui) = guard.get_mut(qid)
+                    && qi < ui.question.questions.len()
+                    && oi < ui.question.questions[qi].options.len()
+                {
+                    if ui.question.questions[qi].is_multi_select {
+                        let slot = &mut ui.selections[qi];
+                        if let Some(pos) = slot.iter().position(|&x| x == oi) {
+                            slot.remove(pos);
+                        } else {
+                            slot.push(oi);
+                            slot.sort_unstable();
+                        }
+                    } else {
+                        ui.selections[qi] = vec![oi];
+                    }
+                    Some(render_question_html_and_markup(ui))
+                } else {
+                    None
+                }
+            };
+            if let Some((html, markup)) = updated_view {
+                let _ = answer_callback(http, base, cb_id, "Opción actualizada").await;
+                if message_id > 0 {
+                    let _ = edit_html_with_markup(http, base, chat_id, message_id, &html, markup).await;
+                }
+            } else {
+                let _ = answer_callback(http, base, cb_id, "Pregunta expirada").await;
+            }
+            return;
+        }
+    }
+
+    if let Some(qid) = data.strip_prefix("qs:") {
+        let selections_opt = {
+            let guard = question_uis.lock().await;
+            guard.get(qid).map(|ui| ui.selections.clone())
+        };
+        let Some(selections) = selections_opt else {
+            let _ = answer_callback(http, base, cb_id, "Pregunta expirada").await;
+            return;
+        };
+        if let Some(missing_idx) = selections.iter().position(|v| v.is_empty()) {
+            let _ = answer_callback(
+                http,
+                base,
+                cb_id,
+                &format!("Falta seleccionar opción para la pregunta {}", missing_idx + 1),
+            )
+            .await;
+            return;
+        }
+        if let Ok(active_sid) = app.resolve_peer_session(
+            ChannelKind::Telegram,
+            &peer_key,
+            &app.cfg.channels.telegram.default_session,
+        ) {
+            submit_question_callback(
+                app,
+                http,
+                base,
+                question_uis,
+                cb_id,
+                chat_id,
+                message_id,
+                &active_sid,
+                qid,
+                selections,
+            )
+            .await;
         }
         return;
     }
@@ -997,40 +1092,67 @@ async fn handle_callback_query(
                 for idx in 0..=qi {
                     answers.push(if idx == qi { vec![oi] } else { Vec::new() });
                 }
-                match app.resolve_question(&active_sid, qid, answers, None).await {
-                    Ok(summary) => {
-                        let _ = answer_callback(http, base, cb_id, "Respuesta enviada").await;
-                        if message_id > 0 {
-                            let _ = edit_html(
-                                http,
-                                base,
-                                chat_id,
-                                message_id,
-                                &format!(
-                                    "✅ <b>Respondido:</b>\n{}",
-                                    escape_html_text(&summary)
-                                ),
-                            )
-                            .await;
-                        }
-                    }
-                    Err(err) => {
-                        let _ = answer_callback(http, base, cb_id, "Pregunta expirada").await;
-                        let _ = send_html(
-                            http,
-                            base,
-                            chat_id,
-                            &format!("⚠️ {}", escape_html_text(&format!("{err:#}"))),
-                        )
-                        .await;
-                    }
-                }
+                submit_question_callback(
+                    app,
+                    http,
+                    base,
+                    question_uis,
+                    cb_id,
+                    chat_id,
+                    message_id,
+                    &active_sid,
+                    qid,
+                    answers,
+                )
+                .await;
                 return;
             }
         }
     }
 
     let _ = answer_callback(http, base, cb_id, "").await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn submit_question_callback(
+    app: &Arc<DaemonApp>,
+    http: &Client,
+    base: &str,
+    question_uis: &Arc<Mutex<HashMap<String, QuestionUi>>>,
+    cb_id: &str,
+    chat_id: i64,
+    message_id: i64,
+    session_id: &str,
+    qid: &str,
+    answers: Vec<Vec<usize>>,
+) {
+    match app.resolve_question(session_id, qid, answers, None).await {
+        Ok(summary) => {
+            question_uis.lock().await.remove(qid);
+            let _ = answer_callback(http, base, cb_id, "Respuesta enviada").await;
+            if message_id > 0 {
+                let _ = edit_html_with_markup(
+                    http,
+                    base,
+                    chat_id,
+                    message_id,
+                    &format!("<b>Respondido</b>\n{}", escape_html_text(&summary)),
+                    None,
+                )
+                .await;
+            }
+        }
+        Err(err) => {
+            let _ = answer_callback(http, base, cb_id, "Pregunta expirada").await;
+            let _ = send_html(
+                http,
+                base,
+                chat_id,
+                &escape_html_text(&format!("{err:#}")),
+            )
+            .await;
+        }
+    }
 }
 
 async fn handle_telegram_slash_command(
@@ -1542,13 +1664,16 @@ async fn send_sessions_picker(
     let _ = send_html_with_markup(http, base, chat_id, &html, markup).await;
 }
 
-async fn send_question_prompt(
-    http: &Client,
-    base: &str,
-    chat_id: i64,
-    q: &PendingQuestion,
-) {
-    let mut html = String::from("❓ <b>Pregunta pendiente del agente</b>");
+fn render_question_html_and_markup(ui: &QuestionUi) -> (String, Option<Value>) {
+    let q = &ui.question;
+    let mut html = String::from("<b>Pregunta pendiente del agente</b>");
+    if let Some(ref ctx) = q.context
+        && !ctx.trim().is_empty()
+    {
+        let _ = write!(html, "\n\n<blockquote>{}</blockquote>", escape_html_text(ctx.trim()));
+    }
+
+    let multi_mode = q.questions.len() > 1 || q.questions.iter().any(|it| it.is_multi_select);
     for (qi, item) in q.questions.iter().enumerate() {
         if q.questions.len() > 1 {
             let _ = write!(html, "\n\n<b>{}. {}</b>", qi + 1, escape_html_text(&item.question));
@@ -1556,30 +1681,73 @@ async fn send_question_prompt(
             let _ = write!(html, "\n\n<b>{}</b>", escape_html_text(&item.question));
         }
         for (oi, opt) in item.options.iter().enumerate() {
-            let _ = write!(html, "\n  <code>[{}]</code> {}", oi + 1, escape_html_text(opt));
+            let selected = ui.selections.get(qi).is_some_and(|v| v.contains(&oi));
+            let mark = if selected { "[x] " } else { "" };
+            let _ = write!(html, "\n  <code>{mark}[{}]</code> {}", oi + 1, escape_html_text(opt));
         }
     }
-    let single_simple = q.questions.len() == 1 && !q.questions[0].is_multi_select;
-    let markup = if single_simple && q.questions[0].options.len() <= 8 {
+
+    let total_opts: usize = q.questions.iter().map(|it| it.options.len()).sum();
+    if !multi_mode && q.questions.len() == 1 && q.questions[0].options.len() <= 8 {
         let rows: Vec<Value> = q.questions[0]
             .options
             .iter()
             .enumerate()
             .map(|(oi, opt)| {
-                let clipped: String = opt.chars().take(48).collect();
-                vec![json!({
+                let clipped: String = opt.chars().take(46).collect();
+                json!([{
                     "text": format!("{} · {}", oi + 1, clipped),
                     "callback_data": format!("q:{}:0:{}", q.id, oi)
-                })]
-                .into()
+                }])
             })
             .collect();
-        html.push_str("\n\n<i>Toca un botón o escribe tu respuesta libre.</i>");
-        Some(json!({ "inline_keyboard": rows }))
-    } else {
-        html.push_str("\n\n<i>Responde con el número (ej: 1 o 1,2) o escribe una respuesta libre.</i>");
-        None
+        html.push_str("\n\n<i>Toca una opción o escribe tu respuesta libre.</i>");
+        return (html, Some(json!({ "inline_keyboard": rows })));
+    }
+
+    if total_opts > 0 && total_opts <= 20 {
+        let mut rows: Vec<Value> = Vec::with_capacity(total_opts + 1);
+        for (qi, item) in q.questions.iter().enumerate() {
+            for (oi, opt) in item.options.iter().enumerate() {
+                let selected = ui.selections.get(qi).is_some_and(|v| v.contains(&oi));
+                let prefix = if q.questions.len() > 1 {
+                    format!("P{}.{} ", qi + 1, oi + 1)
+                } else {
+                    format!("{}. ", oi + 1)
+                };
+                let check = if selected { "[x] " } else { "" };
+                let clipped: String = opt.chars().take(38).collect();
+                rows.push(json!([{
+                    "text": format!("{check}{prefix}{clipped}"),
+                    "callback_data": format!("qt:{}:{qi}:{oi}", q.id)
+                }]));
+            }
+        }
+        rows.push(json!([{
+            "text": "Confirmar respuestas",
+            "callback_data": format!("qs:{}", q.id)
+        }]));
+        html.push_str("\n\n<i>Toca tus opciones y luego Confirmar respuestas, o escribe los números (ej: 1 2) o texto libre.</i>");
+        return (html, Some(json!({ "inline_keyboard": rows })));
+    }
+
+    html.push_str("\n\n<i>Responde con el número (ej: 1 o 1 2) o escribe una respuesta libre.</i>");
+    (html, None)
+}
+
+async fn send_question_prompt(
+    http: &Client,
+    base: &str,
+    chat_id: i64,
+    q: &PendingQuestion,
+    question_uis: &Arc<Mutex<HashMap<String, QuestionUi>>>,
+) {
+    let ui = QuestionUi {
+        question: q.clone(),
+        selections: vec![Vec::new(); q.questions.len()],
     };
+    let (html, markup) = render_question_html_and_markup(&ui);
+    question_uis.lock().await.insert(q.id.clone(), ui);
     let _ = send_html_with_markup(http, base, chat_id, &html, markup).await;
 }
 
@@ -1796,6 +1964,52 @@ async fn deliver_final_text(
 /// Si la Bot API rechaza las entidades (400 "can't parse entities"), reintenta
 /// como texto plano quitando las etiquetas: es preferible perder el formato a
 /// perder la respuesta entera.
+async fn send_or_edit_html_markup(
+    http: &Client,
+    base: &str,
+    method: &str,
+    chat_id: i64,
+    message_id: Option<i64>,
+    html: &str,
+    reply_markup: Option<Value>,
+) -> anyhow::Result<i64> {
+    let build_body = |text: String, html_mode: bool| {
+        let mut p = json!({
+            "chat_id": chat_id,
+            "text": text,
+            "disable_web_page_preview": true
+        });
+        if let Some(mid) = message_id {
+            p["message_id"] = json!(mid);
+        }
+        if html_mode {
+            p["parse_mode"] = json!("HTML");
+        }
+        if let Some(ref rm) = reply_markup {
+            p["reply_markup"] = rm.clone();
+        } else if message_id.is_some() {
+            p["reply_markup"] = json!({ "inline_keyboard": [] });
+        }
+        p
+    };
+
+    let payload = build_body(html.to_string(), true);
+    let resp = http.post(format!("{base}/{method}")).json(&payload).send().await?;
+    let status = resp.status();
+    let val: Value = resp.json().await?;
+    if !status.is_success() || val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let desc = val.to_string();
+        if desc.contains("can't parse") || desc.contains("Unsupported start tag") {
+            let fallback = build_body(strip_tags(html), false);
+            let r2 = http.post(format!("{base}/{method}")).json(&fallback).send().await?;
+            let v2: Value = r2.json().await?;
+            return Ok(v2.pointer("/result/message_id").and_then(|v| v.as_i64()).unwrap_or(0));
+        }
+        anyhow::bail!("Telegram {method} failed ({status}): {desc}");
+    }
+    Ok(val.pointer("/result/message_id").and_then(|v| v.as_i64()).unwrap_or(0))
+}
+
 async fn send_html_with_markup(
     http: &Client,
     base: &str,
@@ -1803,36 +2017,28 @@ async fn send_html_with_markup(
     html: &str,
     reply_markup: Option<Value>,
 ) -> anyhow::Result<i64> {
-    let mut payload = json!({
-        "chat_id": chat_id,
-        "text": html,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": true
-    });
-    if let Some(ref rm) = reply_markup {
-        payload["reply_markup"] = rm.clone();
-    }
-    let resp = http.post(format!("{base}/sendMessage")).json(&payload).send().await?;
-    let status = resp.status();
-    let val: Value = resp.json().await?;
-    if !status.is_success() || val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-        let desc = val.to_string();
-        if desc.contains("can't parse") || desc.contains("Unsupported start tag") {
-            let mut fallback = json!({
-                "chat_id": chat_id,
-                "text": strip_tags(html),
-                "disable_web_page_preview": true
-            });
-            if let Some(rm) = reply_markup {
-                fallback["reply_markup"] = rm;
-            }
-            let r2 = http.post(format!("{base}/sendMessage")).json(&fallback).send().await?;
-            let v2: Value = r2.json().await?;
-            return Ok(v2.pointer("/result/message_id").and_then(|v| v.as_i64()).unwrap_or(0));
-        }
-        anyhow::bail!("Telegram sendMessage failed ({status}): {desc}");
-    }
-    Ok(val.pointer("/result/message_id").and_then(|v| v.as_i64()).unwrap_or(0))
+    send_or_edit_html_markup(http, base, "sendMessage", chat_id, None, html, reply_markup).await
+}
+
+async fn edit_html_with_markup(
+    http: &Client,
+    base: &str,
+    chat_id: i64,
+    message_id: i64,
+    html: &str,
+    reply_markup: Option<Value>,
+) -> anyhow::Result<()> {
+    let _ = send_or_edit_html_markup(
+        http,
+        base,
+        "editMessageText",
+        chat_id,
+        Some(message_id),
+        html,
+        reply_markup,
+    )
+    .await?;
+    Ok(())
 }
 
 async fn answer_callback(http: &Client, base: &str, id: &str, text: &str) -> anyhow::Result<()> {
@@ -2354,5 +2560,45 @@ mod tests {
         assert!(is_entity_error(&e));
         let other = anyhow::anyhow!("Telegram sendMessage failed (429): too many requests");
         assert!(!is_entity_error(&other));
+    }
+
+    #[test]
+    fn multi_question_renders_context_and_interactive_buttons() {
+        use kaede_core::protocol::QuestionSpec;
+        let pq = PendingQuestion {
+            id: "abcd1234".into(),
+            session_id: "tg-1".into(),
+            context: Some("PRIME offload fuerza 150 MB extra de NVIDIA.".into()),
+            questions: vec![
+                QuestionSpec {
+                    question: "Aplico el fix en env.lua?".into(),
+                    options: vec!["Sí, aplicar".into(), "No".into()],
+                    is_multi_select: false,
+                },
+                QuestionSpec {
+                    question: "Acoto el raster cache?".into(),
+                    options: vec!["Sí".into(), "No".into()],
+                    is_multi_select: false,
+                },
+            ],
+            created_at: "now".into(),
+        };
+        let mut ui = QuestionUi {
+            question: pq,
+            selections: vec![vec![0], vec![]],
+        };
+        let (html, markup) = render_question_html_and_markup(&ui);
+        assert!(html.contains("<blockquote>PRIME offload"));
+        assert!(!html.contains("❓"));
+        let kb = markup.unwrap();
+        let rows = kb["inline_keyboard"].as_array().unwrap();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[0][0]["callback_data"], "qt:abcd1234:0:0");
+        assert_eq!(rows[4][0]["callback_data"], "qs:abcd1234");
+        assert!(rows[0][0]["text"].as_str().unwrap().starts_with("[x] P1.1"));
+
+        ui.question.questions.pop();
+        let (_h2, m2) = render_question_html_and_markup(&ui);
+        assert_eq!(m2.unwrap()["inline_keyboard"][0][0]["callback_data"], "q:abcd1234:0:0");
     }
 }

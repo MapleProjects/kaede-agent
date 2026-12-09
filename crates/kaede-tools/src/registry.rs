@@ -118,6 +118,7 @@ pub trait AgentCallbacks: Send + Sync {
     async fn ask_question(
         &self,
         session_id: &str,
+        context: Option<String>,
         questions: Vec<QuestionSpec>,
     ) -> anyhow::Result<String>;
 
@@ -536,10 +537,14 @@ impl ToolRegistry {
                 ));
                 defs.push(tool_def(
                     "ask_question",
-                    "Prompt the user with multiple-choice questions and wait for their interactive answer across active channels.",
+                    "Prompt the user with interactive questions and wait for their reply. Always include concise `context` explaining what you found, current state, and trade-offs before the options.",
                     json!({
                         "type": "object",
                         "properties": {
+                            "context": {
+                                "type": "string",
+                                "description": "Required brief summary of problem background, findings, and impact so the user can decide confidently."
+                            },
                             "questions": {
                                 "type": "array",
                                 "items": {
@@ -553,7 +558,7 @@ impl ToolRegistry {
                                 }
                             }
                         },
-                        "required": ["questions"]
+                        "required": ["context", "questions"]
                     }),
                 ));
             }
@@ -1072,6 +1077,12 @@ impl ToolRegistry {
                     .callbacks
                     .as_ref()
                     .context("ask_question requires daemon callbacks")?;
+                let context = args
+                    .get("context")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 let arr = args
                     .get("questions")
                     .and_then(|v| v.as_array())
@@ -1103,7 +1114,7 @@ impl ToolRegistry {
                     });
                 }
                 Ok(ToolOutput::ok(
-                    cb.ask_question(&ctx.session_id, questions).await?,
+                    cb.ask_question(&ctx.session_id, context, questions).await?,
                 ))
             }
             "define_subagent" => {

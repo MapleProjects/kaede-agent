@@ -5,7 +5,7 @@ use kaede_core::protocol::ImageAttachment;
 use std::io::Cursor;
 use std::path::Path;
 
-const MAX_VISION_BYTES: usize = 380 * 1024;
+const MAX_VISION_BYTES: usize = 220 * 1024;
 const DEFAULT_MAX_DIM: u32 = 1568;
 
 /// Inspect basic metadata (width, height, byte length) of a raster image on disk.
