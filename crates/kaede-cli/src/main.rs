@@ -367,6 +367,16 @@ async fn cmd_ask(
                 let _ = std::io::stdout().flush();
                 streamed = true;
             }
+            ServerEvent::StepMessage {
+                session_id, text, ..
+            } if session_id == session => {
+                if !streamed && !text.trim().is_empty() {
+                    println!("{text}");
+                } else {
+                    println!();
+                }
+                streamed = false;
+            }
             ServerEvent::TurnComplete {
                 session_id,
                 final_text,

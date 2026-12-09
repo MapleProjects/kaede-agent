@@ -437,6 +437,13 @@ pub enum ServerEvent {
         run_id: String,
         delta: String,
     },
+    StepMessage {
+        session_id: String,
+        run_id: String,
+        source_channel: ChannelKind,
+        route: RouteTarget,
+        text: String,
+    },
     ToolStart {
         session_id: String,
         run_id: String,

@@ -480,6 +480,7 @@ fn event_matches_session(event: &ServerEvent, session_id: &str) -> bool {
         | ServerEvent::MemoryPreflight { session_id: s, .. }
         | ServerEvent::ReasoningDelta { session_id: s, .. }
         | ServerEvent::TextDelta { session_id: s, .. }
+        | ServerEvent::StepMessage { session_id: s, .. }
         | ServerEvent::ToolStart { session_id: s, .. }
         | ServerEvent::ToolResult { session_id: s, .. }
         | ServerEvent::TurnComplete { session_id: s, .. }

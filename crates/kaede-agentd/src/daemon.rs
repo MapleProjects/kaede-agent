@@ -779,6 +779,21 @@ impl DaemonApp {
                 break;
             }
 
+            if !completion.content.trim().is_empty() {
+                let route = self
+                    .store
+                    .get_session(session_id)?
+                    .map(|s| s.route)
+                    .unwrap_or_else(|| session.route.clone());
+                self.emit(ServerEvent::StepMessage {
+                    session_id: session_id.to_string(),
+                    run_id: run_id.clone(),
+                    source_channel: channel,
+                    route,
+                    text: completion.content.clone(),
+                });
+            }
+
             used_tools = true;
             for tc in &completion.tool_calls {
                 if abort.load(Ordering::SeqCst) {

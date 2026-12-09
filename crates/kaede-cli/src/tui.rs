@@ -485,6 +485,16 @@ impl TuiState {
                     mark,
                 );
             }
+            ServerEvent::StepMessage { text, .. } => {
+                let r = std::mem::take(&mut self.live_reasoning);
+                self.live_text.clear();
+                if !r.trim().is_empty() {
+                    self.push(EntryKind::Reasoning, r);
+                }
+                if !text.trim().is_empty() {
+                    self.push(EntryKind::Assistant, text);
+                }
+            }
             ServerEvent::TurnComplete {
                 final_text, usage, ..
             } => {

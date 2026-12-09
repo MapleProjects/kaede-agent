@@ -119,6 +119,26 @@ pub async fn run_whatsapp_adapter(app: Arc<DaemonApp>) {
                         }
                         let _ = ev_tx.send(json!({ "type": "typing", "jid": jid }));
                     }
+                    ServerEvent::StepMessage {
+                        session_id,
+                        source_channel,
+                        route,
+                        text,
+                        ..
+                    } => {
+                        if !route_includes(&route, ChannelKind::WhatsApp, source_channel) {
+                            continue;
+                        }
+                        if let Some(jid) = resolve_target_jid(&ev_app, &session_id)
+                            && !text.trim().is_empty()
+                        {
+                            let _ = ev_tx.send(json!({
+                                "type": "send_text",
+                                "jid": jid,
+                                "text": text
+                            }));
+                        }
+                    }
                     ServerEvent::TurnComplete {
                         session_id,
                         source_channel,

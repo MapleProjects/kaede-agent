@@ -79,6 +79,11 @@ fn next_seed_draft_id() -> i64 {
     ((secs % 1_000_000_000) as i64).max(1)
 }
 
+fn allocate_draft_id(seq: &AtomicI64) -> i64 {
+    let raw_id = seq.fetch_add(1, Ordering::Relaxed);
+    ((raw_id.unsigned_abs() % (i32::MAX as u64 - 1)) as i64) + 1
+}
+
 fn extract_tool_command_preview(name: &str, raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -191,6 +196,13 @@ enum TgWork {
     FlushDraft {
         run_id: String,
     },
+    DeliverStepMessage {
+        run_id: String,
+        session_id: String,
+        source_channel: ChannelKind,
+        route: RouteTarget,
+        text: String,
+    },
     FailSession {
         session_id: String,
         error: String,
@@ -272,8 +284,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                             chat_id,
                             action: "typing",
                         });
-                        let raw_id = ev_draft_seq.fetch_add(1, Ordering::Relaxed);
-                        let draft_id = ((raw_id.unsigned_abs() % (i32::MAX as u64 - 1)) as i64) + 1;
+                        let draft_id = allocate_draft_id(&ev_draft_seq);
                         ev_drafts.lock().await.insert(
                             run_id.clone(),
                             ActiveDraft {
@@ -334,6 +345,29 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                             let _ = tx.send(TgWork::FlushDraft { run_id });
                         }
                     }
+                    ServerEvent::StepMessage {
+                        session_id,
+                        run_id,
+                        source_channel,
+                        route,
+                        text,
+                    } => {
+                        {
+                            let mut guard = ev_drafts.lock().await;
+                            if let Some(draft) = guard.get_mut(&run_id) {
+                                draft.buf.clear();
+                                draft.activity = Activity::Thinking;
+                                draft.dirty = true;
+                            }
+                        }
+                        let _ = tx.send(TgWork::DeliverStepMessage {
+                            run_id,
+                            session_id,
+                            source_channel,
+                            route,
+                            text,
+                        });
+                    }
                     ServerEvent::ToolStart {
                         run_id,
                         name,
@@ -345,6 +379,8 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                         {
                             let mut guard = ev_drafts.lock().await;
                             if let Some(draft) = guard.get_mut(&run_id) {
+                                // Tool execution always takes precedence so intermediate text never locks out progress cards.
+                                draft.buf.clear();
                                 draft.last_tool_name = Some(name.clone());
                                 draft.last_tool_command = (!cmd.is_empty()).then_some(cmd);
                                 draft.last_tool_running = true;
@@ -456,6 +492,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
         let out_http = http.clone();
         let out_base = base.clone();
         let out_drafts = Arc::clone(&drafts);
+        let out_draft_seq = Arc::clone(&next_draft_id);
         let out_use_native = Arc::clone(&use_native_draft);
         let edit_interval =
             Duration::from_millis(app.cfg.channels.telegram.stream_edit_ms.max(400));
@@ -545,6 +582,65 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                     })
                                 };
                                 if let Some(target) = target {
+                                    push_draft_preview(
+                                        &out_http,
+                                        &out_base,
+                                        &out_drafts,
+                                        &out_use_native,
+                                        target,
+                                    )
+                                    .await;
+                                }
+                            }
+                            TgWork::DeliverStepMessage {
+                                run_id,
+                                session_id,
+                                source_channel,
+                                route,
+                                text,
+                            } => {
+                                if !route_includes(&route, ChannelKind::Telegram, source_channel)
+                                    || text.trim().is_empty()
+                                {
+                                    continue;
+                                }
+                                let (chat_id, fallback_mid) = {
+                                    let mut guard = out_drafts.lock().await;
+                                    if let Some(d) = guard.get_mut(&run_id) {
+                                        d.has_pushed_once = false;
+                                        d.draft_id = allocate_draft_id(&out_draft_seq);
+                                        (Some(d.chat_id), d.message_id.take())
+                                    } else {
+                                        (None, None)
+                                    }
+                                };
+                                let Some(chat_id) =
+                                    chat_id.or_else(|| resolve_target_chat(&out_app, &session_id))
+                                else {
+                                    continue;
+                                };
+                                deliver_final_text(&out_http, &out_base, chat_id, fallback_mid, &text)
+                                    .await;
+                                let next_target = {
+                                    let mut guard = out_drafts.lock().await;
+                                    guard
+                                        .get_mut(&run_id)
+                                        .filter(|d| d.buf.trim().is_empty())
+                                        .map(|d| {
+                                            d.tick = d.tick.wrapping_add(1);
+                                            d.dirty = false;
+                                            d.last_edit = Instant::now();
+                                            DraftPushTarget {
+                                                run_id: run_id.clone(),
+                                                chat_id: d.chat_id,
+                                                message_id: d.message_id,
+                                                draft_id: d.draft_id,
+                                                allow_native: d.allow_native_draft,
+                                                preview: render_preview(d),
+                                            }
+                                        })
+                                };
+                                if let Some(target) = next_target {
                                     push_draft_preview(
                                         &out_http,
                                         &out_base,
@@ -2204,6 +2300,30 @@ mod tests {
         d.tick = 2;
         let b = render_preview(&d);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn clearing_buf_restores_progress_cards_after_step_message() {
+        let mut d = draft("Mensaje intermedio", Activity::Writing);
+        d.steps = vec![StepItem {
+            title: "Medir RAM".into(),
+            status: StepStatus::InProgress,
+        }];
+        let as_text = render_preview(&d);
+        assert!(as_text.contains("Mensaje intermedio"));
+        assert!(!as_text.contains("Plan · 0/1"));
+
+        // Simulates ToolStart/StepMessage clearing buffer so live progress returns cleanly.
+        d.buf.clear();
+        d.activity = Activity::Tool {
+            name: "bash".into(),
+            started: Instant::now(),
+        };
+        d.last_tool_name = Some("bash".into());
+        d.last_tool_running = true;
+        let as_progress = render_preview(&d);
+        assert!(as_progress.contains("Plan · 0/1"));
+        assert!(as_progress.contains("En ejecución · <code>bash</code>"));
     }
 
     #[test]
