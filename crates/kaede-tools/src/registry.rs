@@ -516,6 +516,29 @@ impl ToolRegistry {
                     }),
                 ));
             }
+
+            if policy.depth == 0 {
+                defs.push(tool_def(
+                    "mcp_manage",
+                    "Hotplug MCP servers at runtime without restarting the daemon or session: list status, add a server (command/args/env/deferred), remove one, reload/reconnect one or all, or persist the current set to config.toml.",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": ["list", "add", "remove", "reload", "reload_all", "persist"]
+                            },
+                            "name": { "type": "string" },
+                            "command": { "type": "string" },
+                            "args": { "type": "array", "items": { "type": "string" } },
+                            "env": { "type": "object", "additionalProperties": { "type": "string" } },
+                            "deferred": { "type": "boolean" },
+                            "timeout_secs": { "type": "integer" }
+                        },
+                        "required": ["action"]
+                    }),
+                ));
+            }
         }
 
         if self.callbacks.is_some() {

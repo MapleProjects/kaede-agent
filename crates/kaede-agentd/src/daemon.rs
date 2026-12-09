@@ -3076,6 +3076,22 @@ mod tests {
     }
 
     #[test]
+    fn auto_index_guard_rejects_home_and_accepts_project_roots() {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        assert!(!is_safe_auto_index_repo(Path::new("/")));
+        assert!(!is_safe_auto_index_repo(Path::new("/tmp")));
+        if !home.as_os_str().is_empty() {
+            assert!(!is_safe_auto_index_repo(&home));
+        }
+        let tmp = std::env::temp_dir().join(format!("kaede-guard-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert!(!is_safe_auto_index_repo(&tmp));
+        std::fs::write(tmp.join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+        assert!(is_safe_auto_index_repo(&tmp));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn collapse_repeated_call_id_shrinks_legacy_bloat() {
         let unit = "call_00_DG0rBGmd3kDyaXJK8TGE4433";
         let bloated = unit.repeat(180);
