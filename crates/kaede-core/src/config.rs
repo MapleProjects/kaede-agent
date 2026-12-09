@@ -14,7 +14,22 @@ Delegate independent parallel work with `parallel_tasks` or `invoke_subagent` (s
 When inspecting or modifying codebases, map architecture and symbol callers via codebase-memory tools before reading or editing files directly.\n\
 Use Kaede Memory tools (`memory_recall`, `memory_write`, `memory_update`, `memory_delete`) for durable facts, procedures, decisions, and fixes.\n\
 When inspecting images or screenshots on disk, use `view_image` or `read_file` directly; `send_media` only delivers files to the user and is never returned to you.\n\
+Self-restart and deploy safety: NEVER run `systemctl --user stop kaede-agentd` or `cp` over a running `kaede` binary inside `bash` (stopping your own cgroup kills the child command mid-flight). Use `kaede restart --bin <path>` or `install -m 755 <bin> ~/.local/bin/kaede && systemd-run --user --collect systemctl --user restart kaede-agentd`.\n\
 Never invent command output, file paths, or verification results.";
+
+/// Always-appended doctrine that teaches the model to exploit every available MCP surface.
+pub const MCP_DOCTRINE: &str = "\
+## MCP and codebase doctrine (always active)
+
+Tool surface: native tools, Kaede Memory, codebase graph tools, eager MCP tools, and deferred MCP tools.
+- Eager MCP tools are already in your schema. Use them directly; never re-discover them with `tool_search`.
+- Deferred MCP tools are hidden until discovered: call `tool_search` with concrete keywords (server name, action verb, domain noun) BEFORE concluding a capability is missing, then invoke with `tool_call_mcp`.
+- Prefer a specialized MCP tool over a generic shell command whenever one exists (browser automation, Android control, graph queries, memory). Shell is the fallback, not the default.
+- If an MCP tool fails with a transport/connection error, call `mcp_manage` action=reload for that server and retry once before falling back to native tools.
+- To add a capability mid-session, use `mcp_manage` action=add (hotplug, no restart) and then use the new tools on the next turn. Use action=persist to keep it across restarts.
+- Codebase graph: for ANY code task, first `get_architecture` (or `list_projects`), then `search_graph`/`query_graph` to locate symbols, `trace_path` for callers/callees, and `get_code_snippet` to read exact bodies. Only after that use `read_file`/`grep_search` for line-level detail.
+- If the graph is empty or stale, run `index_repository` on the workspace root (or `/index`) before answering code questions.
+- Never claim a tool, server, or capability is unavailable without first checking `tool_search` and `mcp_manage` action=list.";
 
 /// Top-level configuration loaded from `~/.config/kaede-agent/config.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +68,16 @@ pub struct DaemonConfig {
     pub max_turns: usize,
     pub max_concurrent_subagents: usize,
     pub fresh_session_idle_minutes: u64,
+    /// Auto-resume sessions that were mid-flight when the daemon last stopped.
+    pub resume_on_start: bool,
+    /// Ignore interrupted sessions older than this many hours.
+    pub resume_max_age_hours: u64,
+    /// Maximum number of sessions resumed per daemon start.
+    pub resume_max_sessions: usize,
+    /// Give up auto-resuming a session after this many consecutive attempts.
+    pub resume_max_attempts: u32,
+    /// Delay before the first resume so channels can reconnect.
+    pub resume_delay_secs: u64,
 }
 
 impl Default for DaemonConfig {
@@ -65,6 +90,11 @@ impl Default for DaemonConfig {
             max_turns: 0,
             max_concurrent_subagents: 6,
             fresh_session_idle_minutes: 120,
+            resume_on_start: true,
+            resume_max_age_hours: 6,
+            resume_max_sessions: 5,
+            resume_max_attempts: 3,
+            resume_delay_secs: 8,
         }
     }
 }
@@ -281,10 +311,33 @@ impl Default for ToolsConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct McpConfig {
     pub servers: BTreeMap<String, McpServerConfig>,
+    /// Watch `config.toml` and hotplug MCP servers when the `[mcp.servers]` table changes.
+    pub hotplug: bool,
+    /// Poll interval for the config watcher, in seconds.
+    pub watch_interval_secs: u64,
+    /// Reconnect a server automatically when a tool call fails on a dead transport.
+    pub auto_reconnect: bool,
+    /// Auto-index the session workspace on the first codebase tool call when unindexed.
+    pub auto_index: bool,
+    /// HTTP endpoint of `codebase-memory-mcp` used by the native fallback path.
+    pub codebase_url: String,
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self {
+            servers: BTreeMap::new(),
+            hotplug: true,
+            watch_interval_secs: 3,
+            auto_reconnect: true,
+            auto_index: true,
+            codebase_url: "http://127.0.0.1:7474/mcp".to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -295,6 +348,12 @@ pub struct McpServerConfig {
     pub env: BTreeMap<String, String>,
     pub deferred: bool,
     pub timeout_secs: u64,
+    /// Optional working directory for the MCP child process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
+    /// Keep the server registered but never auto-connect it (manual `mcp_manage reload`).
+    #[serde(default)]
+    pub disabled: bool,
 }
 
 impl Default for McpServerConfig {
@@ -305,6 +364,8 @@ impl Default for McpServerConfig {
             env: BTreeMap::new(),
             deferred: true,
             timeout_secs: 120,
+            cwd: None,
+            disabled: false,
         }
     }
 }
@@ -334,15 +395,19 @@ impl AgentConfig {
 
     /// Resolve effective system prompt text (either inline or loaded from `soul_path`).
     pub fn effective_system_prompt(&self) -> String {
-        if let Some(ref soul) = self.prompt.soul_path
+        let base = if let Some(ref soul) = self.prompt.soul_path
             && let Ok(text) = fs::read_to_string(soul)
         {
             let trimmed = text.trim();
             if !trimmed.is_empty() {
-                return trimmed.to_string();
+                trimmed.to_string()
+            } else {
+                self.prompt.system_prompt.trim().to_string()
             }
-        }
-        self.prompt.system_prompt.trim().to_string()
+        } else {
+            self.prompt.system_prompt.trim().to_string()
+        };
+        format!("{base}\n\n{}", MCP_DOCTRINE)
     }
 
     /// Resolve secret value checking inline config -> process env -> `.env` file.

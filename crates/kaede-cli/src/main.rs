@@ -80,6 +80,16 @@ enum Commands {
         #[arg(long)]
         force: bool,
     },
+    /// Safely deploy/restart kaede-agentd outside the caller cgroup (via systemd-run)
+    Restart {
+        #[arg(long)]
+        bin: Option<PathBuf>,
+    },
+    /// External supervisor loop that keeps kaede-agentd running even after accidental stops or hangs
+    Watchdog {
+        #[arg(long, default_value_t = 10)]
+        interval_secs: u64,
+    },
     /// Query or maintain embedded Kaede Memory directly
     Memory {
         #[command(subcommand)]
@@ -255,6 +265,8 @@ async fn main() -> anyhow::Result<()> {
         },
         Some(Commands::Daemon) => run_daemon(cfg, paths).await,
         Some(Commands::Init { force }) => cmd_init(&paths, force).await,
+        Some(Commands::Restart { bin }) => cmd_restart(bin.as_deref()),
+        Some(Commands::Watchdog { interval_secs }) => cmd_watchdog(&cfg, interval_secs).await,
         Some(Commands::Ask {
             prompt,
             session,
@@ -280,6 +292,11 @@ async fn cmd_ask(
     let images: Vec<ImageAttachment> = image_paths
         .into_iter()
         .map(|source| ImageAttachment {
+            name: std::path::Path::new(&source)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(str::to_string),
+            size: std::fs::metadata(&source).ok().map(|m| m.len()),
             source,
             mime: "image/jpeg".to_string(),
             caption: None,
@@ -498,16 +515,24 @@ async fn cmd_init(paths: &KaedePaths, force: bool) -> anyhow::Result<()> {
         std::fs::write(&unit_path, unit)?;
         println!("Installed systemd user unit template at {}", unit_path.display());
 
+        let watchdog_path = cfg_dir.join("kaede-watchdog.service");
+        let watchdog_unit = build_watchdog_systemd_unit(&exe);
+        std::fs::write(&watchdog_path, watchdog_unit)?;
+        println!("Installed systemd watchdog unit at {}", watchdog_path.display());
+
         let reload_ok = Command::new("systemctl")
             .args(["--user", "daemon-reload"])
             .status()
             .is_ok_and(|s| s.success());
         let enable_ok = Command::new("systemctl")
-            .args(["--user", "enable", "kaede-agentd.service"])
+            .args(["--user", "enable", "kaede-agentd.service", "kaede-watchdog.service"])
             .status()
             .is_ok_and(|s| s.success());
         if reload_ok && enable_ok {
-            println!("Enabled kaede-agentd.service in systemd user manager");
+            let _ = Command::new("systemctl")
+                .args(["--user", "start", "kaede-watchdog.service"])
+                .status();
+            println!("Enabled kaede-agentd.service and kaede-watchdog.service in systemd user manager");
         }
         if let Ok(user) = std::env::var("USER")
             && !user.trim().is_empty()
@@ -545,6 +570,168 @@ fn build_systemd_user_unit(exe: &str) -> String {
          [Install]\n\
          WantedBy=default.target\n"
     )
+}
+
+fn build_watchdog_systemd_unit(exe: &str) -> String {
+    format!(
+        "[Unit]\n\
+         Description=Kaede Agent External Watchdog\n\
+         After=default.target\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/bin\n\
+         ExecStart={exe} watchdog --interval-secs 10\n\
+         Restart=always\n\
+         RestartSec=5\n\
+         \n\
+         [Install]\n\
+         WantedBy=default.target\n"
+    )
+}
+
+fn shell_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\"'\"'"))
+}
+
+/// Atomically install an optional binary and restart `kaede-agentd` from a detached systemd transient unit.
+fn cmd_restart(bin_path: Option<&std::path::Path>) -> anyhow::Result<()> {
+    let mut script_parts = Vec::new();
+    if let Some(src) = bin_path {
+        if !src.is_file() {
+            bail!("binary does not exist: {}", src.display());
+        }
+        let target = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .context("HOME is not set")?
+            .join(".local/bin/kaede");
+        script_parts.push(format!(
+            "install -m 755 {} {}",
+            shell_quote(&src.display().to_string()),
+            shell_quote(&target.display().to_string())
+        ));
+    }
+    script_parts.push("systemctl --user restart kaede-agentd.service".to_string());
+    let script = script_parts.join(" && ");
+
+    let unit_name = format!(
+        "kaede-self-restart-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_millis().rem_euclid(100_000)
+    );
+    let sd_run = Command::new("systemd-run")
+        .args([
+            "--user",
+            "--unit",
+            &unit_name,
+            "--collect",
+            "--property=Type=oneshot",
+            "sh",
+            "-c",
+            &script,
+        ])
+        .status();
+
+    match sd_run {
+        Ok(s) if s.success() => {
+            println!("Dispatched detached restart unit {unit_name}");
+            Ok(())
+        }
+        _ => {
+            let st = Command::new("sh")
+                .args(["-c", &script])
+                .status()
+                .context("failed to execute fallback restart command")?;
+            if !st.success() {
+                bail!("restart command failed with {st}");
+            }
+            println!("Restarted kaede-agentd.service");
+            Ok(())
+        }
+    }
+}
+
+fn systemctl_user_stdout(args: &[&str]) -> Option<String> {
+    let out = Command::new("systemctl").arg("--user").args(args).output().ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn service_is_enabled_for_watchdog() -> bool {
+    matches!(
+        systemctl_user_stdout(&["is-enabled", "kaede-agentd.service"]).as_deref(),
+        Some("enabled" | "enabled-runtime" | "static" | "indirect")
+    )
+}
+
+/// Independent supervisor loop that starts stopped `kaede-agentd` and restarts wedged daemons.
+async fn cmd_watchdog(cfg: &AgentConfig, interval_secs: u64) -> anyhow::Result<()> {
+    let poll = std::time::Duration::from_secs(interval_secs.max(3));
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(4))
+        .build()?;
+    let health_url = format!("http://{}/health", cfg.daemon.bind);
+    let mut unhealthy_streak = 0u32;
+
+    tracing::info!(
+        interval_secs = poll.as_secs(),
+        health_url = %health_url,
+        "kaede-watchdog started"
+    );
+
+    loop {
+        if !service_is_enabled_for_watchdog() {
+            unhealthy_streak = 0;
+            tokio::time::sleep(poll).await;
+            continue;
+        }
+
+        let state = systemctl_user_stdout(&["is-active", "kaede-agentd.service"])
+            .unwrap_or_else(|| "unknown".to_string());
+        match state.as_str() {
+            "activating" | "deactivating" | "reloading" => {
+                unhealthy_streak = 0;
+            }
+            "inactive" | "failed" | "unknown" => {
+                unhealthy_streak = 0;
+                // Brief grace period so an intentional `systemctl restart` isn't raced.
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                let recheck = systemctl_user_stdout(&["is-active", "kaede-agentd.service"])
+                    .unwrap_or_else(|| "unknown".to_string());
+                if matches!(recheck.as_str(), "inactive" | "failed" | "unknown") {
+                    tracing::warn!(state = %recheck, "kaede-agentd is down; starting via watchdog");
+                    let _ = Command::new("systemctl")
+                        .args(["--user", "start", "kaede-agentd.service"])
+                        .status();
+                }
+            }
+            "active" => {
+                let healthy = http
+                    .get(&health_url)
+                    .send()
+                    .await
+                    .is_ok_and(|r| r.status().is_success());
+                if healthy {
+                    unhealthy_streak = 0;
+                } else {
+                    unhealthy_streak += 1;
+                    tracing::warn!(
+                        streak = unhealthy_streak,
+                        "kaede-agentd active in systemd but /health check failed"
+                    );
+                    if unhealthy_streak >= 3 {
+                        unhealthy_streak = 0;
+                        tracing::error!("kaede-agentd unresponsive after 3 probes; restarting");
+                        let _ = Command::new("systemctl")
+                            .args(["--user", "restart", "kaede-agentd.service"])
+                            .status();
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        tokio::time::sleep(poll).await;
+    }
 }
 
 fn dirs_systemd_user() -> Option<PathBuf> {
@@ -727,5 +914,9 @@ mod tests {
         assert!(unit.contains("Environment=PATH=%h/.local/bin:%h/.cargo/bin:"));
         assert!(unit.contains("ExecStart=/home/maple/.local/bin/kaede daemon"));
         assert!(unit.contains("WantedBy=default.target"));
+
+        let wd = build_watchdog_systemd_unit("/home/maple/.local/bin/kaede");
+        assert!(wd.contains("ExecStart=/home/maple/.local/bin/kaede watchdog --interval-secs 10"));
+        assert!(wd.contains("WantedBy=default.target"));
     }
 }

@@ -66,7 +66,45 @@ pub fn parse_control_command(text: &str) -> Option<ControlCommand> {
         }
         "/abort" | "/stop" => Some(ControlCommand::Abort),
         "/compact" => Some(ControlCommand::Compact),
+        "/mcp" => Some(parse_mcp_command(arg)),
+        "/index" | "/codebase" => Some(ControlCommand::CodebaseIndex {
+            path: if arg.is_empty() {
+                None
+            } else {
+                Some(arg.to_string())
+            },
+        }),
         _ => None,
+    }
+}
+
+/// Parse `/mcp` subcommands: `list`, `add <name> <command> [args...]`, `remove <name>`, `reload [name]`.
+pub fn parse_mcp_command(arg: &str) -> ControlCommand {
+    let mut parts = arg.split_whitespace();
+    let sub = parts.next().unwrap_or("list").to_lowercase();
+    match sub.as_str() {
+        "add" => {
+            let name = parts.next().unwrap_or("").to_string();
+            let command = parts.next().unwrap_or("").to_string();
+            let args: Vec<String> = parts.map(str::to_string).collect();
+            ControlCommand::McpAdd {
+                name,
+                command,
+                args,
+                env: Default::default(),
+                deferred: None,
+                timeout_secs: None,
+                persist: true,
+            }
+        }
+        "remove" | "rm" | "del" => ControlCommand::McpRemove {
+            name: parts.next().unwrap_or("").to_string(),
+            persist: true,
+        },
+        "reload" | "restart" | "reconnect" => ControlCommand::McpReload {
+            name: parts.next().unwrap_or("").to_string(),
+        },
+        _ => ControlCommand::McpList,
     }
 }
 

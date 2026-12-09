@@ -195,6 +195,7 @@ pub struct ToolRegistry {
     jobs: JobManager,
     blobs_dir: PathBuf,
     callbacks: Option<Arc<dyn AgentCallbacks>>,
+    config_path: PathBuf,
 }
 
 impl ToolRegistry {
@@ -204,6 +205,7 @@ impl ToolRegistry {
         mcp: Arc<McpManager>,
         blobs_dir: PathBuf,
         callbacks: Option<Arc<dyn AgentCallbacks>>,
+        config_path: PathBuf,
     ) -> Self {
         Self {
             cfg,
@@ -212,7 +214,18 @@ impl ToolRegistry {
             jobs: JobManager::default(),
             blobs_dir,
             callbacks,
+            config_path,
         }
+    }
+
+    /// Live MCP manager handle (hotplug-aware).
+    pub fn mcp(&self) -> &Arc<McpManager> {
+        &self.mcp
+    }
+
+    /// Path of the `config.toml` used for `mcp_manage persist`.
+    pub fn config_path(&self) -> &std::path::Path {
+        &self.config_path
     }
 
     pub fn jobs(&self) -> &JobManager {
@@ -220,16 +233,21 @@ impl ToolRegistry {
     }
 
     /// Return deterministically sorted tool schemas to preserve LLM KV prefix caching.
-    pub fn tool_definitions(&self, depth: usize) -> Vec<ToolDefinition> {
+    pub async fn tool_definitions(&self, depth: usize) -> Vec<ToolDefinition> {
         self.tool_definitions_with_policy(ToolPolicy {
             depth,
             read_only: false,
             allow_mcp: true,
             allow_subagents: depth < 2,
         })
+        .await
     }
 
-    pub fn tool_definitions_with_policy(&self, policy: ToolPolicy) -> Vec<ToolDefinition> {
+    /// Build the tool schema list for one LLM turn.
+    ///
+    /// MCP servers are read live from the hotplug manager, so servers added or
+    /// removed mid-session show up on the very next turn without a restart.
+    pub async fn tool_definitions_with_policy(&self, policy: ToolPolicy) -> Vec<ToolDefinition> {
         let mut defs = vec![
             tool_def(
                 "find_files",
@@ -451,7 +469,7 @@ impl ToolRegistry {
         }
 
         // Built-in codebase graph navigation tools (surfaced directly without MCP prefix).
-        for spec in self.mcp.codebase_tools() {
+        for spec in self.mcp.codebase_tools().await {
             if policy.read_only && spec.tool_name == "delete_project" {
                 continue;
             }
@@ -463,7 +481,7 @@ impl ToolRegistry {
         }
 
         if policy.allow_mcp {
-            for spec in self.mcp.eager_tools() {
+            for spec in self.mcp.eager_tools().await {
                 defs.push(tool_def(
                     &spec.exposed_name,
                     &spec.description,
@@ -471,7 +489,7 @@ impl ToolRegistry {
                 ));
             }
 
-            if self.mcp.has_deferred() {
+            if self.mcp.has_deferred().await {
                 defs.push(tool_def(
                     "tool_search",
                     "Discover deferred MCP tools and inspect their JSON argument schemas.",
@@ -1017,7 +1035,7 @@ impl ToolRegistry {
                 }
                 let query = req_str(&args, "query")?;
                 let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
-                let hits = self.mcp.search_deferred(query, limit.clamp(1, 20));
+                let hits = self.mcp.search_deferred(query, limit.clamp(1, 20)).await;
                 if hits.is_empty() {
                     return Ok(ToolOutput::ok("No deferred MCP tools matched.".to_string()));
                 }
@@ -1314,13 +1332,115 @@ impl ToolRegistry {
                     other => bail!("unknown schedule action '{other}'"),
                 }
             }
+            "mcp_manage" => {
+                if !ctx.allow_mcp {
+                    bail!("MCP tools disabled in this subagent");
+                }
+                let action = req_str(&args, "action")?;
+                match action {
+                    "list" => Ok(ToolOutput::ok(self.mcp.render_status().await)),
+                    "add" => {
+                        let name = req_str(&args, "name")?;
+                        let command = req_str(&args, "command")?;
+                        let mut cfg = kaede_core::config::McpServerConfig {
+                            command: command.to_string(),
+                            ..Default::default()
+                        };
+                        if let Some(arr) = args.get("args").and_then(|v| v.as_array()) {
+                            cfg.args = arr
+                                .iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect();
+                        }
+                        if let Some(obj) = args.get("env").and_then(|v| v.as_object()) {
+                            for (k, v) in obj {
+                                if let Some(sv) = v.as_str() {
+                                    cfg.env.insert(k.clone(), sv.to_string());
+                                }
+                            }
+                        }
+                        cfg.deferred = args
+                            .get("deferred")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true);
+                        if let Some(t) = args.get("timeout_secs").and_then(|v| v.as_u64()) {
+                            cfg.timeout_secs = t;
+                        }
+                        let n = self.mcp.add_server(name, cfg).await?;
+                        Ok(ToolOutput::ok(format!(
+                            "MCP server '{name}' hotplugged with {n} tool(s). Available on the next turn."
+                        )))
+                    }
+                    "remove" => {
+                        let name = req_str(&args, "name")?;
+                        let removed = self.mcp.remove_server(name).await;
+                        Ok(ToolOutput::ok(if removed {
+                            format!("MCP server '{name}' removed; its tools are gone from the next turn.")
+                        } else {
+                            format!("No MCP server named '{name}'.")
+                        }))
+                    }
+                    "reload" => {
+                        let name = req_str(&args, "name")?;
+                        let n = self.mcp.reload_server(name).await?;
+                        Ok(ToolOutput::ok(format!("MCP server '{name}' reconnected with {n} tool(s).")))
+                    }
+                    "reload_all" => Ok(ToolOutput::ok(self.mcp.reload_all(None).await?)),
+                    "persist" => {
+                        let statuses = self.mcp.statuses().await;
+                        let mut map = std::collections::BTreeMap::new();
+                        for st in statuses {
+                            map.insert(
+                                st.name.clone(),
+                                kaede_core::config::McpServerConfig {
+                                    command: st.command,
+                                    args: st.args,
+                                    env: Default::default(),
+                                    deferred: st.deferred,
+                                    timeout_secs: 120,
+                                    cwd: None,
+                                    disabled: false,
+                                },
+                            );
+                        }
+                        let mut cfg = self.cfg.clone();
+                        cfg.mcp.servers = map;
+                        let path = self.config_path.clone();
+                        cfg.save(&path)?;
+                        Ok(ToolOutput::ok(format!(
+                            "Persisted {} MCP server(s) to {}",
+                            cfg.mcp.servers.len(),
+                            path.display()
+                        )))
+                    }
+                    other => bail!("unknown mcp_manage action '{other}'"),
+                }
+            }
             other => {
-                if self.mcp.has_codebase_tool(other) {
-                    Ok(ToolOutput::ok(
-                        self.mcp
-                            .call_direct(crate::mcp::CODEBASE_SERVER_NAME, other, args)
-                            .await?,
-                    ))
+                if self.mcp.has_codebase_tool(other).await {
+                    match self
+                        .mcp
+                        .call_direct(crate::mcp::CODEBASE_SERVER_NAME, other, args.clone())
+                        .await
+                    {
+                        Ok(text) => Ok(ToolOutput::ok(text)),
+                        Err(mcp_err) => {
+                            // Native fallback: talk to the same server over HTTP JSON-RPC.
+                            match crate::codebase::call_http(other, args.clone()).await {
+                                Ok(text) => Ok(ToolOutput::ok(text)),
+                                Err(http_err) => bail!(
+                                    "{mcp_err}\nHTTP fallback failed: {http_err}\n\n{}",
+                                    crate::codebase::recovery_hint()
+                                ),
+                            }
+                        }
+                    }
+                } else if crate::codebase::is_codebase_tool(other) {
+                    // MCP server not connected at all: go straight to the HTTP path.
+                    match crate::codebase::call_http(other, args.clone()).await {
+                        Ok(text) => Ok(ToolOutput::ok(text)),
+                        Err(err) => bail!("{err}\n\n{}", crate::codebase::recovery_hint()),
+                    }
                 } else if ctx.allow_mcp
                     && let Some(res) = self.mcp.call_exposed(other, args).await
                 {
@@ -1403,6 +1523,8 @@ fn load_image_tool_output(path: &std::path::Path) -> anyhow::Result<ToolOutput> 
             source: path.display().to_string(),
             mime,
             caption: None,
+            name: path.file_name().and_then(|s| s.to_str()).map(str::to_string),
+            size: Some(bytes as u64),
         }],
     ))
 }

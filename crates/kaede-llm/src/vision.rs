@@ -158,6 +158,8 @@ mod tests {
                 source: data_url,
                 mime: "image/png".into(),
                 caption: None,
+                name: None,
+                size: None,
             },
             1568,
         )
@@ -181,6 +183,8 @@ mod tests {
                 source: data_url,
                 mime: "image/png".into(),
                 caption: None,
+                name: None,
+                size: None,
             },
             1568,
         )

@@ -47,6 +47,8 @@ const SLASH_HINTS: &[(&str, &str)] = &[
     ("/cwd", "Change workspace directory (/cwd <dir>)"),
     ("/rename", "Rename current session (/rename <title>)"),
     ("/route", "all | origin | telegram | whatsapp | tui"),
+    ("/mcp", "MCP servers: list | add <name> <cmd> [args] | remove <name> | reload [name]"),
+    ("/index", "Index the workspace into the codebase graph (/index [path])"),
     ("/compact", "Summarize older turns preserving cache tail"),
     ("/abort", "Stop current generation immediately (Esc / Ctrl+X)"),
     ("/help", "Show all commands and keybindings"),
@@ -1465,6 +1467,8 @@ fn extract_at_images(input: &str, cwd: &Path) -> (String, Vec<ImageAttachment>) 
                         source: expanded.display().to_string(),
                         mime: mime.to_string(),
                         caption: None,
+                        name: expanded.file_name().and_then(|s| s.to_str()).map(str::to_string),
+                        size: std::fs::metadata(&expanded).ok().map(|m| m.len()),
                     });
                     continue;
                 }
@@ -1543,6 +1547,14 @@ fn parse_tui_command(text: &str, current_session: &mut String) -> Option<Control
         }
         "/abort" | "/stop" => Some(ControlCommand::Abort),
         "/compact" => Some(ControlCommand::Compact),
+        "/mcp" => Some(kaede_agentd::channels::parse_mcp_command(arg)),
+        "/index" | "/codebase" => Some(ControlCommand::CodebaseIndex {
+            path: if arg.is_empty() {
+                None
+            } else {
+                Some(arg.to_string())
+            },
+        }),
         _ => None,
     }
 }

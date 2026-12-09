@@ -61,6 +61,38 @@ pub struct ImageAttachment {
     pub mime: String,
     #[serde(default)]
     pub caption: Option<String>,
+    /// Original file name as sent by the user (Telegram `document.file_name`, WhatsApp media name).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Size in bytes when known by the channel.
+    #[serde(default)]
+    pub size: Option<u64>,
+}
+
+impl ImageAttachment {
+    /// Build an attachment from a local path, inferring MIME from magic bytes/extension.
+    pub fn from_path(path: impl Into<String>, mime: impl Into<String>) -> Self {
+        Self {
+            source: path.into(),
+            mime: mime.into(),
+            caption: None,
+            name: None,
+            size: None,
+        }
+    }
+
+    /// True when the attachment is a raster image the vision pipeline can inline.
+    pub fn is_raster_image(&self) -> bool {
+        matches!(
+            self.mime.as_str(),
+            "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif"
+        )
+    }
+
+    /// Human-readable label: original file name when known, otherwise the local path.
+    pub fn label(&self) -> &str {
+        self.name.as_deref().unwrap_or(self.source.as_str())
+    }
 }
 
 /// Outgoing file or media artifact emitted during a turn.
@@ -259,6 +291,25 @@ pub struct BackgroundTaskInfo {
     pub elapsed_secs: u64,
 }
 
+/// Session that was mid-flight when the daemon stopped, detected at startup.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InterruptedSession {
+    pub session_id: String,
+    pub title: String,
+    pub cwd: String,
+    /// Why the session is considered interrupted (turn cut, tool calls pending, steps open).
+    pub reason: String,
+    /// Role of the last persisted message (`user`, `tool`, `assistant`).
+    pub last_role: String,
+    /// Steps still marked `in_progress` or `pending`.
+    #[serde(default)]
+    pub pending_steps: Vec<StepItem>,
+    /// How many times this session was already auto-resumed after a restart.
+    #[serde(default)]
+    pub resume_attempts: u32,
+    pub updated_at: String,
+}
+
 /// Multiple-choice prompt specification sent via `ask_question`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuestionSpec {
@@ -343,6 +394,40 @@ pub enum ControlCommand {
     },
     Compact,
     Abort,
+    /// List MCP servers with live connection status and tool counts.
+    McpList,
+    /// Hotplug a new MCP server at runtime (no daemon restart).
+    McpAdd {
+        name: String,
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: std::collections::BTreeMap<String, String>,
+        #[serde(default)]
+        deferred: Option<bool>,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+        /// Persist the server into `config.toml` so it survives restarts.
+        #[serde(default)]
+        persist: bool,
+    },
+    /// Remove an MCP server at runtime.
+    McpRemove {
+        name: String,
+        #[serde(default)]
+        persist: bool,
+    },
+    /// Reconnect one MCP server (`name`) or every server (`name` empty).
+    McpReload {
+        #[serde(default)]
+        name: String,
+    },
+    /// Index the session workspace into the codebase graph.
+    CodebaseIndex {
+        #[serde(default)]
+        path: Option<String>,
+    },
 }
 
 /// Frames sent from clients (`kaede` TUI/CLI, channel bridges) to `kaede-agentd`.

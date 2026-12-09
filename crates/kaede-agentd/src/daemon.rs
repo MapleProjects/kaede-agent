@@ -6,9 +6,9 @@ use chrono::{DateTime, Utc};
 use kaede_core::config::AgentConfig;
 use kaede_core::paths::KaedePaths;
 use kaede_core::protocol::{
-    BackgroundTaskInfo, ChannelKind, ControlCommand, ImageAttachment, MediaDelivery,
-    PendingQuestion, QuestionSpec, ServerEvent, SessionMode, SessionSummary, StepItem,
-    StoredMessage, SubagentInfo, SubagentStatus, UsageMetrics,
+    BackgroundTaskInfo, ChannelKind, ControlCommand, ImageAttachment, InterruptedSession,
+    MediaDelivery, PendingQuestion, QuestionSpec, ServerEvent, SessionMode, SessionSummary,
+    StepItem, StepStatus, StoredMessage, SubagentInfo, SubagentStatus, UsageMetrics,
 };
 use kaede_core::store::{ScheduledJob, StateStore};
 use kaede_llm::{
@@ -202,6 +202,8 @@ impl DaemonApp {
                     env: Default::default(),
                     deferred: false,
                     timeout_secs: 120,
+                    cwd: None,
+                    disabled: false,
                 },
             );
         }
@@ -256,6 +258,7 @@ impl DaemonApp {
             Arc::clone(&app.mcp),
             app.paths.blobs_dir.clone(),
             Some(Arc::clone(&app) as Arc<dyn AgentCallbacks>),
+            app.paths.config_file.clone(),
         ));
 
         let (job_tx, mut job_rx) = mpsc::unbounded_channel::<JobFinishedEvent>();
@@ -642,6 +645,218 @@ impl DaemonApp {
                 let count = self.compact_session(session_id).await?;
                 Ok(format!("Compacted {count} older messages"))
             }
+            ControlCommand::McpList => Ok(self.mcp.render_status().await),
+            ControlCommand::McpAdd {
+                name,
+                command,
+                args,
+                env,
+                deferred,
+                timeout_secs,
+                persist,
+            } => {
+                let mut cfg = kaede_core::config::McpServerConfig {
+                    command,
+                    args,
+                    env,
+                    deferred: deferred.unwrap_or(true),
+                    timeout_secs: timeout_secs.unwrap_or(120),
+                    cwd: None,
+                    disabled: false,
+                };
+                if cfg.timeout_secs == 0 {
+                    cfg.timeout_secs = 120;
+                }
+                let tools = self.mcp.add_server(&name, cfg.clone()).await?;
+                let mut msg = format!(
+                    "MCP server '{name}' hotplugged with {tools} tool(s); available on the next turn."
+                );
+                if persist {
+                    self.persist_mcp_server(&name, Some(cfg)).await?;
+                    msg.push_str(" Persisted to config.toml.");
+                }
+                self.emit(ServerEvent::Notice {
+                    session_id: session_id.to_string(),
+                    level: "info".to_string(),
+                    message: msg.clone(),
+                });
+                Ok(msg)
+            }
+            ControlCommand::McpRemove { name, persist } => {
+                let removed = self.mcp.remove_server(&name).await;
+                let mut msg = if removed {
+                    format!("MCP server '{name}' removed; its tools are gone from the next turn.")
+                } else {
+                    format!("No MCP server named '{name}'.")
+                };
+                if persist {
+                    self.persist_mcp_server(&name, None).await?;
+                    msg.push_str(" Removed from config.toml.");
+                }
+                Ok(msg)
+            }
+            ControlCommand::McpReload { name } => {
+                if name.trim().is_empty() {
+                    Ok(self.mcp.reload_all(None).await?)
+                } else {
+                    let n = self.mcp.reload_server(&name).await?;
+                    Ok(format!("MCP server '{name}' reconnected with {n} tool(s)."))
+                }
+            }
+            ControlCommand::CodebaseIndex { path } => {
+                let target = path.unwrap_or_else(|| {
+                    self.store
+                        .get_session(session_id)
+                        .ok()
+                        .flatten()
+                        .map(|s| s.cwd)
+                        .unwrap_or_else(|| ".".to_string())
+                });
+                let args = serde_json::json!({ "repo_path": target });
+                let out = match self
+                    .mcp
+                    .call_direct(kaede_tools::mcp::CODEBASE_SERVER_NAME, "index_repository", args.clone())
+                    .await
+                {
+                    Ok(text) => text,
+                    Err(err) => {
+                        let http = kaede_tools::codebase_call_http("index_repository", args).await;
+                        match http {
+                            Ok(text) => text,
+                            Err(http_err) => format!(
+                                "Indexing failed.\nMCP: {err}\nHTTP: {http_err}\n\n{}",
+                                kaede_tools::codebase::recovery_hint()
+                            ),
+                        }
+                    }
+                };
+                Ok(out)
+            }
+        }
+    }
+
+    /// Self-healing wrapper around tool execution.
+    ///
+    /// - MCP transport failures trigger a hotplug reconnect of the owning server and one retry.
+    /// - Codebase graph tools auto-index the workspace when the project is unknown.
+    async fn recover_tool_failure(
+        &self,
+        tool_name: &str,
+        raw_args: &str,
+        first: kaede_tools::ToolOutput,
+        ctx: &ToolExecutionContext,
+        registry: &Arc<ToolRegistry>,
+    ) -> kaede_tools::ToolOutput {
+        if first.ok {
+            return first;
+        }
+        let lower = first.text.to_lowercase();
+        let transport_dead = lower.contains("closed stdout")
+            || lower.contains("not connected")
+            || lower.contains("mcp timeout")
+            || lower.contains("failed to write mcp request")
+            || lower.contains("unknown mcp server")
+            || lower.contains("response channel dropped");
+        if transport_dead && self.cfg.mcp.auto_reconnect {
+            let server = self
+                .mcp
+                .statuses()
+                .await
+                .into_iter()
+                .find(|st| {
+                    tool_name.starts_with(&format!("{}__", st.name.replace('-', "_")))
+                        || (st.name == kaede_tools::mcp::CODEBASE_SERVER_NAME
+                            && kaede_tools::is_codebase_tool(tool_name))
+                })
+                .map(|st| st.name);
+            if let Some(server) = server {
+                tracing::warn!(server = %server, tool = %tool_name, "MCP transport failure; hotplug reconnect + retry");
+                if self.mcp.reload_server(&server).await.is_ok() {
+                    let retry = registry.execute(tool_name, raw_args, ctx).await;
+                    if retry.ok {
+                        return retry;
+                    }
+                }
+            }
+        }
+
+        if self.cfg.mcp.auto_index
+            && kaede_tools::is_codebase_tool(tool_name)
+            && (lower.contains("not indexed")
+                || lower.contains("no project")
+                || lower.contains("unknown project")
+                || lower.contains("project not found"))
+        {
+            let repo = ctx.cwd.display().to_string();
+            tracing::info!(repo = %repo, "codebase project missing; auto-indexing workspace");
+            let args = serde_json::json!({ "repo_path": repo });
+            let _ = self
+                .mcp
+                .call_direct(
+                    kaede_tools::mcp::CODEBASE_SERVER_NAME,
+                    "index_repository",
+                    args.clone(),
+                )
+                .await
+                .or(kaede_tools::codebase_call_http("index_repository", args).await);
+        }
+        first
+    }
+
+    /// Persist (or delete) one MCP server entry in `config.toml` without touching the rest of the file.
+    async fn persist_mcp_server(
+        &self,
+        name: &str,
+        cfg: Option<kaede_core::config::McpServerConfig>,
+    ) -> anyhow::Result<()> {
+        let path = self.paths.config_file.clone();
+        let mut disk = AgentConfig::load(&self.paths).unwrap_or_else(|_| self.cfg.clone());
+        match cfg {
+            Some(c) => {
+                disk.mcp.servers.insert(name.to_string(), c);
+            }
+            None => {
+                disk.mcp.servers.remove(name);
+            }
+        }
+        disk.save(&path)?;
+        tracing::info!(server = %name, path = %path.display(), "MCP config persisted");
+        Ok(())
+    }
+
+    /// Watch `config.toml` and hotplug MCP servers when the `[mcp.servers]` table changes.
+    pub async fn watch_mcp_config(self: &Arc<Self>) {
+        if !self.cfg.mcp.hotplug {
+            tracing::info!("MCP config hotplug disabled");
+            return;
+        }
+        let interval = Duration::from_secs(self.cfg.mcp.watch_interval_secs.max(1));
+        let path = self.paths.config_file.clone();
+        let mut last_stamp = file_stamp(&path);
+        loop {
+            tokio::time::sleep(interval).await;
+            let stamp = file_stamp(&path);
+            if stamp == last_stamp {
+                continue;
+            }
+            last_stamp = stamp;
+            let Ok(disk) = AgentConfig::load(&self.paths) else {
+                tracing::warn!("config.toml changed but failed to parse; keeping current MCP set");
+                continue;
+            };
+            match self.mcp.sync_with_config(&disk.mcp.servers).await {
+                Ok(changes) if !changes.is_empty() => {
+                    let summary = changes.join(", ");
+                    tracing::info!(changes = %summary, "MCP hotplug applied from config.toml");
+                    self.emit(ServerEvent::Notice {
+                        session_id: String::new(),
+                        level: "info".to_string(),
+                        message: format!("MCP hotplug: {summary}"),
+                    });
+                }
+                Ok(_) => {}
+                Err(err) => tracing::warn!(error = %err, "MCP hotplug sync failed"),
+            }
         }
     }
 
@@ -910,6 +1125,23 @@ impl DaemonApp {
             timestamp: Utc::now().to_rfc3339(),
         });
 
+        let _ = self.store.repair_dangling_tool_calls(session_id);
+        if self.store.tail_role(session_id).ok().flatten().as_deref() == Some("user") {
+            let _ = self.store.append_message(
+                session_id,
+                "assistant",
+                "[Turno previo interrumpido antes de completar respuesta.]",
+                "",
+                &[],
+                None,
+                None,
+                &[],
+                None,
+                channel,
+            );
+        }
+        let _ = self.store.mark_turn_in_progress(session_id, true);
+
         let preflight = self.memory.preflight("user", user_text).await;
         let preflight_ctx = preflight.as_ref().map(|p| p.block.clone());
         if let Some(ref pf) = preflight {
@@ -938,12 +1170,14 @@ impl DaemonApp {
         let system_prompt = self.cfg.effective_system_prompt();
         let registry = self.tool_registry().await;
         let read_only_mode = session.mode == SessionMode::Plan;
-        let tools = registry.tool_definitions_with_policy(ToolPolicy {
-            depth: 0,
-            read_only: read_only_mode,
-            allow_mcp: true,
-            allow_subagents: true,
-        });
+        let tools = registry
+            .tool_definitions_with_policy(ToolPolicy {
+                depth: 0,
+                read_only: read_only_mode,
+                allow_mcp: true,
+                allow_subagents: true,
+            })
+            .await;
         let cwd_path = PathBuf::from(&session.cwd);
 
         let mut turn_usage = UsageMetrics::default();
@@ -1273,20 +1507,17 @@ impl DaemonApp {
                         diff: None,
                     }
                 } else {
-                    registry
-                        .execute(
-                            &tc.name,
-                            &tc.arguments,
-                            &ToolExecutionContext {
-                                session_id: session_id.to_string(),
-                                cwd: current_cwd.clone(),
-                                depth: 0,
-                                read_only: read_only_mode,
-                                allow_mcp: true,
-                                allow_subagents: true,
-                                cancel: Some(ctrl.tool_yield_signal.clone()),
-                            },
-                        )
+                    let exec_ctx = ToolExecutionContext {
+                        session_id: session_id.to_string(),
+                        cwd: current_cwd.clone(),
+                        depth: 0,
+                        read_only: read_only_mode,
+                        allow_mcp: true,
+                        allow_subagents: true,
+                        cancel: Some(ctrl.tool_yield_signal.clone()),
+                    };
+                    let first = registry.execute(&tc.name, &tc.arguments, &exec_ctx).await;
+                    self.recover_tool_failure(&tc.name, &tc.arguments, first, &exec_ctx, &registry)
                         .await
                 };
 
@@ -1342,6 +1573,29 @@ impl DaemonApp {
             let _ = self.compact_session(session_id).await;
         }
 
+        if abort.load(Ordering::SeqCst) {
+            let _ = self.store.repair_dangling_tool_calls(session_id);
+            if matches!(
+                self.store.tail_role(session_id).ok().flatten().as_deref(),
+                Some("user") | Some("tool")
+            ) {
+                let _ = self.store.append_message(
+                    session_id,
+                    "assistant",
+                    "[Turno detenido por el usuario (/abort).]",
+                    "",
+                    &[],
+                    None,
+                    None,
+                    &[],
+                    None,
+                    active_channel,
+                );
+            }
+        }
+        let _ = self.store.reset_resume_attempts(session_id);
+        let _ = self.store.mark_turn_in_progress(session_id, false);
+
         if let Some(updated) = self.store.get_session(session_id)? {
             self.emit(ServerEvent::SessionUpdated {
                 session: updated.clone(),
@@ -1389,7 +1643,7 @@ impl DaemonApp {
             return;
         }
         let items = std::mem::take(pending);
-        let sources: Vec<String> = items.iter().map(|(_, i)| i.source.clone()).collect();
+        let sources: Vec<String> = items.iter().map(|(_, i)| i.label().to_string()).collect();
         let imgs: Vec<ImageAttachment> = items.into_iter().map(|(_, i)| i).collect();
         let header = format!(
             "Attached image(s) from tool output ({}):",
@@ -1415,8 +1669,13 @@ impl DaemonApp {
         if images.is_empty() || !self.cfg.provider.supports_vision {
             return MessageContent::Text(text_body);
         }
+        // Only raster images can be inlined; documents/audio/video stay as local paths in the text.
+        let raster: Vec<&ImageAttachment> = images.iter().filter(|i| i.is_raster_image()).collect();
+        if raster.is_empty() {
+            return MessageContent::Text(text_body);
+        }
         if !inline_images {
-            let names: Vec<&str> = images.iter().map(|i| i.source.as_str()).collect();
+            let names: Vec<&str> = raster.iter().map(|i| i.label()).collect();
             let note = format!(
                 "[Earlier image(s) omitted from payload: {}. Re-read with view_image/read_file if needed.]",
                 names.join(", ")
@@ -1432,7 +1691,7 @@ impl DaemonApp {
         if !text_body.trim().is_empty() {
             parts.push(ContentPart::Text { text: text_body });
         }
-        for img in images {
+        for img in raster {
             match encode_image_attachment(img, self.cfg.prompt.vision_max_dim) {
                 Ok(url) => parts.push(ContentPart::ImageUrl {
                     image_url: ImageUrlRef { url },
@@ -1539,13 +1798,15 @@ impl DaemonApp {
         for (idx, msg) in history.iter().enumerate() {
             if msg.role == "tool" {
                 let mut text_body = msg.content.clone();
-                if !msg.images.is_empty() && self.cfg.provider.supports_vision {
+                let raster: Vec<&ImageAttachment> =
+                    msg.images.iter().filter(|i| i.is_raster_image()).collect();
+                if !raster.is_empty() && self.cfg.provider.supports_vision {
                     if idx >= inline_threshold_idx {
-                        for img in &msg.images {
+                        for img in raster {
                             pending_tool_images.push((msg.tool_name.clone().unwrap_or_default(), img.clone()));
                         }
                     } else {
-                        let names: Vec<&str> = msg.images.iter().map(|i| i.source.as_str()).collect();
+                        let names: Vec<&str> = raster.iter().map(|i| i.label()).collect();
                         text_body.push_str(&format!(
                             "\n[Earlier image(s) omitted from payload: {}. Re-read with view_image/read_file if needed.]",
                             names.join(", ")
@@ -1611,7 +1872,148 @@ impl DaemonApp {
             });
         }
         self.flush_pending_tool_images(&mut out, &mut pending_tool_images);
-        out
+        ensure_matching_tool_responses(out)
+    }
+
+    /// Build the continuation prompt injected into a session that was cut off by a restart.
+    fn build_resume_prompt(info: &InterruptedSession, attempt: u32) -> String {
+        let mut lines = Vec::new();
+        lines.push("[Reinicio del daemon]".to_string());
+        lines.push(format!(
+            "El proceso kaede-agentd se reinició mientras esta sesión (\"{}\") tenía trabajo en curso.",
+            info.title
+        ));
+        lines.push(format!("Motivo detectado: {}.", info.reason));
+        lines.push(format!(
+            "Último mensaje persistido: rol '{}' (sesión actualizada {}{}).",
+            info.last_role,
+            info.updated_at,
+            if attempt > 1 {
+                format!(", intento de reanudación #{attempt}")
+            } else {
+                String::new()
+            }
+        ));
+        if !info.pending_steps.is_empty() {
+            lines.push("Checklist pendiente:".to_string());
+            for st in &info.pending_steps {
+                let mark = match st.status {
+                    StepStatus::InProgress => "en curso",
+                    StepStatus::Pending => "pendiente",
+                    StepStatus::Done => "hecho",
+                    StepStatus::Skipped => "omitido",
+                    StepStatus::Failed => "falló",
+                };
+                lines.push(format!("- [{}] {}", mark, st.title));
+            }
+        }
+        lines.push(String::new());
+        lines.push(
+            "Retoma la tarea exactamente donde quedó. Reglas:".to_string(),
+        );
+        lines.push(
+            "1. Verifica primero el estado real (archivos, procesos, git status, descargas) antes de asumir nada."
+                .to_string(),
+        );
+        lines.push(
+            "2. No repitas trabajo ya completado ni vuelvas a lanzar comandos que ya terminaron."
+                .to_string(),
+        );
+        lines.push(
+            "3. Si algo quedó a medias (build, descarga, migración), compruébalo y continúa desde ahí."
+                .to_string(),
+        );
+        lines.push(
+            "4. Actualiza el checklist con update_steps y sigue hasta terminar la tarea."
+                .to_string(),
+        );
+        lines.push(
+            "5. Si ya no hay nada que hacer, dilo en una línea y cierra el checklist."
+                .to_string(),
+        );
+        lines.join("\n")
+    }
+
+    /// Resume every session that was mid-flight when the daemon last stopped.
+    ///
+    /// Runs sequentially after a short delay so channel adapters can reconnect first.
+    pub async fn resume_interrupted_sessions(self: &Arc<Self>) -> anyhow::Result<usize> {
+        if !self.cfg.daemon.resume_on_start {
+            tracing::info!("resume_on_start disabled; skipping interrupted-session recovery");
+            return Ok(0);
+        }
+        let candidates = self.store.list_interrupted_sessions(
+            self.cfg.daemon.resume_max_age_hours,
+            self.cfg.daemon.resume_max_attempts,
+        )?;
+        if candidates.is_empty() {
+            tracing::info!("no interrupted sessions to resume");
+            return Ok(0);
+        }
+        let limit = self.cfg.daemon.resume_max_sessions.max(1);
+        let total = candidates.len();
+        let selected: Vec<InterruptedSession> = candidates.into_iter().take(limit).collect();
+        tracing::info!(
+            found = total,
+            resuming = selected.len(),
+            "resuming interrupted sessions after restart"
+        );
+
+        let mut resumed = 0usize;
+        for info in selected {
+            if self.is_session_running(&info.session_id).await {
+                tracing::info!(session = %info.session_id, "session already running; skipping resume");
+                continue;
+            }
+            if let Ok(repaired) = self.store.repair_dangling_tool_calls(&info.session_id)
+                && repaired > 0
+            {
+                tracing::info!(
+                    session = %info.session_id,
+                    repaired,
+                    "repaired dangling tool calls before resume"
+                );
+            }
+            let attempt = match self.store.bump_resume_attempts(&info.session_id) {
+                Ok(n) => n,
+                Err(err) => {
+                    tracing::warn!(session = %info.session_id, error = %err, "failed to bump resume counter");
+                    1
+                }
+            };
+            let resume_ch = self
+                .store
+                .last_user_channel(&info.session_id)
+                .ok()
+                .flatten()
+                .unwrap_or(ChannelKind::System);
+            let prompt = Self::build_resume_prompt(&info, attempt);
+            self.emit(ServerEvent::Notice {
+                session_id: info.session_id.clone(),
+                level: "warn".to_string(),
+                message: format!(
+                    "Daemon reiniciado: reanudando sesión '{}' ({})",
+                    info.title, info.reason
+                ),
+            });
+            let app = Arc::clone(self);
+            let sid = info.session_id.clone();
+            tokio::spawn(async move {
+                match app
+                    .submit_user_message(&sid, &prompt, Vec::new(), resume_ch, None)
+                    .await
+                {
+                    Ok(_) => tracing::info!(session = %sid, channel = %resume_ch, "interrupted session resumed"),
+                    Err(err) => {
+                        tracing::warn!(session = %sid, error = %err, "failed to resume interrupted session")
+                    }
+                }
+            });
+            resumed += 1;
+            // Stagger starts so we do not open every session's LLM stream at once.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        Ok(resumed)
     }
 
     pub async fn compact_session(&self, session_id: &str) -> anyhow::Result<usize> {
@@ -1775,12 +2177,14 @@ impl DaemonApp {
         };
 
         let registry = self.tool_registry().await;
-        let tools = registry.tool_definitions_with_policy(ToolPolicy {
-            depth,
-            read_only: !enable_write,
-            allow_mcp: enable_mcp,
-            allow_subagents: enable_subagents && depth < 2,
-        });
+        let tools = registry
+            .tool_definitions_with_policy(ToolPolicy {
+                depth,
+                read_only: !enable_write,
+                allow_mcp: enable_mcp,
+                allow_subagents: enable_subagents && depth < 2,
+            })
+            .await;
         let model = model_override
             .map(str::to_string)
             .unwrap_or_else(|| self.cfg.provider.model.clone());
@@ -1859,20 +2263,18 @@ impl DaemonApp {
                 if abort.load(Ordering::SeqCst) {
                     break;
                 }
-                let out = registry
-                    .execute(
-                        &tc.name,
-                        &tc.arguments,
-                        &ToolExecutionContext {
-                            session_id: sub_id.to_string(),
-                            cwd: workdir.clone(),
-                            depth,
-                            read_only: !enable_write,
-                            allow_mcp: enable_mcp,
-                            allow_subagents: enable_subagents && depth < 2,
-                            cancel: None,
-                        },
-                    )
+                let exec_ctx = ToolExecutionContext {
+                    session_id: sub_id.to_string(),
+                    cwd: workdir.clone(),
+                    depth,
+                    read_only: !enable_write,
+                    allow_mcp: enable_mcp,
+                    allow_subagents: enable_subagents && depth < 2,
+                    cancel: None,
+                };
+                let first = registry.execute(&tc.name, &tc.arguments, &exec_ctx).await;
+                let out = self
+                    .recover_tool_failure(&tc.name, &tc.arguments, first, &exec_ctx, &registry)
                     .await;
                 for img in out.images {
                     batch_images.push((tc.name.clone(), img));
@@ -2315,6 +2717,18 @@ fn derive_session_title(prompt: &str) -> Option<String> {
     Some(clipped)
 }
 
+/// Cheap change detector for `config.toml` (mtime + size).
+fn file_stamp(path: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some((mtime, meta.len()))
+}
+
 fn discover_codebase_memory_bin(paths: &KaedePaths) -> Option<String> {
     if let Some(path_env) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_env) {
@@ -2376,6 +2790,49 @@ fn measure_payload_bytes(
 fn is_payload_too_large_error(err: &anyhow::Error) -> bool {
     let s = err.to_string().to_lowercase();
     s.contains("413") || s.contains("payload too large") || s.contains("request entity too large")
+}
+
+/// Guarantees every `assistant.tool_calls` entry has a matching `tool` message immediately after it.
+fn ensure_matching_tool_responses(msgs: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    let mut fixed = Vec::with_capacity(msgs.len());
+    let mut idx = 0usize;
+    while idx < msgs.len() {
+        let msg = msgs[idx].clone();
+        if msg.role == "assistant"
+            && let Some(ref calls) = msg.tool_calls
+            && !calls.is_empty()
+        {
+            fixed.push(msg.clone());
+            idx += 1;
+            let mut answered = HashSet::new();
+            while idx < msgs.len() && msgs[idx].role == "tool" {
+                if let Some(ref id) = msgs[idx].tool_call_id {
+                    answered.insert(id.clone());
+                }
+                fixed.push(msgs[idx].clone());
+                idx += 1;
+            }
+            for call in calls {
+                if !answered.contains(&call.id) {
+                    fixed.push(ChatMessage {
+                        role: "tool".to_string(),
+                        content: Some(MessageContent::Text(format!(
+                            "[Tool call '{}' interrupted before response; verify real state.]",
+                            call.function.name
+                        ))),
+                        reasoning_content: None,
+                        tool_calls: None,
+                        tool_call_id: Some(call.id.clone()),
+                        name: Some(call.function.name.clone()),
+                    });
+                }
+            }
+        } else {
+            fixed.push(msg);
+            idx += 1;
+        }
+    }
+    fixed
 }
 
 /// Collapses repeated tool call IDs caused by legacy SSE delta concatenation bug.
@@ -2513,6 +2970,28 @@ pub async fn run_daemon(cfg: AgentConfig, paths: KaedePaths) -> anyhow::Result<(
         let wa_app = Arc::clone(&app);
         tokio::spawn(async move {
             whatsapp::run_whatsapp_adapter(wa_app).await;
+        });
+    }
+
+    // Hotplug MCP servers when config.toml changes (no restart required).
+    {
+        let watch_app = Arc::clone(&app);
+        tokio::spawn(async move {
+            watch_app.watch_mcp_config().await;
+        });
+    }
+
+    // Recover sessions that were mid-flight when the daemon last stopped.
+    if app.cfg.daemon.resume_on_start {
+        let resume_app = Arc::clone(&app);
+        let delay = app.cfg.daemon.resume_delay_secs;
+        tokio::spawn(async move {
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+            }
+            if let Err(err) = resume_app.resume_interrupted_sessions().await {
+                tracing::warn!(error = %err, "interrupted-session recovery failed");
+            }
         });
     }
 
@@ -2785,6 +3264,104 @@ mod tests {
         for job in app.list_background_tasks_for_session("s-yield").await {
             let _ = app.kill_background_job("s-yield", &job.id).await;
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn resume_interrupted_sessions_repairs_dangling_calls_and_preserves_channel() {
+        use kaede_core::config::AgentConfig;
+        use kaede_core::protocol::ToolCallRecord;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let has_tool_fix = req.contains("call_cut_1")
+                        && req.contains("\"role\":\"tool\"")
+                        && req.contains("[Reinicio del daemon]");
+                    let reply = if has_tool_fix {
+                        "Resumed cleanly after restart."
+                    } else {
+                        "Missing repaired tool row!"
+                    };
+                    let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                    let frame = format!(
+                        "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{reply}\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+                    );
+                    let _ = sock.write_all(headers.as_bytes()).await;
+                    let _ = sock.write_all(frame.as_bytes()).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("kaede-resume-e2e-{}", Uuid::new_v4()));
+        let mut cfg = AgentConfig::default();
+        cfg.memory.enabled = false;
+        cfg.provider.base_url = format!("http://{addr}");
+        cfg.provider.api_key = "test-key".to_string();
+        cfg.provider.model = "mock-model".to_string();
+        cfg.channels.telegram.enabled = false;
+        cfg.channels.whatsapp.enabled = false;
+
+        let app = DaemonApp::initialize(cfg, test_paths(&root)).await.unwrap();
+        app.store.ensure_session("tg-cut", "Cut Task", &root.display().to_string(), "mock-model").unwrap();
+        app.store
+            .append_message("tg-cut", "user", "haz deploy", "", &[], None, None, &[], None, ChannelKind::Telegram)
+            .unwrap();
+        app.store
+            .append_message(
+                "tg-cut",
+                "assistant",
+                "",
+                "",
+                &[ToolCallRecord {
+                    id: "call_cut_1".to_string(),
+                    name: "bash".to_string(),
+                    arguments: "{\"command\":\"systemctl --user stop\"}".to_string(),
+                }],
+                None,
+                None,
+                &[],
+                None,
+                ChannelKind::Telegram,
+            )
+            .unwrap();
+        app.store.mark_turn_in_progress("tg-cut", true).unwrap();
+
+        let mut ev_rx = app.events.subscribe();
+        let resumed = app.resume_interrupted_sessions().await.unwrap();
+        assert_eq!(resumed, 1);
+
+        let mut complete_ch = None;
+        while let Ok(ev) = tokio::time::timeout(Duration::from_secs(4), ev_rx.recv()).await {
+            if let Ok(ServerEvent::TurnComplete {
+                session_id,
+                source_channel,
+                final_text,
+                ..
+            }) = ev
+                && session_id == "tg-cut"
+            {
+                assert_eq!(final_text, "Resumed cleanly after restart.");
+                complete_ch = Some(source_channel);
+                break;
+            }
+        }
+        assert_eq!(complete_ch, Some(ChannelKind::Telegram));
+        let msgs = app.store.get_messages("tg-cut", None).unwrap();
+        let roles: Vec<&str> = msgs.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, vec!["user", "assistant", "tool", "user", "assistant"]);
+        assert!(app.store.list_interrupted_sessions(24, 3).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

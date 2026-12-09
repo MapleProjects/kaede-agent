@@ -866,22 +866,19 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                 .trim()
                 .to_string();
 
-            let mut images = Vec::new();
-            if let Some(photos) = msg.get("photo").and_then(|v| v.as_array())
-                && let Some(largest) = photos.last()
-                && let Some(file_id) = largest.get("file_id").and_then(|v| v.as_str())
-                && let Ok(local_path) =
-                    download_tg_file(&http, &base, &token, file_id, &app.paths.blobs_dir).await
-            {
-                images.push(ImageAttachment {
-                    source: local_path,
-                    mime: "image/jpeg".to_string(),
-                    caption: None,
-                });
-            }
+            let (images, attachment_notes) =
+                collect_telegram_attachments(&http, &base, &token, msg, &app.paths.blobs_dir).await;
 
-            if text.is_empty() && images.is_empty() {
+            if text.is_empty() && images.is_empty() && attachment_notes.is_empty() {
                 continue;
+            }
+            if !attachment_notes.is_empty() {
+                let block = attachment_notes.join("\n");
+                text = if text.is_empty() {
+                    block
+                } else {
+                    format!("{text}\n\n{block}")
+                };
             }
             if text.is_empty() {
                 text = "Inspecciona la imagen adjunta.".to_string();
@@ -1544,7 +1541,13 @@ fn format_help_html() -> String {
      • <code>/route &lt;all|origin|tui|telegram|whatsapp&gt;</code> — Entrega en vivo\n\
      • <code>/btw &lt;pregunta&gt;</code> — Pregunta rápida aparte\n\
      • <code>/compact</code> — Resumir turnos antiguos\n\
-     • <code>/abort</code> — Detener ejecución en curso"
+     • <code>/abort</code> — Detener ejecución en curso\n\n\
+     <b>MCP y codebase</b>\n\
+     • <code>/mcp</code> — Estado de servidores MCP y herramientas\n\
+     • <code>/mcp add &lt;nombre&gt; &lt;comando&gt; [args...]</code> — Hotplug sin reiniciar\n\
+     • <code>/mcp remove &lt;nombre&gt;</code> — Quitar servidor en caliente\n\
+     • <code>/mcp reload [nombre]</code> — Reconectar servidor(es)\n\
+     • <code>/index [ruta]</code> — Indexar workspace en el grafo de codebase"
         .to_string()
 }
 
@@ -1570,6 +1573,29 @@ fn format_command_reply_html(cmd: &ControlCommand, raw_reply: &str) -> String {
         }
         ControlCommand::Abort => "<b>Detención solicitada.</b> Puedes continuar esta sesión.".to_string(),
         ControlCommand::Compact => escape_html_text(raw_reply),
+        ControlCommand::McpList => format!(
+            "<b>Servidores MCP</b>\n<pre>{}</pre>",
+            escape_html_text(raw_reply)
+        ),
+        ControlCommand::McpAdd { name, .. } => format!(
+            "<b>MCP hotplug:</b> <code>{}</code>\n{}",
+            escape_html_text(name),
+            escape_html_text(raw_reply)
+        ),
+        ControlCommand::McpRemove { name, .. } => format!(
+            "<b>MCP removido:</b> <code>{}</code>\n{}",
+            escape_html_text(name),
+            escape_html_text(raw_reply)
+        ),
+        ControlCommand::McpReload { name } => format!(
+            "<b>MCP recargado:</b> <code>{}</code>\n{}",
+            escape_html_text(if name.is_empty() { "todos" } else { name }),
+            escape_html_text(raw_reply)
+        ),
+        ControlCommand::CodebaseIndex { .. } => format!(
+            "<b>Indexado de codebase</b>\n<pre>{}</pre>",
+            escape_html_text(raw_reply)
+        ),
         _ => escape_html_text(raw_reply),
     }
 }
@@ -2405,12 +2431,21 @@ async fn send_media_file(
     Ok(())
 }
 
+/// Hard cap for a single inbound attachment (Bot API itself allows 20 MB per download).
+const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
+/// Files above this size are not auto-read into the prompt; the agent gets the path instead.
+const MAX_AUTO_READ_BYTES: u64 = 256 * 1024;
+/// Character budget for auto-read text attachments.
+const MAX_AUTO_READ_CHARS: usize = 20_000;
+
+/// Download a Telegram file into `blobs_dir`, keeping the original extension when known.
 async fn download_tg_file(
     http: &Client,
     base: &str,
     token: &str,
     file_id: &str,
     blobs_dir: &Path,
+    ext_hint: Option<&str>,
 ) -> anyhow::Result<String> {
     let meta: Value = http
         .get(format!("{base}/getFile?file_id={file_id}"))
@@ -2429,9 +2464,262 @@ async fn download_tg_file(
         .bytes()
         .await?;
     tokio::fs::create_dir_all(blobs_dir).await?;
-    let out = blobs_dir.join(format!("tg-{}.jpg", Uuid::new_v4()));
+    let ext = ext_hint
+        .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
+        .filter(|e| !e.is_empty() && e.len() <= 8 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .or_else(|| {
+            Path::new(file_path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+        })
+        .unwrap_or_else(|| "bin".to_string());
+    let out = blobs_dir.join(format!("tg-{}.{ext}", Uuid::new_v4()));
     tokio::fs::write(&out, &bytes).await?;
     Ok(out.display().to_string())
+}
+
+/// Sanitize a user-supplied file name so it is safe to echo into prompts and logs.
+fn sanitize_file_name(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let cleaned: String = base
+        .chars()
+        .map(|c| if c.is_control() { '_' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "attachment".to_string()
+    } else {
+        trimmed.chars().take(120).collect()
+    }
+}
+
+/// Map a Telegram document MIME type to a file extension when the name has none.
+fn ext_from_mime(mime: &str) -> Option<&'static str> {
+    let m = mime.split(';').next().unwrap_or(mime).trim().to_ascii_lowercase();
+    Some(match m.as_str() {
+        "application/x-bittorrent" => "torrent",
+        "application/zip" => "zip",
+        "application/x-7z-compressed" => "7z",
+        "application/x-rar-compressed" | "application/vnd.rar" => "rar",
+        "application/gzip" | "application/x-gzip" => "gz",
+        "application/x-tar" => "tar",
+        "application/pdf" => "pdf",
+        "application/json" => "json",
+        "application/xml" | "text/xml" => "xml",
+        "application/msword" => "doc",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+        "application/vnd.ms-excel" => "xls",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+        "application/vnd.ms-powerpoint" => "ppt",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx",
+        "text/plain" => "txt",
+        "text/csv" => "csv",
+        "text/markdown" => "md",
+        "text/html" => "html",
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "audio/mpeg" => "mp3",
+        "audio/ogg" => "ogg",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "audio/mp4" => "m4a",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "video/quicktime" => "mov",
+        _ => return None,
+    })
+}
+
+/// True when a MIME type is textual and safe to inline into the prompt.
+fn is_textual_mime(mime: &str) -> bool {
+    let m = mime.split(';').next().unwrap_or(mime).trim().to_ascii_lowercase();
+    m.starts_with("text/")
+        || matches!(
+            m.as_str(),
+            "application/json"
+                | "application/xml"
+                | "application/x-yaml"
+                | "application/yaml"
+                | "application/toml"
+                | "application/x-sh"
+                | "application/javascript"
+                | "application/x-python"
+                | "application/sql"
+        )
+}
+
+/// Read a small text attachment so the model sees the content without an extra tool call.
+async fn auto_read_text(path: &Path) -> Option<String> {
+    let meta = tokio::fs::metadata(path).await.ok()?;
+    if meta.len() > MAX_AUTO_READ_BYTES {
+        return None;
+    }
+    let raw = tokio::fs::read(path).await.ok()?;
+    if raw.contains(&0) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let mut clipped: String = text.chars().take(MAX_AUTO_READ_CHARS).collect();
+    if text.chars().count() > MAX_AUTO_READ_CHARS {
+        clipped.push_str("\n[... truncated ...]");
+    }
+    Some(clipped)
+}
+
+/// Extract every attachment kind Telegram can deliver (photo, document, audio, video, voice,
+/// video note, sticker, animation) into local blobs plus a prompt note block.
+async fn collect_telegram_attachments(
+    http: &Client,
+    base: &str,
+    token: &str,
+    msg: &Value,
+    blobs_dir: &Path,
+) -> (Vec<ImageAttachment>, Vec<String>) {
+    let mut images: Vec<ImageAttachment> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+
+    // Photos: array of sizes, largest last.
+    if let Some(photos) = msg.get("photo").and_then(|v| v.as_array())
+        && let Some(largest) = photos.last()
+        && let Some(file_id) = largest.get("file_id").and_then(|v| v.as_str())
+    {
+        match download_tg_file(http, base, token, file_id, blobs_dir, Some("jpg")).await {
+            Ok(local_path) => {
+                let size = largest.get("file_size").and_then(|v| v.as_u64());
+                images.push(ImageAttachment {
+                    source: local_path,
+                    mime: "image/jpeg".to_string(),
+                    caption: None,
+                    name: Some("photo.jpg".to_string()),
+                    size,
+                });
+            }
+            Err(err) => notes.push(format!("[No se pudo descargar la foto: {err}]")),
+        }
+    }
+
+    // Documents: any file the user sends "as file".
+    if let Some(doc) = msg.get("document") {
+        let file_id = doc.get("file_id").and_then(|v| v.as_str()).unwrap_or("");
+        let raw_name = doc.get("file_name").and_then(|v| v.as_str()).unwrap_or("");
+        let mime = doc
+            .get("mime_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let size = doc.get("file_size").and_then(|v| v.as_u64());
+        let name = sanitize_file_name(raw_name);
+        if file_id.is_empty() {
+            notes.push("[Documento recibido sin file_id; no se pudo descargar.]".to_string());
+        } else if size.unwrap_or(0) > MAX_ATTACHMENT_BYTES {
+            notes.push(format!(
+                "[Archivo '{name}' omitido: {} MB supera el límite de {} MB de la Bot API.]",
+                size.unwrap_or(0) / (1024 * 1024),
+                MAX_ATTACHMENT_BYTES / (1024 * 1024)
+            ));
+        } else {
+            let ext_hint = Path::new(&name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_string)
+                .or_else(|| ext_from_mime(&mime).map(str::to_string));
+            match download_tg_file(http, base, token, file_id, blobs_dir, ext_hint.as_deref()).await
+            {
+                Ok(local_path) => {
+                    let mut note = format!(
+                        "[Archivo adjunto] {name} ({mime}, {} bytes) -> {local_path}",
+                        size.unwrap_or(0)
+                    );
+                    if is_textual_mime(&mime)
+                        && let Some(body) = auto_read_text(Path::new(&local_path)).await
+                    {
+                        note.push_str(&format!("\nContenido de {name}:\n```\n{body}\n```"));
+                    }
+                    notes.push(note);
+                    images.push(ImageAttachment {
+                        source: local_path,
+                        mime,
+                        caption: None,
+                        name: Some(name),
+                        size,
+                    });
+                }
+                Err(err) => notes.push(format!("[No se pudo descargar '{name}': {err}]")),
+            }
+        }
+    }
+
+    // Audio / voice / video / video note / animation / sticker: download and expose the path.
+    let media_specs: [(&str, &str, &str); 6] = [
+        ("audio", "audio", "mp3"),
+        ("voice", "nota de voz", "ogg"),
+        ("video", "video", "mp4"),
+        ("video_note", "video mensaje", "mp4"),
+        ("animation", "GIF/animación", "mp4"),
+        ("sticker", "sticker", "webp"),
+    ];
+    for (field, label, default_ext) in media_specs {
+        let Some(media) = msg.get(field) else { continue };
+        let file_id = media.get("file_id").and_then(|v| v.as_str()).unwrap_or("");
+        if file_id.is_empty() {
+            continue;
+        }
+        let size = media.get("file_size").and_then(|v| v.as_u64());
+        let mime = media
+            .get("mime_type")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| match field {
+                "sticker" => "image/webp".to_string(),
+                "voice" => "audio/ogg".to_string(),
+                "audio" => "audio/mpeg".to_string(),
+                _ => "video/mp4".to_string(),
+            });
+        let raw_name = media
+            .get("file_name")
+            .and_then(|v| v.as_str())
+            .map(sanitize_file_name)
+            .unwrap_or_else(|| format!("{field}.{default_ext}"));
+        if size.unwrap_or(0) > MAX_ATTACHMENT_BYTES {
+            notes.push(format!(
+                "[{label} '{raw_name}' omitido: {} MB supera el límite de {} MB.]",
+                size.unwrap_or(0) / (1024 * 1024),
+                MAX_ATTACHMENT_BYTES / (1024 * 1024)
+            ));
+            continue;
+        }
+        let ext_hint = Path::new(&raw_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_string)
+            .or_else(|| ext_from_mime(&mime).map(str::to_string))
+            .or_else(|| Some(default_ext.to_string()));
+        match download_tg_file(http, base, token, file_id, blobs_dir, ext_hint.as_deref()).await {
+            Ok(local_path) => {
+                let extra = media
+                    .get("duration")
+                    .and_then(|v| v.as_u64())
+                    .map(|d| format!(", {d}s"))
+                    .unwrap_or_default();
+                notes.push(format!(
+                    "[{label}] {raw_name} ({mime}, {} bytes{extra}) -> {local_path}",
+                    size.unwrap_or(0)
+                ));
+                images.push(ImageAttachment {
+                    source: local_path,
+                    mime,
+                    caption: None,
+                    name: Some(raw_name),
+                    size,
+                });
+            }
+            Err(err) => notes.push(format!("[No se pudo descargar {label}: {err}]")),
+        }
+    }
+
+    (images, notes)
 }
 
 #[cfg(test)]
@@ -2658,5 +2946,50 @@ mod tests {
         ui.question.questions.pop();
         let (_h2, m2) = render_question_html_and_markup(&ui);
         assert_eq!(m2.unwrap()["inline_keyboard"][0][0]["callback_data"], "q:abcd1234:0:0");
+    }
+
+    #[test]
+    fn sanitize_file_name_strips_paths_and_controls() {
+        assert_eq!(sanitize_file_name("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_file_name("C:\\Users\\Maple\\a.torrent"), "a.torrent");
+        assert_eq!(sanitize_file_name("bad\u{7}name.zip"), "bad_name.zip");
+        assert_eq!(sanitize_file_name("   "), "attachment");
+        assert_eq!(sanitize_file_name(""), "attachment");
+        let long = "x".repeat(400);
+        assert_eq!(sanitize_file_name(&long).chars().count(), 120);
+    }
+
+    #[test]
+    fn ext_from_mime_covers_common_attachments() {
+        assert_eq!(ext_from_mime("application/x-bittorrent"), Some("torrent"));
+        assert_eq!(ext_from_mime("application/zip"), Some("zip"));
+        assert_eq!(ext_from_mime("text/plain; charset=utf-8"), Some("txt"));
+        assert_eq!(ext_from_mime("image/jpeg"), Some("jpg"));
+        assert_eq!(ext_from_mime("application/octet-stream"), None);
+    }
+
+    #[test]
+    fn textual_mime_detection() {
+        assert!(is_textual_mime("text/plain"));
+        assert!(is_textual_mime("application/json"));
+        assert!(is_textual_mime("application/x-yaml"));
+        assert!(!is_textual_mime("application/zip"));
+        assert!(!is_textual_mime("image/png"));
+    }
+
+    #[test]
+    fn attachment_labels_prefer_original_name() {
+        let att = ImageAttachment {
+            source: "/tmp/tg-abc.torrent".to_string(),
+            mime: "application/x-bittorrent".to_string(),
+            caption: None,
+            name: Some("ELDEN RING.torrent".to_string()),
+            size: Some(265669),
+        };
+        assert_eq!(att.label(), "ELDEN RING.torrent");
+        assert!(!att.is_raster_image());
+        let photo = ImageAttachment::from_path("/tmp/tg-x.jpg", "image/jpeg");
+        assert_eq!(photo.label(), "/tmp/tg-x.jpg");
+        assert!(photo.is_raster_image());
     }
 }

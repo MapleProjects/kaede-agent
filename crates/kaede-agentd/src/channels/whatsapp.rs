@@ -259,6 +259,11 @@ pub async fn run_whatsapp_adapter(app: Arc<DaemonApp>) {
                             source: img_path.to_string(),
                             mime: "image/jpeg".to_string(),
                             caption: None,
+                            name: std::path::Path::new(img_path)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .map(str::to_string),
+                            size: std::fs::metadata(img_path).ok().map(|m| m.len()),
                         });
                     }
                     if text.is_empty() && images.is_empty() {

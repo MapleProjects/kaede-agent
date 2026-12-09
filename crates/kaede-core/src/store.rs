@@ -1,6 +1,6 @@
 use crate::protocol::{
-    ChannelKind, ImageAttachment, RouteTarget, SessionMode, SessionSummary, StepItem,
-    StoredMessage, ToolCallRecord, UsageMetrics,
+    ChannelKind, ImageAttachment, InterruptedSession, RouteTarget, SessionMode, SessionSummary,
+    StepItem, StepStatus, StoredMessage, ToolCallRecord, UsageMetrics,
 };
 use anyhow::Context;
 use chrono::Utc;
@@ -126,6 +126,8 @@ impl StateStore {
             "ALTER TABLE sessions ADD COLUMN last_prompt_tokens INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE sessions ADD COLUMN last_cache_read_tokens INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE sessions ADD COLUMN last_context_tokens INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE sessions ADD COLUMN resume_attempts INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE sessions ADD COLUMN in_progress INTEGER NOT NULL DEFAULT 0",
         ] {
             let _ = conn.execute(stmt, []);
         }
@@ -249,6 +251,236 @@ impl StateStore {
             .query_map([], Self::row_to_session)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// Sessions whose last turn never finished (daemon restart, crash, or kill).
+    ///
+    /// A session counts as interrupted when it was actively marked `in_progress`, when its
+    /// newest message is not a terminal assistant reply, or when tool calls remain unanswered.
+    pub fn list_interrupted_sessions(
+        &self,
+        max_age_hours: u64,
+        max_attempts: u32,
+    ) -> anyhow::Result<Vec<InterruptedSession>> {
+        let cutoff = Utc::now() - chrono::Duration::hours(max_age_hours as i64);
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT s.id, s.title, s.cwd, s.steps_json, s.updated_at, s.resume_attempts,
+                    s.in_progress, m.role, m.tool_calls_json
+             FROM sessions s
+             LEFT JOIN messages m ON m.id = (
+                 SELECT MAX(id) FROM messages WHERE session_id = s.id
+             )
+             WHERE s.updated_at >= ?1
+             ORDER BY s.updated_at DESC",
+        )?;
+        let rows = stmt
+            .query_map(params![cutoff.to_rfc3339()], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut out = Vec::new();
+        for (id, title, cwd, steps_raw, updated_at, attempts, in_progress, last_role, tool_calls_raw) in rows {
+            let attempts = attempts.max(0) as u32;
+            if attempts >= max_attempts {
+                continue;
+            }
+            let steps: Vec<StepItem> = serde_json::from_str(&steps_raw).unwrap_or_default();
+            let pending_steps: Vec<StepItem> = steps
+                .iter()
+                .filter(|s| matches!(s.status, StepStatus::InProgress | StepStatus::Pending))
+                .cloned()
+                .collect();
+
+            let mut reasons: Vec<String> = Vec::new();
+            match last_role.as_deref() {
+                None => {
+                    if in_progress == 0 {
+                        continue; // empty idle session
+                    }
+                    reasons.push("la sesión tenía un turno inicial en curso".to_string());
+                }
+                Some("assistant") => {
+                    let has_calls = tool_calls_raw
+                        .as_deref()
+                        .map(|raw| {
+                            serde_json::from_str::<Vec<ToolCallRecord>>(raw)
+                                .map(|v| !v.is_empty())
+                                .unwrap_or(false)
+                        })
+                        .unwrap_or(false);
+                    if has_calls {
+                        reasons.push(
+                            "el último mensaje del asistente quedó con tool calls sin ejecutar"
+                                .to_string(),
+                        );
+                    } else if in_progress != 0 {
+                        reasons.push("el turno seguía marcado activo al cerrarse el daemon".to_string());
+                    }
+                }
+                Some("user") => {
+                    reasons.push("el turno se cortó antes de responder al último mensaje".to_string())
+                }
+                Some("tool") => {
+                    reasons.push("el turno se cortó tras ejecutar herramientas".to_string())
+                }
+                Some(_) => {
+                    if in_progress != 0 {
+                        reasons.push("el turno seguía activo al cerrarse el daemon".to_string());
+                    }
+                }
+            }
+            // Open checklist items only enrich the prompt: a terminal assistant reply means the
+            // turn finished, even if the agent left the checklist dirty.
+            if !reasons.is_empty() && !pending_steps.is_empty() {
+                reasons.push(format!(
+                    "checklist con {} paso(s) sin terminar",
+                    pending_steps.len()
+                ));
+            }
+            if reasons.is_empty() {
+                continue;
+            }
+            out.push(InterruptedSession {
+                session_id: id,
+                title,
+                cwd,
+                reason: reasons.join("; "),
+                last_role: last_role.unwrap_or_default(),
+                pending_steps,
+                resume_attempts: attempts,
+                updated_at,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Persist whether a turn is currently actively running for crash/restart detection.
+    pub fn mark_turn_in_progress(&self, session_id: &str, active: bool) -> anyhow::Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let flag = if active { 1i64 } else { 0i64 };
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE sessions SET in_progress = ?1, updated_at = ?2 WHERE id = ?3",
+            params![flag, now, session_id],
+        )?;
+        Ok(())
+    }
+
+    /// Fill synthetic `tool` results for any unanswered `tool_calls` left by a mid-execution daemon stop.
+    pub fn repair_dangling_tool_calls(&self, session_id: &str) -> anyhow::Result<usize> {
+        let msgs = self.get_messages(session_id, Some(32))?;
+        let Some((ast_idx, ast_msg)) = msgs
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, m)| m.role != "tool")
+            .filter(|(_, m)| m.role == "assistant" && !m.tool_calls.is_empty())
+        else {
+            return Ok(0);
+        };
+
+        let answered: std::collections::HashSet<&str> = msgs[ast_idx + 1..]
+            .iter()
+            .filter_map(|m| m.tool_call_id.as_deref())
+            .collect();
+        let mut repaired = 0usize;
+        for tc in &ast_msg.tool_calls {
+            if answered.contains(tc.id.as_str()) {
+                continue;
+            }
+            let text = format!(
+                "[Interrumpido: el servicio kaede-agentd se detuvo o reinició mientras se ejecutaba '{}'. Verifica el estado real antes de continuar.]",
+                tc.name
+            );
+            self.append_message(
+                session_id,
+                "tool",
+                &text,
+                "",
+                &[],
+                Some(&tc.id),
+                Some(&tc.name),
+                &[],
+                None,
+                ast_msg.source_channel,
+            )?;
+            repaired += 1;
+        }
+        Ok(repaired)
+    }
+
+    /// Return the role of the latest message persisted in `session_id`.
+    pub fn tail_role(&self, session_id: &str) -> anyhow::Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let role = conn
+            .query_row(
+                "SELECT role FROM messages WHERE session_id = ?1 ORDER BY id DESC LIMIT 1",
+                params![session_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(role)
+    }
+
+    /// Return the most recent user-facing originating channel for a session (Telegram, WhatsApp, TUI, CLI).
+    pub fn last_user_channel(&self, session_id: &str) -> anyhow::Result<Option<ChannelKind>> {
+        let conn = self.conn.lock().unwrap();
+        let raw = conn
+            .query_row(
+                "SELECT source_channel FROM messages
+                 WHERE session_id = ?1
+                   AND source_channel NOT IN ('system', 'subagent', 'cron')
+                 ORDER BY id DESC LIMIT 1",
+                params![session_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(raw.map(|s| match s.as_str() {
+            "tui" => ChannelKind::Tui,
+            "cli" => ChannelKind::Cli,
+            "telegram" => ChannelKind::Telegram,
+            "whatsapp" => ChannelKind::WhatsApp,
+            "cron" => ChannelKind::Cron,
+            "subagent" => ChannelKind::Subagent,
+            _ => ChannelKind::System,
+        }))
+    }
+
+    /// Increment the auto-resume counter and return the new value.
+    pub fn bump_resume_attempts(&self, session_id: &str) -> anyhow::Result<u32> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE sessions SET resume_attempts = resume_attempts + 1 WHERE id = ?1",
+            params![session_id],
+        )?;
+        let n: i64 = conn.query_row(
+            "SELECT resume_attempts FROM sessions WHERE id = ?1",
+            params![session_id],
+            |r| r.get(0),
+        )?;
+        Ok(n.max(0) as u32)
+    }
+
+    /// Clear the auto-resume counter once a turn completes normally.
+    pub fn reset_resume_attempts(&self, session_id: &str) -> anyhow::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE sessions SET resume_attempts = 0 WHERE id = ?1 AND resume_attempts != 0",
+            params![session_id],
+        )?;
+        Ok(())
     }
 
     pub fn update_session_cwd(&self, session_id: &str, cwd: &str) -> anyhow::Result<()> {
@@ -906,6 +1138,141 @@ mod tests {
         assert_eq!(updated.usage.active_context_tokens(), 6650);
         assert_eq!(updated.usage.last_cache_read_tokens, 6100);
 
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    fn tmp_store() -> (StateStore, std::path::PathBuf) {
+        let tmp = std::env::temp_dir().join(format!("kaede-resume-{}.db", Uuid::new_v4()));
+        let store = StateStore::open(&tmp, "/tmp", "test-model").unwrap();
+        store.ensure_session("s1", "Test", "/tmp", "test-model").unwrap();
+        (store, tmp)
+    }
+
+    #[test]
+    fn detects_session_cut_after_user_message() {
+        let (store, _tmp) = tmp_store();
+        store
+            .append_message("s1", "user", "haz la tarea", "", &[], None, None, &[], None, ChannelKind::Telegram)
+            .unwrap();
+        let found = store.list_interrupted_sessions(24, 3).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].session_id, "s1");
+        assert_eq!(found[0].last_role, "user");
+        assert!(found[0].reason.contains("turno se cortó"));
+    }
+
+    #[test]
+    fn completed_turn_is_not_interrupted() {
+        let (store, _tmp) = tmp_store();
+        store
+            .append_message("s1", "user", "hola", "", &[], None, None, &[], None, ChannelKind::Telegram)
+            .unwrap();
+        store
+            .append_message("s1", "assistant", "listo", "", &[], None, None, &[], None, ChannelKind::Telegram)
+            .unwrap();
+        assert!(store.list_interrupted_sessions(24, 3).unwrap().is_empty());
+    }
+
+    #[test]
+    fn assistant_with_pending_tool_calls_is_interrupted() {
+        let (store, _tmp) = tmp_store();
+        store
+            .append_message("s1", "user", "corre tests", "", &[], None, None, &[], None, ChannelKind::Telegram)
+            .unwrap();
+        let calls = vec![ToolCallRecord {
+            id: "c1".to_string(),
+            name: "bash".to_string(),
+            arguments: "{}".to_string(),
+        }];
+        store
+            .append_message("s1", "assistant", "", "", &calls, None, None, &[], None, ChannelKind::Telegram)
+            .unwrap();
+        let found = store.list_interrupted_sessions(24, 3).unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(found[0].reason.contains("tool calls sin ejecutar"));
+    }
+
+    #[test]
+    fn pending_steps_alone_do_not_trigger_resume() {
+        let (store, _tmp) = tmp_store();
+        store
+            .append_message("s1", "user", "go", "", &[], None, None, &[], None, ChannelKind::Telegram)
+            .unwrap();
+        store
+            .append_message("s1", "assistant", "ok", "", &[], None, None, &[], None, ChannelKind::Telegram)
+            .unwrap();
+        store
+            .update_session_steps(
+                "s1",
+                &[
+                    StepItem { title: "compilar".to_string(), status: StepStatus::Done },
+                    StepItem { title: "desplegar".to_string(), status: StepStatus::InProgress },
+                ],
+            )
+            .unwrap();
+        // Terminal assistant reply wins: a dirty checklist alone is not interrupted work.
+        assert!(store.list_interrupted_sessions(24, 3).unwrap().is_empty());
+
+        // But it does enrich the prompt when the turn was actually cut.
+        store
+            .append_message("s1", "user", "sigue", "", &[], None, None, &[], None, ChannelKind::Telegram)
+            .unwrap();
+        let found = store.list_interrupted_sessions(24, 3).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].pending_steps.len(), 1);
+        assert_eq!(found[0].pending_steps[0].title, "desplegar");
+        assert!(found[0].reason.contains("checklist"));
+    }
+
+    #[test]
+    fn resume_attempts_cap_and_reset() {
+        let (store, _tmp) = tmp_store();
+        store
+            .append_message("s1", "user", "go", "", &[], None, None, &[], None, ChannelKind::Telegram)
+            .unwrap();
+        assert_eq!(store.bump_resume_attempts("s1").unwrap(), 1);
+        assert_eq!(store.bump_resume_attempts("s1").unwrap(), 2);
+        assert_eq!(store.bump_resume_attempts("s1").unwrap(), 3);
+        assert!(store.list_interrupted_sessions(24, 3).unwrap().is_empty());
+        store.reset_resume_attempts("s1").unwrap();
+        assert_eq!(store.list_interrupted_sessions(24, 3).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn empty_sessions_are_skipped() {
+        let (store, _tmp) = tmp_store();
+        store.ensure_session("empty", "Empty", "/tmp", "m").unwrap();
+        assert!(store.list_interrupted_sessions(24, 3).unwrap().is_empty());
+    }
+
+    #[test]
+    fn repairs_dangling_tool_calls_and_tracks_in_progress_channel() {
+        let (store, tmp) = tmp_store();
+        store
+            .append_message("s1", "user", "reinicia", "", &[], None, None, &[], None, ChannelKind::Telegram)
+            .unwrap();
+        let calls = vec![
+            ToolCallRecord { id: "c1".into(), name: "bash".into(), arguments: "{}".into() },
+            ToolCallRecord { id: "c2".into(), name: "read_file".into(), arguments: "{}".into() },
+        ];
+        store
+            .append_message("s1", "assistant", "", "", &calls, None, None, &[], None, ChannelKind::Telegram)
+            .unwrap();
+        store
+            .append_message("s1", "tool", "done", "", &[], Some("c1"), Some("bash"), &[], None, ChannelKind::Telegram)
+            .unwrap();
+
+        let repaired = store.repair_dangling_tool_calls("s1").unwrap();
+        assert_eq!(repaired, 1);
+        assert_eq!(store.repair_dangling_tool_calls("s1").unwrap(), 0);
+        let msgs = store.get_messages("s1", None).unwrap();
+        assert_eq!(msgs.last().unwrap().tool_call_id.as_deref(), Some("c2"));
+        assert_eq!(store.last_user_channel("s1").unwrap(), Some(ChannelKind::Telegram));
+
+        store.mark_turn_in_progress("s1", true).unwrap();
+        let found = store.list_interrupted_sessions(24, 3).unwrap();
+        assert_eq!(found.len(), 1);
+        store.mark_turn_in_progress("s1", false).unwrap();
         let _ = std::fs::remove_file(&tmp);
     }
 }
