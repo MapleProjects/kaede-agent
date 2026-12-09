@@ -88,6 +88,12 @@ pub struct UsageMetrics {
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
     pub reasoning_tokens: u64,
+    #[serde(default)]
+    pub last_prompt_tokens: u64,
+    #[serde(default)]
+    pub last_cache_read_tokens: u64,
+    #[serde(default)]
+    pub last_context_tokens: u64,
 }
 
 impl UsageMetrics {
@@ -97,14 +103,54 @@ impl UsageMetrics {
         self.cache_read_tokens += other.cache_read_tokens;
         self.cache_write_tokens += other.cache_write_tokens;
         self.reasoning_tokens += other.reasoning_tokens;
+        let other_prompt = if other.last_prompt_tokens > 0 {
+            other.last_prompt_tokens
+        } else {
+            other.input_tokens + other.cache_read_tokens
+        };
+        if other_prompt > 0 {
+            self.last_prompt_tokens = other_prompt;
+            self.last_cache_read_tokens = if other.last_cache_read_tokens > 0 {
+                other.last_cache_read_tokens.min(other_prompt)
+            } else {
+                other.cache_read_tokens.min(other_prompt)
+            };
+            self.last_context_tokens = if other.last_context_tokens > 0 {
+                other.last_context_tokens
+            } else {
+                other_prompt + other.output_tokens
+            };
+        }
+    }
+
+    pub fn total_prompt_tokens(&self) -> u64 {
+        self.input_tokens + self.cache_read_tokens
     }
 
     pub fn cache_hit_ratio(&self) -> f64 {
-        let total = self.input_tokens + self.cache_read_tokens;
+        let total = self.total_prompt_tokens();
         if total == 0 {
             0.0
         } else {
-            self.cache_read_tokens as f64 / total as f64
+            (self.cache_read_tokens as f64 / total as f64).clamp(0.0, 1.0)
+        }
+    }
+
+    pub fn last_cache_hit_ratio(&self) -> f64 {
+        if self.last_prompt_tokens == 0 {
+            self.cache_hit_ratio()
+        } else {
+            (self.last_cache_read_tokens as f64 / self.last_prompt_tokens as f64).clamp(0.0, 1.0)
+        }
+    }
+
+    pub fn active_context_tokens(&self) -> u64 {
+        if self.last_context_tokens > 0 {
+            self.last_context_tokens
+        } else if self.last_prompt_tokens > 0 {
+            self.last_prompt_tokens
+        } else {
+            self.total_prompt_tokens()
         }
     }
 }

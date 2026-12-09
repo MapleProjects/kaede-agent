@@ -227,7 +227,7 @@ async fn handle_client_frame(
                 Some(kaede_core::protocol::ChannelKind::Telegram) => "tg",
                 Some(kaede_core::protocol::ChannelKind::WhatsApp) => "wa",
                 Some(kaede_core::protocol::ChannelKind::Cli) => "cli",
-                _ => "tui",
+                _ => "s",
             };
             let cwd_resolved = cwd
                 .filter(|c| std::path::Path::new(c).is_dir())

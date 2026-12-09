@@ -243,12 +243,22 @@ fn apply_sse_frame(
             .get("completion_tokens")
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
-        let cache_read = usage
+        let cache_read_raw = usage
             .get("prompt_tokens_details")
             .and_then(|d| d.get("cached_tokens"))
             .and_then(|v| v.as_u64())
             .or_else(|| usage.get("cache_read_input_tokens").and_then(|v| v.as_u64()))
+            .or_else(|| usage.get("prompt_cache_hit_tokens").and_then(|v| v.as_u64()))
             .unwrap_or(0);
+        let cache_miss_opt = usage
+            .get("prompt_cache_miss_tokens")
+            .and_then(|v| v.as_u64());
+        let effective_prompt = if prompt_toks > 0 {
+            prompt_toks
+        } else {
+            cache_read_raw + cache_miss_opt.unwrap_or(0)
+        };
+        let cache_read = cache_read_raw.min(effective_prompt);
         let cache_write = usage
             .get("cache_creation_input_tokens")
             .and_then(|v| v.as_u64())
@@ -260,11 +270,14 @@ fn apply_sse_frame(
             .unwrap_or(0);
 
         result.usage = UsageMetrics {
-            input_tokens: prompt_toks.saturating_sub(cache_read),
+            input_tokens: effective_prompt.saturating_sub(cache_read),
             output_tokens: completion_toks,
             cache_read_tokens: cache_read,
             cache_write_tokens: cache_write,
             reasoning_tokens: reasoning_toks,
+            last_prompt_tokens: effective_prompt,
+            last_cache_read_tokens: cache_read,
+            last_context_tokens: effective_prompt + completion_toks,
         };
     }
 
@@ -337,8 +350,25 @@ mod tests {
         assert_eq!(res.content, "Hi");
         assert_eq!(res.usage.cache_read_tokens, 950);
         assert_eq!(res.usage.input_tokens, 50);
+        assert_eq!(res.usage.total_prompt_tokens(), 1000);
+        assert_eq!(res.usage.last_context_tokens, 1050);
         assert_eq!(res.usage.reasoning_tokens, 20);
         assert_eq!(acc.get(&0).unwrap().1, "read_file");
         assert_eq!(acc.get(&0).unwrap().2, "{\"path\":\"a.rs\"}");
+
+        let mut ds = CompletionResult::default();
+        let mut ds_acc = BTreeMap::new();
+        let ds_frame = json!({
+            "usage": {
+                "prompt_tokens": 2000,
+                "completion_tokens": 100,
+                "prompt_cache_hit_tokens": 1800,
+                "prompt_cache_miss_tokens": 200
+            }
+        });
+        apply_sse_frame(&ds_frame, &mut ds, &mut ds_acc, None);
+        assert_eq!(ds.usage.cache_read_tokens, 1800);
+        assert_eq!(ds.usage.input_tokens, 200);
+        assert!((ds.usage.cache_hit_ratio() - 0.9).abs() < 1e-6);
     }
 }

@@ -73,13 +73,19 @@ pub struct TuiOptions {
     pub initial_prompt: Option<String>,
     pub initial_mode: Option<SessionMode>,
     pub initial_model: Option<String>,
+    pub context_window_tokens: u64,
 }
 
 enum EntryKind {
     User { channel: ChannelKind, images: usize },
     Preflight,
-    ToolStart { name: String },
-    ToolResult { name: String, ok: bool, diff: Option<String> },
+    ToolStart { name: String, call_id: String },
+    ToolResult {
+        name: String,
+        call_id: String,
+        ok: bool,
+        diff: Option<String>,
+    },
     Reasoning,
     Assistant,
     Btw { question: String },
@@ -91,6 +97,8 @@ struct UiEntry {
     kind: EntryKind,
     body: String,
 }
+
+struct ContextModalState;
 
 struct SessionPickerState {
     sessions: Vec<SessionSummary>,
@@ -152,6 +160,8 @@ struct TuiState {
     scroll_from_bottom: u16,
     last_ctrl_c: Option<Instant>,
     last_esc: Option<Instant>,
+    context_window_tokens: u64,
+    context_modal: Option<ContextModalState>,
     picker: Option<SessionPickerState>,
     diff_modal: Option<DiffModalState>,
     tasks_modal: Option<TasksModalState>,
@@ -159,7 +169,7 @@ struct TuiState {
 }
 
 impl TuiState {
-    fn new() -> Self {
+    fn new(context_window_tokens: u64) -> Self {
         Self {
             session: None,
             running: false,
@@ -181,6 +191,8 @@ impl TuiState {
             scroll_from_bottom: 0,
             last_ctrl_c: None,
             last_esc: None,
+            context_window_tokens: context_window_tokens.max(1024),
+            context_modal: None,
             picker: None,
             diff_modal: None,
             tasks_modal: None,
@@ -291,6 +303,14 @@ impl TuiState {
                 for m in messages {
                     match m.role.as_str() {
                         "user" => {
+                            if let Some(ref pf) = m.preflight_context
+                                && !pf.trim().is_empty()
+                            {
+                                self.push(
+                                    EntryKind::Preflight,
+                                    format!("{} chars recalled", pf.len()),
+                                );
+                            }
                             if !m.content.trim().is_empty() {
                                 self.push(
                                     EntryKind::User {
@@ -302,35 +322,36 @@ impl TuiState {
                             }
                         }
                         "assistant" => {
-                            if !m.reasoning.trim().is_empty() && self.show_reasoning {
+                            if !m.reasoning.trim().is_empty() {
                                 self.push(EntryKind::Reasoning, m.reasoning);
                             }
                             if !m.content.trim().is_empty() {
                                 self.push(EntryKind::Assistant, m.content);
-                            } else if !m.tool_calls.is_empty() {
-                                let names: Vec<String> = m
-                                    .tool_calls
-                                    .iter()
-                                    .map(|t| t.name.clone())
-                                    .collect();
+                            }
+                            for tc in m.tool_calls {
                                 self.push(
                                     EntryKind::ToolStart {
-                                        name: names.join(", "),
+                                        name: tc.name.clone(),
+                                        call_id: tc.id,
                                     },
-                                    "",
+                                    format_tool_arg_brief(&tc.name, &tc.arguments),
                                 );
                             }
                         }
                         "tool" => {
-                            let preview: String = m.content.chars().take(160).collect();
+                            let name = m.tool_name.unwrap_or_else(|| "tool".into());
+                            let call_id = m.tool_call_id.unwrap_or_default();
+                            let ok = !m.content.starts_with("Invalid")
+                                && !m.content.starts_with("Error")
+                                && !m.content.starts_with("Skipped duplicate");
                             self.push(
                                 EntryKind::ToolResult {
-                                    name: m.tool_name.unwrap_or_else(|| "tool".into()),
-                                    ok: !m.content.starts_with("Invalid")
-                                        && !m.content.starts_with("Error"),
+                                    name,
+                                    call_id,
+                                    ok,
                                     diff: None,
                                 },
-                                format!("{} B • {}", m.content.len(), preview.replace('\n', " ")),
+                                format_bytes(m.content.len()),
                             );
                         }
                         _ => {}
@@ -425,11 +446,23 @@ impl TuiState {
             ServerEvent::TextDelta { delta, .. } => {
                 self.live_text.push_str(&delta);
             }
-            ServerEvent::ToolStart { name, preview, .. } => {
+            ServerEvent::ToolStart {
+                call_id,
+                name,
+                preview,
+                ..
+            } => {
                 self.active_tool = Some(name.clone());
-                self.push(EntryKind::ToolStart { name }, preview.replace('\n', " "));
+                self.push(
+                    EntryKind::ToolStart {
+                        name: name.clone(),
+                        call_id,
+                    },
+                    format_tool_arg_brief(&name, &preview),
+                );
             }
             ServerEvent::ToolResult {
+                call_id,
                 name,
                 ok,
                 bytes,
@@ -437,10 +470,19 @@ impl TuiState {
                 ..
             } => {
                 self.active_tool = None;
-                let mark = if ok { "ok" } else { "err" };
+                let mark = if ok {
+                    format_bytes(bytes)
+                } else {
+                    format!("err ({})", format_bytes(bytes))
+                };
                 self.push(
-                    EntryKind::ToolResult { name, ok, diff },
-                    format!("{mark} ({bytes} B)"),
+                    EntryKind::ToolResult {
+                        name,
+                        call_id,
+                        ok,
+                        diff,
+                    },
+                    mark,
                 );
             }
             ServerEvent::TurnComplete {
@@ -450,13 +492,8 @@ impl TuiState {
                 self.active_tool = None;
                 let r = std::mem::take(&mut self.live_reasoning);
                 self.live_text.clear();
-                if self.show_reasoning && !r.trim().is_empty() {
+                if !r.trim().is_empty() {
                     self.push(EntryKind::Reasoning, r);
-                } else if !r.trim().is_empty() {
-                    self.push(
-                        EntryKind::Reasoning,
-                        format!("{} chars (Ctrl+O to inspect reasoning)", r.len()),
-                    );
                 }
                 if !final_text.trim().is_empty() {
                     self.push(EntryKind::Assistant, final_text);
@@ -464,12 +501,13 @@ impl TuiState {
                 self.push(
                     EntryKind::Usage,
                     format!(
-                        "in={} cached={} ({:.1}%) out={} reason={}",
-                        usage.input_tokens,
-                        usage.cache_read_tokens,
+                        "prompt={} (cached={} {:.1}%, new={}) · ctx={} · out={}",
+                        format_tokens(usage.total_prompt_tokens()),
+                        format_tokens(usage.cache_read_tokens),
                         usage.cache_hit_ratio() * 100.0,
-                        usage.output_tokens,
-                        usage.reasoning_tokens
+                        format_tokens(usage.input_tokens),
+                        format_tokens(usage.active_context_tokens()),
+                        format_tokens(usage.output_tokens),
                     ),
                 );
             }
@@ -680,6 +718,7 @@ pub async fn run_tui(cfg: &AgentConfig, paths: &KaedePaths, opts: TuiOptions) ->
         opts.initial_prompt,
         opts.initial_mode,
         opts.initial_model,
+        opts.context_window_tokens,
     )
     .await;
 
@@ -699,8 +738,9 @@ async fn tui_loop(
     mut pending_initial_prompt: Option<String>,
     mut pending_mode: Option<SessionMode>,
     mut pending_model: Option<String>,
+    context_window_tokens: u64,
 ) -> anyhow::Result<()> {
-    let mut state = TuiState::new();
+    let mut state = TuiState::new(context_window_tokens);
     let mut term_events = EventStream::new();
     let mut spinner_interval = tokio::time::interval(Duration::from_millis(90));
     let mut open_picker_next = false;
@@ -867,6 +907,14 @@ async fn tui_loop(
                                 }
                             }
                             _ => {}
+                        }
+                        continue;
+                    }
+
+                    // Context modal handling
+                    if state.context_modal.is_some() {
+                        if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
+                            state.context_modal = None;
                         }
                         continue;
                     }
@@ -1182,35 +1230,7 @@ async fn tui_loop(
                                 continue;
                             }
                             if msg == "/context" || msg == "/status" {
-                                if let Some(ref s) = state.session {
-                                    let total_ctx = s.usage.input_tokens + s.usage.cache_read_tokens;
-                                    let done = s
-                                        .steps
-                                        .iter()
-                                        .filter(|st| matches!(st.status, StepStatus::Done))
-                                        .count();
-                                    state.push(
-                                        EntryKind::Notice {
-                                            level: "info".into(),
-                                        },
-                                        format!(
-                                            "Session {} ({}) | mode={} | model={} | cwd={}\nMessages: {} | Checklist: {}/{} | Cache hit: {:.1}% (in={} cached={} out={} reason={})",
-                                            s.id,
-                                            s.title,
-                                            s.mode.as_str(),
-                                            s.model,
-                                            s.cwd,
-                                            s.message_count,
-                                            done,
-                                            s.steps.len(),
-                                            s.usage.cache_hit_ratio() * 100.0,
-                                            total_ctx,
-                                            s.usage.cache_read_tokens,
-                                            s.usage.output_tokens,
-                                            s.usage.reasoning_tokens
-                                        ),
-                                    );
-                                }
+                                state.context_modal = Some(ContextModalState);
                                 let _ = tx_out.send(ClientFrame::Status);
                                 continue;
                             }
@@ -1526,14 +1546,12 @@ fn render_ui(f: &mut ratatui::Frame, state: &TuiState, active_session: &str) {
         || !state.subagents.is_empty()
         || !state.background_tasks.is_empty();
 
-    let mut root_constraints = vec![Constraint::Length(3), Constraint::Min(6)];
+    let mut root_constraints = vec![Constraint::Length(2), Constraint::Min(6)];
     if !slash_matches.is_empty() {
         root_constraints.push(Constraint::Length((slash_matches.len() + 2) as u16));
     }
     root_constraints.push(Constraint::Length(composer_h));
-    if show_active_strip {
-        root_constraints.push(Constraint::Length(1));
-    }
+    root_constraints.push(Constraint::Length(1));
 
     let root = Layout::default()
         .direction(Direction::Vertical)
@@ -1599,11 +1617,11 @@ fn render_ui(f: &mut ratatui::Frame, state: &TuiState, active_session: &str) {
 
     render_composer(f, root[next_slot], state);
     next_slot += 1;
+    render_bottom_statusline(f, root[next_slot], state);
 
-    if show_active_strip {
-        render_bottom_active_strip(f, root[next_slot], state);
+    if state.context_modal.is_some() {
+        render_context_modal(f, area, state);
     }
-
     if let Some(ref picker) = state.picker {
         render_session_picker(f, area, picker, active_session);
     }
@@ -1620,30 +1638,27 @@ fn render_ui(f: &mut ratatui::Frame, state: &TuiState, active_session: &str) {
 
 fn render_header(f: &mut ratatui::Frame, area: Rect, state: &TuiState, active_session: &str) {
     let spin = SPINNER[state.spinner_tick % SPINNER.len()];
-    let (mode_label, mode_color, cwd, model, cache_pct, in_tok, out_tok) =
-        if let Some(ref s) = state.session {
-            let m = match s.mode {
-                SessionMode::Plan => ("PLAN", Color::Magenta),
-                SessionMode::Build => ("BUILD", Color::Cyan),
-            };
-            (
-                m.0,
-                m.1,
-                s.cwd.as_str(),
-                s.model.as_str(),
-                s.usage.cache_hit_ratio() * 100.0,
-                s.usage.input_tokens + s.usage.cache_read_tokens,
-                s.usage.output_tokens,
-            )
-        } else {
-            ("BUILD", Color::Cyan, ".", "...", 0.0, 0, 0)
+    let (mode_label, mode_color, cwd, model, title) = if let Some(ref s) = state.session {
+        let m = match s.mode {
+            SessionMode::Plan => ("Plan", Color::Magenta),
+            SessionMode::Build => ("Build", Color::Cyan),
         };
+        (
+            m.0,
+            m.1,
+            s.cwd.as_str(),
+            s.model.as_str(),
+            s.title.as_str(),
+        )
+    } else {
+        ("Build", Color::Cyan, ".", "...", "")
+    };
 
     let status_span = if state.running {
         let what = state
             .active_tool
             .as_deref()
-            .map(|t| format!("{spin} {t}"))
+            .map(|t| format!("{spin} {}", short_tool_name(t)))
             .unwrap_or_else(|| format!("{spin} thinking"));
         Span::styled(
             what,
@@ -1652,33 +1667,33 @@ fn render_header(f: &mut ratatui::Frame, area: Rect, state: &TuiState, active_se
                 .add_modifier(Modifier::BOLD),
         )
     } else {
-        Span::styled("● idle", Style::default().fg(Color::Green))
+        Span::styled("● ready", Style::default().fg(Color::Green))
     };
 
-    let sid_display = if active_session.is_empty() {
-        "..."
-    } else {
+    let dir_short = Path::new(cwd)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(cwd);
+
+    let session_label = if !title.is_empty() && !title.contains("tui-") {
+        title
+    } else if !active_session.is_empty() {
         active_session
+    } else {
+        "session"
     };
 
-    let line = Line::from(vec![
+    let mut spans = vec![
         Span::styled(
-            " ◆ KAEDE ",
+            " ✦ Kaede ",
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
+                .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw(" "),
-        status_span,
-        Span::styled(" │ ", Style::default().fg(Color::DarkGray)),
+        Span::styled("│ ", Style::default().fg(Color::DarkGray)),
         Span::styled(
-            format!("[{mode_label}]"),
-            Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(" │ ", Style::default().fg(Color::DarkGray)),
-        Span::styled(
-            sid_display,
+            dir_short,
             Style::default()
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
@@ -1687,17 +1702,23 @@ fn render_header(f: &mut ratatui::Frame, area: Rect, state: &TuiState, active_se
         Span::styled(model, Style::default().fg(Color::Gray)),
         Span::styled(" │ ", Style::default().fg(Color::DarkGray)),
         Span::styled(
-            format!("cache {cache_pct:.1}% ({in_tok}/{out_tok})"),
-            Style::default().fg(Color::LightCyan),
+            format!("[{mode_label}]"),
+            Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
         ),
         Span::styled(" │ ", Style::default().fg(Color::DarkGray)),
-        Span::styled(cwd, Style::default().fg(Color::DarkGray)),
-    ]);
+        status_span,
+    ];
+    if !session_label.is_empty() && session_label != dir_short {
+        spans.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
+        spans.push(Span::styled(
+            session_label,
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
 
-    let hdr = Paragraph::new(line).block(
+    let hdr = Paragraph::new(Line::from(spans)).block(
         Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
+            .borders(Borders::BOTTOM)
             .border_style(Style::default().fg(Color::DarkGray)),
     );
     f.render_widget(hdr, area);
@@ -1710,7 +1731,7 @@ fn render_feed(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
     if state.entries.is_empty() && state.live_text.is_empty() && state.live_reasoning.is_empty() {
         lines.push(Line::from(""));
         lines.push(Line::from(vec![
-            Span::styled("  ◆ ", Style::default().fg(Color::Cyan)),
+            Span::styled("  ✦ ", Style::default().fg(Color::Cyan)),
             Span::styled(
                 "Clean session ready.",
                 Style::default()
@@ -1718,13 +1739,16 @@ fn render_feed(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                "  /resume sessions & tasks • /diff review • /tasks manager • /help",
+                "  /resume sessions & tasks · /diff review · /context window · /help",
                 Style::default().fg(Color::DarkGray),
             ),
         ]));
     }
 
-    for entry in &state.entries {
+    let mut i = 0usize;
+    let total_entries = state.entries.len();
+    while i < total_entries {
+        let entry = &state.entries[i];
         match &entry.kind {
             EntryKind::User { channel, images } => {
                 lines.push(Line::from(""));
@@ -1733,78 +1757,30 @@ fn render_feed(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
                 } else {
                     String::new()
                 };
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        "┃ ",
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!("[{channel}]"),
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(img_badge, Style::default().fg(Color::Magenta)),
-                    Span::raw(" "),
-                    Span::styled(
-                        entry.body.clone(),
-                        Style::default()
-                            .fg(Color::White)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ]));
-            }
-            EntryKind::Preflight => {
-                lines.push(Line::from(vec![
-                    Span::styled("  ◈ kaede-memory ", Style::default().fg(Color::Magenta)),
-                    Span::styled(entry.body.clone(), Style::default().fg(Color::DarkGray)),
-                ]));
-            }
-            EntryKind::ToolStart { name } => {
-                lines.push(Line::from(vec![
-                    Span::styled("  ┌ ⚙ ", Style::default().fg(Color::Yellow)),
-                    Span::styled(
-                        name.clone(),
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!("  {}", entry.body),
-                        Style::default().fg(Color::DarkGray),
-                    ),
-                ]));
-            }
-            EntryKind::ToolResult { name, ok, diff } => {
-                let (sym, col) = if *ok {
-                    ("✓", Color::Green)
-                } else {
-                    ("✗", Color::Red)
-                };
-                lines.push(Line::from(vec![
-                    Span::styled("  └ ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(sym, Style::default().fg(col).add_modifier(Modifier::BOLD)),
-                    Span::styled(format!(" {name} "), Style::default().fg(Color::Gray)),
-                    Span::styled(entry.body.clone(), Style::default().fg(Color::DarkGray)),
-                ]));
-                if let Some(d) = diff {
-                    lines.extend(render_diff(d));
+                let mut header = vec![Span::styled(
+                    "› ",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                )];
+                if !matches!(channel, ChannelKind::Tui | ChannelKind::Cli) {
+                    header.push(Span::styled(
+                        format!("[{channel}] "),
+                        Style::default().fg(Color::Cyan),
+                    ));
                 }
-            }
-            EntryKind::Reasoning => {
-                for l in entry.body.lines() {
-                    lines.push(Line::from(vec![
-                        Span::styled("  💭 ", Style::default().fg(Color::DarkGray)),
-                        Span::styled(
-                            l.to_string(),
-                            Style::default()
-                                .fg(Color::DarkGray)
-                                .add_modifier(Modifier::ITALIC),
-                        ),
-                    ]));
+                if !img_badge.is_empty() {
+                    header.push(Span::styled(img_badge, Style::default().fg(Color::Magenta)));
+                    header.push(Span::raw(" "));
                 }
+                header.push(Span::styled(
+                    entry.body.clone(),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                lines.push(Line::from(header));
+                i += 1;
             }
             EntryKind::Assistant => {
                 lines.push(Line::from(""));
@@ -1815,6 +1791,7 @@ fn render_feed(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
                         .add_modifier(Modifier::BOLD),
                 )));
                 lines.extend(render_markdown(&entry.body));
+                i += 1;
             }
             EntryKind::Btw { question } => {
                 lines.push(Line::from(""));
@@ -1828,6 +1805,7 @@ fn render_feed(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
                     Span::styled(question.clone(), Style::default().fg(Color::Gray)),
                 ]));
                 lines.extend(render_markdown(&entry.body));
+                i += 1;
             }
             EntryKind::Notice { level } => {
                 let col = match level.as_str() {
@@ -1841,34 +1819,49 @@ fn render_feed(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
                         Span::styled(l.to_string(), Style::default().fg(col)),
                     ]));
                 }
+                i += 1;
             }
-            EntryKind::Usage => {
-                lines.push(Line::from(Span::styled(
-                    format!("  ↳ {}", entry.body),
-                    Style::default().fg(Color::DarkGray),
-                )));
+            // Trajectory entries: Preflight, ToolStart, ToolResult, Reasoning, Usage
+            EntryKind::Preflight
+            | EntryKind::ToolStart { .. }
+            | EntryKind::ToolResult { .. }
+            | EntryKind::Reasoning
+            | EntryKind::Usage => {
+                let start = i;
+                while i < total_entries
+                    && matches!(
+                        state.entries[i].kind,
+                        EntryKind::Preflight
+                            | EntryKind::ToolStart { .. }
+                            | EntryKind::ToolResult { .. }
+                            | EntryKind::Reasoning
+                            | EntryKind::Usage
+                    )
+                {
+                    i += 1;
+                }
+                let slice = &state.entries[start..i];
+                let is_live_tail = state.running && i == total_entries;
+                if state.show_reasoning {
+                    render_expanded_trajectory(&mut lines, slice);
+                } else {
+                    render_compressed_trajectory(&mut lines, slice, is_live_tail, spin);
+                }
             }
         }
     }
 
-    if state.running && !state.live_reasoning.is_empty() {
-        if state.show_reasoning {
-            for l in state.live_reasoning.lines() {
-                lines.push(Line::from(vec![
-                    Span::styled("  💭 ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(
-                        l.to_string(),
-                        Style::default()
-                            .fg(Color::DarkGray)
-                            .add_modifier(Modifier::ITALIC),
-                    ),
-                ]));
-            }
-        } else {
-            lines.push(Line::from(Span::styled(
-                format!("  {spin} Thinking ({} chars) [Ctrl+O]", state.live_reasoning.len()),
-                Style::default().fg(Color::DarkGray),
-            )));
+    if state.running && !state.live_reasoning.is_empty() && state.show_reasoning {
+        for l in state.live_reasoning.lines() {
+            lines.push(Line::from(vec![
+                Span::styled("  💭 ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    l.to_string(),
+                    Style::default()
+                        .fg(Color::DarkGray)
+                        .add_modifier(Modifier::ITALIC),
+                ),
+            ]));
         }
     }
 
@@ -1881,9 +1874,14 @@ fn render_feed(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
                 .add_modifier(Modifier::BOLD),
         )));
         lines.extend(render_markdown(&format!("{} ▉", state.live_text)));
-    } else if state.running && state.active_tool.is_none() && state.live_reasoning.is_empty() {
+    } else if state.running && state.active_tool.is_none() {
+        let thinking_label = if !state.live_reasoning.is_empty() {
+            format!("  {spin} Thinking (Ctrl+O to view)...")
+        } else {
+            format!("  {spin} Working...")
+        };
         lines.push(Line::from(Span::styled(
-            format!("  {spin} Waiting for response..."),
+            thinking_label,
             Style::default().fg(Color::Yellow),
         )));
     }
@@ -1905,8 +1903,7 @@ fn render_feed(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
             Block::default()
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(Color::DarkGray))
-                .title(" Conversation "),
+                .border_style(Style::default().fg(Color::DarkGray)),
         );
     f.render_widget(feed, area);
 }
@@ -2123,9 +2120,64 @@ fn render_composer(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
     f.render_widget(composer, area);
 }
 
-fn render_bottom_active_strip(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
+fn render_bottom_statusline(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
     let spin = SPINNER[state.spinner_tick % SPINNER.len()];
-    let mut parts: Vec<Span<'static>> = vec![Span::styled(" ", Style::default())];
+    let mut parts: Vec<Span<'static>> = vec![Span::raw(" ")];
+
+    if state.running {
+        let what = state
+            .active_tool
+            .as_deref()
+            .map(|t| format!("{spin} {}", short_tool_name(t)))
+            .unwrap_or_else(|| format!("{spin} WORKING"));
+        parts.push(Span::styled(
+            what,
+            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        ));
+    } else {
+        parts.push(Span::styled(
+            "● READY",
+            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    if let Some(ref s) = state.session {
+        let max_ctx = state.context_window_tokens.max(1);
+        let cache_pct = s.usage.last_cache_hit_ratio() * 100.0;
+        let is_legacy = s.usage.last_context_tokens == 0 && s.usage.total_prompt_tokens() > 0;
+
+        parts.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
+        if is_legacy {
+            parts.push(Span::styled(
+                format!("prompt {} billed", format_tokens(s.usage.total_prompt_tokens())),
+                Style::default().fg(Color::LightCyan),
+            ));
+        } else {
+            let active_ctx = s.usage.last_context_tokens;
+            let ctx_pct = ((active_ctx as f64 / max_ctx as f64) * 100.0).clamp(0.0, 100.0);
+            let filled = if active_ctx == 0 {
+                0usize
+            } else {
+                ((active_ctx as f64 / max_ctx as f64) * 8.0).round().clamp(1.0, 8.0) as usize
+            };
+            let bar = format!("{}{}", "█".repeat(filled), "░".repeat(8 - filled));
+            parts.push(Span::styled(
+                format!(
+                    "[{bar}] {}/{} ({ctx_pct:.1}%)",
+                    format_tokens(active_ctx),
+                    format_tokens(max_ctx)
+                ),
+                Style::default().fg(if ctx_pct > 75.0 { Color::Yellow } else { Color::LightCyan }),
+            ));
+        }
+        if s.usage.total_prompt_tokens() > 0 {
+            parts.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
+            parts.push(Span::styled(
+                format!("cache {cache_pct:.1}%"),
+                Style::default().fg(Color::Cyan),
+            ));
+        }
+    }
 
     if !state.steps.is_empty() {
         let done = state
@@ -2133,14 +2185,9 @@ fn render_bottom_active_strip(f: &mut ratatui::Frame, area: Rect, state: &TuiSta
             .iter()
             .filter(|s| matches!(s.status, StepStatus::Done | StepStatus::Skipped))
             .count();
-        let active_title = state
-            .steps
-            .iter()
-            .find(|s| s.status == StepStatus::InProgress)
-            .map(|s| format!(" · {}", s.title))
-            .unwrap_or_default();
+        parts.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
         parts.push(Span::styled(
-            format!("{spin} Steps {done}/{}{active_title}", state.steps.len()),
+            format!("steps {done}/{}", state.steps.len()),
             Style::default().fg(Color::Cyan),
         ));
     }
@@ -2150,8 +2197,9 @@ fn render_bottom_active_strip(f: &mut ratatui::Frame, area: Rect, state: &TuiSta
         .filter(|s| s.status == SubagentStatus::Running)
         .count();
     if running_subs > 0 {
+        parts.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
         parts.push(Span::styled(
-            format!("  │  {running_subs} subagent(s)"),
+            format!("{running_subs} subagent"),
             Style::default().fg(Color::Yellow),
         ));
     }
@@ -2161,17 +2209,428 @@ fn render_bottom_active_strip(f: &mut ratatui::Frame, area: Rect, state: &TuiSta
         .filter(|j| j.running)
         .count();
     if running_jobs > 0 {
+        parts.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
         parts.push(Span::styled(
-            format!("  │  {running_jobs} bg job(s)"),
+            format!("{running_jobs} bg job"),
             Style::default().fg(Color::Green),
         ));
     }
+
+    let traj_hint = if state.show_reasoning {
+        "Ctrl+O collapse"
+    } else {
+        "Ctrl+O details"
+    };
     parts.push(Span::styled(
-        "  │  [/tasks manager • Ctrl+T panel]",
+        format!(" │ /context · {traj_hint} · Ctrl+T tasks"),
         Style::default().fg(Color::DarkGray),
     ));
 
     f.render_widget(Paragraph::new(Line::from(parts)), area);
+}
+
+fn short_tool_name(name: &str) -> String {
+    name.rsplit("__").next().unwrap_or(name).to_string()
+}
+
+fn format_tokens(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn format_bytes(b: usize) -> String {
+    if b >= 1024 {
+        format!("{:.1} KB", b as f64 / 1024.0)
+    } else {
+        format!("{b} B")
+    }
+}
+
+fn format_tool_arg_brief(name: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Some(obj) = val.as_object()
+    {
+        for key in [
+            "command",
+            "path",
+            "query",
+            "pattern",
+            "qualified_name",
+            "url",
+            "tool",
+            "server",
+            "kind",
+            "text",
+        ] {
+            if let Some(v) = obj.get(key).and_then(|v| v.as_str()) {
+                let single: String = v.split_whitespace().collect::<Vec<_>>().join(" ");
+                let clipped: String = single.chars().take(64).collect();
+                if !clipped.is_empty() {
+                    return clipped;
+                }
+            }
+        }
+        if name == "update_steps"
+            && let Some(n) = obj.get("steps").and_then(|v| v.as_array()).map(|a| a.len())
+        {
+            return format!("{n} steps");
+        }
+    }
+    trimmed
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(64)
+        .collect()
+}
+
+fn summarize_trajectory_counts(slice: &[UiEntry]) -> (usize, usize, Vec<(String, usize)>, bool) {
+    let mut tool_counts: Vec<(String, usize)> = Vec::new();
+    let mut completed_tools = 0usize;
+    let mut started_tools = 0usize;
+    let mut had_preflight = false;
+    let mut failed = 0usize;
+
+    for e in slice {
+        match &e.kind {
+            EntryKind::Preflight => had_preflight = true,
+            EntryKind::ToolStart { name, .. } => {
+                started_tools += 1;
+                let short = short_tool_name(name);
+                if let Some((_, c)) = tool_counts.iter_mut().find(|(k, _)| k == &short) {
+                    *c += 1;
+                } else {
+                    tool_counts.push((short, 1));
+                }
+            }
+            EntryKind::ToolResult { ok, .. } => {
+                completed_tools += 1;
+                if !*ok {
+                    failed += 1;
+                }
+            }
+            EntryKind::Reasoning | EntryKind::Usage | EntryKind::User { .. } | EntryKind::Assistant | EntryKind::Btw { .. } | EntryKind::Notice { .. } => {}
+        }
+    }
+    let total = completed_tools.max(started_tools);
+    (total, failed, tool_counts, had_preflight)
+}
+
+fn render_compressed_trajectory(
+    lines: &mut Vec<Line<'static>>,
+    slice: &[UiEntry],
+    is_live_tail: bool,
+    spin: &str,
+) {
+    let (total, failed, tool_counts, had_preflight) = summarize_trajectory_counts(slice);
+
+    let mut summary_parts: Vec<String> = tool_counts
+        .into_iter()
+        .take(4)
+        .map(|(k, c)| if c > 1 { format!("{k} ×{c}") } else { k })
+        .collect();
+    if had_preflight && summary_parts.len() < 4 {
+        summary_parts.push("memory".to_string());
+    }
+
+    if is_live_tail {
+        // Show compact progress of completed calls + only the active in-flight call.
+        let mut active_call: Option<(&str, &str)> = None;
+        for e in slice.iter().rev() {
+            match &e.kind {
+                EntryKind::ToolResult { .. } => break,
+                EntryKind::ToolStart { name, .. } => {
+                    active_call = Some((name.as_str(), e.body.as_str()));
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let done_count = slice
+            .iter()
+            .filter(|e| matches!(e.kind, EntryKind::ToolResult { .. }))
+            .count();
+        if done_count > 0 {
+            let detail = if summary_parts.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", summary_parts.join(", "))
+            };
+            lines.push(Line::from(Span::styled(
+                format!("  ✓ {done_count} completed{detail}"),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        if let Some((name, arg)) = active_call {
+            let short = short_tool_name(name);
+            let arg_text = if arg.is_empty() {
+                String::new()
+            } else {
+                format!("  {arg}")
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {spin} {short}"),
+                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(arg_text, Style::default().fg(Color::DarkGray)),
+            ]));
+        }
+        return;
+    }
+
+    if total > 0 || had_preflight {
+        let count_text = if total == 1 {
+            "1 step".to_string()
+        } else if total > 1 {
+            format!("{total} steps")
+        } else {
+            "memory".to_string()
+        };
+        let detail = if summary_parts.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", summary_parts.join(", "))
+        };
+        let mut spans = vec![
+            Span::styled("  ▸ ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                format!("{count_text}{detail}"),
+                Style::default().fg(Color::Gray),
+            ),
+        ];
+        if failed > 0 {
+            spans.push(Span::styled(
+                format!(" · {failed} failed"),
+                Style::default().fg(Color::Red),
+            ));
+        }
+        spans.push(Span::styled(
+            "  [Ctrl+O]",
+            Style::default().fg(Color::DarkGray),
+        ));
+        lines.push(Line::from(spans));
+    }
+
+    // Preserve file edit diffs concisely even when tool trajectory is compressed.
+    for e in slice {
+        if let EntryKind::ToolResult { name, diff: Some(d), .. } = &e.kind {
+            lines.push(Line::from(Span::styled(
+                format!("    ✎ {}", short_tool_name(name)),
+                Style::default().fg(Color::Cyan),
+            )));
+            lines.extend(render_diff(d));
+        }
+    }
+}
+
+fn render_expanded_trajectory(lines: &mut Vec<Line<'static>>, slice: &[UiEntry]) {
+    let mut i = 0usize;
+    while i < slice.len() {
+        let entry = &slice[i];
+        match &entry.kind {
+            EntryKind::Preflight => {
+                lines.push(Line::from(vec![
+                    Span::styled("  ◈ memory ", Style::default().fg(Color::Magenta)),
+                    Span::styled(entry.body.clone(), Style::default().fg(Color::DarkGray)),
+                ]));
+            }
+            EntryKind::ToolStart { name, call_id } => {
+                let short = short_tool_name(name);
+                // Check if next/subsequent entry is the paired ToolResult for this call.
+                let paired = slice[i + 1..].iter().find(|e| {
+                    matches!(
+                        &e.kind,
+                        EntryKind::ToolResult { call_id: cid, .. } if cid == call_id && !cid.is_empty()
+                    )
+                });
+                if paired.is_none() {
+                    lines.push(Line::from(vec![
+                        Span::styled("  • ", Style::default().fg(Color::Yellow)),
+                        Span::styled(short, Style::default().fg(Color::Yellow)),
+                        Span::styled(format!("  {}", entry.body), Style::default().fg(Color::DarkGray)),
+                    ]));
+                }
+            }
+            EntryKind::ToolResult {
+                name,
+                call_id,
+                ok,
+                diff,
+            } => {
+                let short = short_tool_name(name);
+                let arg_hint = slice[..i]
+                    .iter()
+                    .rev()
+                    .find_map(|e| match &e.kind {
+                        EntryKind::ToolStart { call_id: cid, .. }
+                            if cid == call_id && !cid.is_empty() =>
+                        {
+                            Some(e.body.as_str())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or("");
+                let (sym, col) = if *ok {
+                    ("✓", Color::Green)
+                } else {
+                    ("✗", Color::Red)
+                };
+                let mut row = vec![
+                    Span::styled(format!("  {sym} "), Style::default().fg(col).add_modifier(Modifier::BOLD)),
+                    Span::styled(short, Style::default().fg(Color::Gray)),
+                ];
+                if !arg_hint.is_empty() {
+                    row.push(Span::styled(format!("  {arg_hint}"), Style::default().fg(Color::DarkGray)));
+                }
+                row.push(Span::styled(format!("  ({})", entry.body), Style::default().fg(Color::DarkGray)));
+                lines.push(Line::from(row));
+                if let Some(d) = diff {
+                    lines.extend(render_diff(d));
+                }
+            }
+            EntryKind::Reasoning => {
+                for l in entry.body.lines() {
+                    lines.push(Line::from(vec![
+                        Span::styled("  💭 ", Style::default().fg(Color::DarkGray)),
+                        Span::styled(
+                            l.to_string(),
+                            Style::default()
+                                .fg(Color::DarkGray)
+                                .add_modifier(Modifier::ITALIC),
+                        ),
+                    ]));
+                }
+            }
+            EntryKind::Usage => {
+                lines.push(Line::from(Span::styled(
+                    format!("  ↳ {}", entry.body),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+fn render_context_modal(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
+    let popup_area = centered_rect(76, 62, area);
+    f.render_widget(Clear, popup_area);
+
+    let max_ctx = state.context_window_tokens.max(1);
+    let mut lines = Vec::new();
+
+    if let Some(ref s) = state.session {
+        let is_legacy = s.usage.last_context_tokens == 0 && s.usage.total_prompt_tokens() > 0;
+        let active_ctx = if is_legacy { 0 } else { s.usage.last_context_tokens };
+        let free_ctx = max_ctx.saturating_sub(active_ctx);
+        let pct = ((active_ctx as f64 / max_ctx as f64) * 100.0).clamp(0.0, 100.0);
+        let filled_cells = if active_ctx == 0 {
+            0usize
+        } else {
+            ((active_ctx as f64 / max_ctx as f64) * 50.0)
+                .round()
+                .clamp(1.0, 50.0) as usize
+        };
+
+        let ctx_header = if is_legacy {
+            format!(
+                "Context Window: await next turn ({} limit · legacy session billed {})",
+                format_tokens(max_ctx),
+                format_tokens(s.usage.total_prompt_tokens())
+            )
+        } else {
+            format!(
+                "Context Window: {} / {} ({pct:.1}%) · Free: {}",
+                format_tokens(active_ctx),
+                format_tokens(max_ctx),
+                format_tokens(free_ctx)
+            )
+        };
+        lines.push(Line::from(vec![Span::styled(
+            ctx_header,
+            Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+        )]));
+        lines.push(Line::from(""));
+
+        for row in 0..5 {
+            let mut row_spans = vec![Span::raw("  ")];
+            for col in 0..10 {
+                let idx = row * 10 + col;
+                if idx < filled_cells {
+                    row_spans.push(Span::styled("◉ ", Style::default().fg(Color::Cyan)));
+                } else {
+                    row_spans.push(Span::styled("□ ", Style::default().fg(Color::DarkGray)));
+                }
+            }
+            lines.push(Line::from(row_spans));
+        }
+
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled("  Last step cache: ", Style::default().fg(Color::Gray)),
+            Span::styled(
+                format!(
+                    "{:.1}% ({} / {})",
+                    s.usage.last_cache_hit_ratio() * 100.0,
+                    format_tokens(s.usage.last_cache_read_tokens),
+                    format_tokens(s.usage.last_prompt_tokens)
+                ),
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("  Session billed:  ", Style::default().fg(Color::Gray)),
+            Span::raw(format!(
+                "prompt={} (cached={} {:.1}% · new={}) · out={} · reasoning={}",
+                format_tokens(s.usage.total_prompt_tokens()),
+                format_tokens(s.usage.cache_read_tokens),
+                s.usage.cache_hit_ratio() * 100.0,
+                format_tokens(s.usage.input_tokens),
+                format_tokens(s.usage.output_tokens),
+                format_tokens(s.usage.reasoning_tokens),
+            )),
+        ]));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  Session: {} · Model: {} · Mode: {} · Messages: {}",
+                s.id,
+                s.model,
+                s.mode.as_str(),
+                s.message_count
+            ),
+            Style::default().fg(Color::DarkGray),
+        )));
+        lines.push(Line::from(Span::styled(
+            format!("  Workspace: {}", s.cwd),
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else {
+        lines.push(Line::from("  Connecting session..."));
+    }
+
+    let modal = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(Color::Cyan))
+                .title(" Context & Cache Telemetry (/context • q/Esc close) "),
+        );
+    f.render_widget(modal, popup_area);
 }
 
 fn render_session_picker(
@@ -2485,4 +2944,71 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(vert[1])[1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_tokens_and_tool_briefs() {
+        assert_eq!(format_tokens(436), "436");
+        assert_eq!(format_tokens(17_500), "17.5k");
+        assert_eq!(format_tokens(1_048_576), "1.0M");
+        assert_eq!(
+            format_tool_arg_brief("bash", r#"{"command":"git status -s"}"#),
+            "git status -s"
+        );
+        assert_eq!(
+            format_tool_arg_brief("read_file", r#"{"path":"src/main.rs","start_line":1}"#),
+            "src/main.rs"
+        );
+    }
+
+    #[test]
+    fn compressed_trajectory_summarizes_calls_and_failures() {
+        let entries = vec![
+            UiEntry {
+                kind: EntryKind::Preflight,
+                body: "400 chars".into(),
+            },
+            UiEntry {
+                kind: EntryKind::ToolStart {
+                    name: "memory_recall".into(),
+                    call_id: "1".into(),
+                },
+                body: "AniMaple".into(),
+            },
+            UiEntry {
+                kind: EntryKind::ToolResult {
+                    name: "memory_recall".into(),
+                    call_id: "1".into(),
+                    ok: true,
+                    diff: None,
+                },
+                body: "2.8 KB".into(),
+            },
+            UiEntry {
+                kind: EntryKind::ToolStart {
+                    name: "bash".into(),
+                    call_id: "2".into(),
+                },
+                body: "git log".into(),
+            },
+            UiEntry {
+                kind: EntryKind::ToolResult {
+                    name: "bash".into(),
+                    call_id: "2".into(),
+                    ok: false,
+                    diff: None,
+                },
+                body: "err (10 B)".into(),
+            },
+        ];
+        let (total, failed, counts, preflight) = summarize_trajectory_counts(&entries);
+        assert_eq!(total, 2);
+        assert_eq!(failed, 1);
+        assert!(preflight);
+        assert_eq!(counts.len(), 2);
+    }
 }

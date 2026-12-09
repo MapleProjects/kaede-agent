@@ -707,6 +707,10 @@ impl DaemonApp {
             };
 
             turn_usage.merge(&completion.usage);
+            self.store.add_usage(session_id, &completion.usage)?;
+            if let Ok(Some(updated)) = self.store.get_session(session_id) {
+                self.emit(ServerEvent::SessionUpdated { session: updated });
+            }
             self.store.append_message(
                 session_id,
                 "assistant",
@@ -804,10 +808,8 @@ impl DaemonApp {
             }
         }
 
-        self.store.add_usage(session_id, &turn_usage)?;
-
-        // Check context threshold and compact only when nearing context window limit.
-        let latest_ctx = turn_usage.input_tokens + turn_usage.cache_read_tokens;
+        // Check context threshold against the latest API step's true window occupancy.
+        let latest_ctx = turn_usage.active_context_tokens();
         let limit = (self.cfg.prompt.context_window_tokens as f32
             * self.cfg.prompt.compact_threshold_ratio) as u64;
         if limit > 0 && latest_ctx > limit {

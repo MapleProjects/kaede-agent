@@ -123,6 +123,9 @@ impl StateStore {
             "ALTER TABLE sessions ADD COLUMN mode TEXT NOT NULL DEFAULT 'build'",
             "ALTER TABLE channel_bindings ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE schedules ADD COLUMN cron_expr TEXT",
+            "ALTER TABLE sessions ADD COLUMN last_prompt_tokens INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE sessions ADD COLUMN last_cache_read_tokens INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE sessions ADD COLUMN last_context_tokens INTEGER NOT NULL DEFAULT 0",
         ] {
             let _ = conn.execute(stmt, []);
         }
@@ -199,6 +202,9 @@ impl StateStore {
                 cache_read_tokens: r.get::<_, i64>(7)? as u64,
                 cache_write_tokens: r.get::<_, i64>(8)? as u64,
                 reasoning_tokens: r.get::<_, i64>(9)? as u64,
+                last_prompt_tokens: r.get::<_, i64>(15)? as u64,
+                last_cache_read_tokens: r.get::<_, i64>(16)? as u64,
+                last_context_tokens: r.get::<_, i64>(17)? as u64,
             },
             steps,
             mode,
@@ -208,52 +214,37 @@ impl StateStore {
         })
     }
 
+    const SESSION_COLUMNS: &'static str = "
+        s.id, s.title, s.cwd, s.model, s.route_json,
+        s.input_tokens, s.output_tokens, s.cache_read_tokens,
+        s.cache_write_tokens, s.reasoning_tokens,
+        s.steps_json, s.mode, s.created_at, s.updated_at,
+        (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) AS cnt,
+        s.last_prompt_tokens, s.last_cache_read_tokens, s.last_context_tokens";
+
     pub fn get_session(&self, session_id: &str) -> anyhow::Result<Option<SessionSummary>> {
         let conn = self.conn.lock().unwrap();
+        let sql = format!("SELECT {} FROM sessions s WHERE s.id = ?1", Self::SESSION_COLUMNS);
         let row = conn
-            .query_row(
-                "SELECT s.id, s.title, s.cwd, s.model, s.route_json,
-                        s.input_tokens, s.output_tokens, s.cache_read_tokens,
-                        s.cache_write_tokens, s.reasoning_tokens,
-                        s.steps_json, s.mode, s.created_at, s.updated_at,
-                        (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id)
-                 FROM sessions s WHERE s.id = ?1",
-                params![session_id],
-                Self::row_to_session,
-            )
+            .query_row(&sql, params![session_id], Self::row_to_session)
             .optional()?;
         Ok(row)
     }
 
     pub fn get_latest_session(&self) -> anyhow::Result<Option<SessionSummary>> {
         let conn = self.conn.lock().unwrap();
-        let row = conn
-            .query_row(
-                "SELECT s.id, s.title, s.cwd, s.model, s.route_json,
-                        s.input_tokens, s.output_tokens, s.cache_read_tokens,
-                        s.cache_write_tokens, s.reasoning_tokens,
-                        s.steps_json, s.mode, s.created_at, s.updated_at,
-                        (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) AS cnt
-                 FROM sessions s
-                 ORDER BY CASE WHEN cnt > 0 THEN 0 ELSE 1 END, s.updated_at DESC
-                 LIMIT 1",
-                [],
-                Self::row_to_session,
-            )
-            .optional()?;
+        let sql = format!(
+            "SELECT {} FROM sessions s ORDER BY CASE WHEN cnt > 0 THEN 0 ELSE 1 END, s.updated_at DESC LIMIT 1",
+            Self::SESSION_COLUMNS
+        );
+        let row = conn.query_row(&sql, [], Self::row_to_session).optional()?;
         Ok(row)
     }
 
     pub fn list_sessions(&self) -> anyhow::Result<Vec<SessionSummary>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT s.id, s.title, s.cwd, s.model, s.route_json,
-                    s.input_tokens, s.output_tokens, s.cache_read_tokens,
-                    s.cache_write_tokens, s.reasoning_tokens,
-                    s.steps_json, s.mode, s.created_at, s.updated_at,
-                    (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id)
-             FROM sessions s ORDER BY s.updated_at DESC",
-        )?;
+        let sql = format!("SELECT {} FROM sessions s ORDER BY s.updated_at DESC", Self::SESSION_COLUMNS);
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
             .query_map([], Self::row_to_session)?
             .collect::<Result<Vec<_>, _>>()?;
@@ -324,6 +315,21 @@ impl StateStore {
 
     pub fn add_usage(&self, session_id: &str, usage: &UsageMetrics) -> anyhow::Result<()> {
         let now = Utc::now().to_rfc3339();
+        let last_prompt = if usage.last_prompt_tokens > 0 {
+            usage.last_prompt_tokens
+        } else {
+            usage.total_prompt_tokens()
+        };
+        let last_cached = if usage.last_prompt_tokens > 0 {
+            usage.last_cache_read_tokens.min(last_prompt)
+        } else {
+            usage.cache_read_tokens.min(last_prompt)
+        };
+        let last_ctx = if usage.last_context_tokens > 0 {
+            usage.last_context_tokens
+        } else {
+            last_prompt + usage.output_tokens
+        };
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE sessions SET
@@ -332,14 +338,20 @@ impl StateStore {
                 cache_read_tokens = cache_read_tokens + ?3,
                 cache_write_tokens = cache_write_tokens + ?4,
                 reasoning_tokens = reasoning_tokens + ?5,
-                updated_at = ?6
-             WHERE id = ?7",
+                last_prompt_tokens = CASE WHEN ?6 > 0 THEN ?6 ELSE last_prompt_tokens END,
+                last_cache_read_tokens = CASE WHEN ?6 > 0 THEN ?7 ELSE last_cache_read_tokens END,
+                last_context_tokens = CASE WHEN ?8 > 0 THEN ?8 ELSE last_context_tokens END,
+                updated_at = ?9
+             WHERE id = ?10",
             params![
                 usage.input_tokens as i64,
                 usage.output_tokens as i64,
                 usage.cache_read_tokens as i64,
                 usage.cache_write_tokens as i64,
                 usage.reasoning_tokens as i64,
+                last_prompt as i64,
+                last_cached as i64,
+                last_ctx as i64,
                 now,
                 session_id
             ],
@@ -858,6 +870,41 @@ mod tests {
         assert_eq!(removed, 1);
         assert_eq!(prev.as_deref(), Some("second q"));
         assert_eq!(store.get_messages(&s1.id, None).unwrap().len(), 2);
+
+        store
+            .add_usage(
+                &s1.id,
+                &UsageMetrics {
+                    input_tokens: 1000,
+                    output_tokens: 100,
+                    cache_read_tokens: 5000,
+                    cache_write_tokens: 0,
+                    reasoning_tokens: 20,
+                    last_prompt_tokens: 6000,
+                    last_cache_read_tokens: 5000,
+                    last_context_tokens: 6100,
+                },
+            )
+            .unwrap();
+        store
+            .add_usage(
+                &s1.id,
+                &UsageMetrics {
+                    input_tokens: 500,
+                    output_tokens: 50,
+                    cache_read_tokens: 6100,
+                    cache_write_tokens: 0,
+                    reasoning_tokens: 10,
+                    last_prompt_tokens: 6600,
+                    last_cache_read_tokens: 6100,
+                    last_context_tokens: 6650,
+                },
+            )
+            .unwrap();
+        let updated = store.get_session(&s1.id).unwrap().unwrap();
+        assert_eq!(updated.usage.total_prompt_tokens(), 12600);
+        assert_eq!(updated.usage.active_context_tokens(), 6650);
+        assert_eq!(updated.usage.last_cache_read_tokens, 6100);
 
         let _ = std::fs::remove_file(&tmp);
     }

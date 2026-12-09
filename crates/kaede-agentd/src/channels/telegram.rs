@@ -620,6 +620,11 @@ async fn handle_telegram_slash_command(
                     .filter(|st| matches!(st.status, StepStatus::Done | StepStatus::Skipped))
                     .count();
                 let cache_pct = s.usage.cache_hit_ratio() * 100.0;
+                let last_cache_pct = s.usage.last_cache_hit_ratio() * 100.0;
+                let total_prompt = s.usage.total_prompt_tokens();
+                let active_ctx = s.usage.active_context_tokens();
+                let max_ctx = app.cfg.prompt.context_window_tokens.max(1) as u64;
+                let ctx_pct = (active_ctx as f64 / max_ctx as f64) * 100.0;
                 let state_str = if running { "Sí ⚡" } else { "No" };
                 let html = format!(
                     "📊 <b>Estado de Kaede</b>\n\n\
@@ -630,7 +635,8 @@ async fn handle_telegram_slash_command(
                      <b>Directorio:</b> <code>{}</code>\n\
                      <b>Ruta en vivo:</b> <code>{:?}</code>\n\
                      <b>Mensajes:</b> {} · <b>Checklist:</b> {}/{}\n\
-                     <b>Caché de prompt:</b> {:.1}% (entrada {} · caché {} · salida {})\n\
+                     <b>Contexto actual:</b> {}/{} ({:.1}%)\n\
+                     <b>Caché de prompt:</b> {:.1}% último paso · {:.1}% sesión (total {} = {} caché + {} nuevos · {} salida)\n\
                      <b>Agente activo:</b> {}",
                     escape_html_text(&s.id),
                     escape_html_text(&s.title),
@@ -641,9 +647,14 @@ async fn handle_telegram_slash_command(
                     s.message_count,
                     done,
                     s.steps.len(),
+                    active_ctx,
+                    max_ctx,
+                    ctx_pct,
+                    last_cache_pct,
                     cache_pct,
-                    s.usage.input_tokens,
+                    total_prompt,
                     s.usage.cache_read_tokens,
+                    s.usage.input_tokens,
                     s.usage.output_tokens,
                     state_str
                 );

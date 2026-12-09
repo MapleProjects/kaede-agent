@@ -203,6 +203,7 @@ async fn main() -> anyhow::Result<()> {
                     initial_prompt,
                     initial_mode: parsed_mode,
                     initial_model: cli.model,
+                    context_window_tokens: cfg.prompt.context_window_tokens as u64,
                 },
             )
             .await
@@ -228,6 +229,7 @@ async fn main() -> anyhow::Result<()> {
                     initial_prompt: cli.prompt_interactive,
                     initial_mode: parsed_mode,
                     initial_model: cli.model,
+                    context_window_tokens: cfg.prompt.context_window_tokens as u64,
                 },
             )
             .await
@@ -377,10 +379,12 @@ async fn cmd_ask(
                     println!();
                 }
                 eprintln!(
-                    "[session={session} | in={} cached={} ({:.1}%) out={}]",
-                    usage.input_tokens,
+                    "[session={session} | prompt={} (cached={} {:.1}%, new={}) | ctx={} | out={}]",
+                    usage.total_prompt_tokens(),
                     usage.cache_read_tokens,
                     usage.cache_hit_ratio() * 100.0,
+                    usage.input_tokens,
+                    usage.active_context_tokens(),
                     usage.output_tokens
                 );
                 break;
