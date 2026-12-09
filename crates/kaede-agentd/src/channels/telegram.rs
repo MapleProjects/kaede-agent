@@ -54,6 +54,17 @@ fn tg_chat_cooldown_remaining(chat_id: i64) -> Option<Duration> {
     }
 }
 
+/// Fail fast when the chat is inside an active 429 cooldown.
+///
+/// Every Bot API call path must go through this guard so a long `retry_after`
+/// never turns into a stream of rejected requests (which extends the penalty).
+fn tg_cooldown_guard(chat_id: i64) -> anyhow::Result<()> {
+    match tg_chat_cooldown_remaining(chat_id) {
+        Some(rem) => anyhow::bail!("Telegram 429 cooldown active ({}s remaining)", rem.as_secs()),
+        None => Ok(()),
+    }
+}
+
 fn record_tg_rate_limit(chat_id: i64, val: &Value) -> Option<u64> {
     let retry_secs = val
         .pointer("/parameters/retry_after")
@@ -1014,6 +1025,34 @@ async fn handle_callback_query(
     }
     let peer_key = chat_id.to_string();
 
+    if let Some(raw_page) = data.strip_prefix("resume_page:") {
+        let page = raw_page.trim().parse::<usize>().unwrap_or(0);
+        let active = app
+            .store
+            .get_channel_binding(ChannelKind::Telegram, &peer_key)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        match build_sessions_picker(app, &active, false, page).await {
+            Some((html, markup, _, _)) => {
+                let _ = answer_callback(http, base, cb_id, "").await;
+                if message_id > 0 {
+                    if let Err(err) =
+                        edit_html_with_markup(http, base, chat_id, message_id, &html, markup).await
+                    {
+                        tracing::warn!(chat_id, error = %err, "Telegram session picker page edit failed");
+                    }
+                } else {
+                    let _ = send_html_with_markup(http, base, chat_id, &html, markup).await;
+                }
+            }
+            None => {
+                let _ = answer_callback(http, base, cb_id, "No hay sesiones").await;
+            }
+        }
+        return;
+    }
+
     if let Some(target_sid) = data.strip_prefix("resume:") {
         match app
             .handle_command(
@@ -1677,17 +1716,32 @@ async fn build_resume_summary_html(app: &DaemonApp, sid: &str, switched: bool) -
     html
 }
 
-async fn send_sessions_picker(
+/// Sessions listed per picker page (one inline button each).
+const SESSIONS_PER_PAGE: usize = 6;
+
+/// Clamp `page` into range and return `(start, end, page, total_pages)` for the slice.
+fn sessions_page_bounds(total: usize, page: usize) -> (usize, usize, usize, usize) {
+    let total_pages = total.div_ceil(SESSIONS_PER_PAGE).max(1);
+    let page = page.min(total_pages - 1);
+    let start = page * SESSIONS_PER_PAGE;
+    let end = (start + SESSIONS_PER_PAGE).min(total);
+    (start, end, page, total_pages)
+}
+
+/// Build one page of the `/resume` picker: body text, inline keyboard, page index, page count.
+///
+/// Buttons are labelled with the session title (not the opaque id) so the picker is
+/// readable on mobile; the id stays in the body for `/resume <id>` power users.
+async fn build_sessions_picker(
     app: &DaemonApp,
-    http: &Client,
-    base: &str,
-    chat_id: i64,
     active_session: &str,
     show_current_context: bool,
-) {
-    let Ok(list) = app.store.list_sessions() else {
-        return;
-    };
+    page: usize,
+) -> Option<(String, Option<Value>, usize, usize)> {
+    let list = app.store.list_sessions().ok()?;
+    let total = list.len();
+    let (start, end, page, total_pages) = sessions_page_bounds(total, page);
+
     let mut html = String::new();
     if show_current_context {
         let current = build_resume_summary_html(app, active_session, false).await;
@@ -1696,9 +1750,20 @@ async fn send_sessions_picker(
             html.push_str("\n\n━━━━━━━━━━━━━━\n");
         }
     }
-    html.push_str("📋 <b>Sesiones disponibles</b>\n");
-    let mut kb_rows = Vec::new();
-    for (idx, s) in list.iter().take(10).enumerate() {
+    if total_pages > 1 {
+        let _ = writeln!(
+            html,
+            "📋 <b>Sesiones disponibles</b> · página {}/{} de {total}",
+            page + 1,
+            total_pages
+        );
+    } else {
+        html.push_str("📋 <b>Sesiones disponibles</b>\n");
+    }
+
+    let mut kb_rows: Vec<Vec<Value>> = Vec::new();
+    for (offset, s) in list[start..end].iter().enumerate() {
+        let idx = start + offset;
         let mark = if s.id == active_session { "📌 " } else { "" };
         let tasks_tag = if s.steps.is_empty() {
             String::new()
@@ -1720,21 +1785,55 @@ async fn send_sessions_picker(
             escape_html_text(s.mode.as_str()),
             escape_html_text(&s.cwd),
         );
-        if idx < 6 {
-            let label = format!("{}. {} ({})", idx + 1, s.id, s.message_count);
-            kb_rows.push(vec![json!({
-                "text": label,
-                "callback_data": format!("resume:{}", s.id)
-            })]);
+        // Button label: title only (Telegram caps button text at 64 chars).
+        let label = format!("{}. {}", idx + 1, clip_inline_preview(&s.title, 40));
+        kb_rows.push(vec![json!({
+            "text": label,
+            "callback_data": format!("resume:{}", s.id)
+        })]);
+    }
+
+    if total_pages > 1 {
+        let mut nav: Vec<Value> = Vec::with_capacity(2);
+        if page > 0 {
+            nav.push(json!({
+                "text": "◀ Anteriores",
+                "callback_data": format!("resume_page:{}", page - 1)
+            }));
+        }
+        if page + 1 < total_pages {
+            nav.push(json!({
+                "text": "Siguientes ▶",
+                "callback_data": format!("resume_page:{}", page + 1)
+            }));
+        }
+        if !nav.is_empty() {
+            kb_rows.push(nav);
         }
     }
+
     html.push_str("\n\nUso: toca un botón o envía <code>/resume &lt;id|número&gt;</code>.");
     let markup = if kb_rows.is_empty() {
         None
     } else {
         Some(json!({ "inline_keyboard": kb_rows }))
     };
-    let _ = send_html_with_markup(http, base, chat_id, &html, markup).await;
+    Some((html, markup, page, total_pages))
+}
+
+async fn send_sessions_picker(
+    app: &DaemonApp,
+    http: &Client,
+    base: &str,
+    chat_id: i64,
+    active_session: &str,
+    show_current_context: bool,
+) {
+    if let Some((html, markup, _, _)) =
+        build_sessions_picker(app, active_session, show_current_context, 0).await
+    {
+        let _ = send_html_with_markup(http, base, chat_id, &html, markup).await;
+    }
 }
 
 fn render_question_html_and_markup(ui: &QuestionUi) -> (String, Option<Value>) {
@@ -2064,6 +2163,7 @@ async fn send_or_edit_html_markup(
     html: &str,
     reply_markup: Option<Value>,
 ) -> anyhow::Result<i64> {
+    tg_cooldown_guard(chat_id)?;
     let build_body = |text: String, html_mode: bool| {
         let mut p = json!({
             "chat_id": chat_id,
@@ -2212,9 +2312,7 @@ async fn send_message(
     text: &str,
     parse_mode: Option<&str>,
 ) -> anyhow::Result<i64> {
-    if let Some(rem) = tg_chat_cooldown_remaining(chat_id) {
-        anyhow::bail!("Telegram 429 cooldown active ({}s remaining)", rem.as_secs());
-    }
+    tg_cooldown_guard(chat_id)?;
     let mut payload = json!({
         "chat_id": chat_id,
         "text": text,
@@ -2418,6 +2516,7 @@ async fn edit_message(
     text: &str,
     parse_mode: Option<&str>,
 ) -> anyhow::Result<()> {
+    tg_cooldown_guard(chat_id)?;
     let mut payload = json!({
         "chat_id": chat_id,
         "message_id": message_id,
@@ -2461,9 +2560,7 @@ async fn send_media_file(
     chat_id: i64,
     media: &MediaDelivery,
 ) -> anyhow::Result<()> {
-    if let Some(rem) = tg_chat_cooldown_remaining(chat_id) {
-        anyhow::bail!("Telegram 429 cooldown active ({}s remaining)", rem.as_secs());
-    }
+    tg_cooldown_guard(chat_id)?;
     let path = Path::new(&media.path);
     let bytes = tokio::fs::read(path).await?;
     let fname = path
@@ -2717,6 +2814,107 @@ mod tests {
             tick: 0,
             dirty: false,
         }
+    }
+
+    /// Counts TCP connections so tests can prove no Bot API request was emitted.
+    async fn spawn_counting_server() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let body = r#"{"ok":true,"result":{"message_id":7}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    use tokio::io::AsyncWriteExt;
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    fn set_cooldown(chat_id: i64, secs: u64) {
+        TG_CHAT_COOLDOWN
+            .lock()
+            .unwrap()
+            .insert(chat_id, Instant::now() + Duration::from_secs(secs));
+    }
+
+    fn clear_cooldown(chat_id: i64) {
+        TG_CHAT_COOLDOWN.lock().unwrap().remove(&chat_id);
+    }
+
+    #[tokio::test]
+    async fn cooldown_guard_blocks_every_bot_api_call_path() {
+        let (base, hits) = spawn_counting_server().await;
+        let http = Client::new();
+        let chat_id = 9_000_001i64;
+        set_cooldown(chat_id, 600);
+
+        // sendMessage
+        let e = send_message(&http, &base, chat_id, "hola", Some("HTML")).await;
+        assert!(e.is_err(), "send_message must fail fast during cooldown");
+        // editMessageText
+        let e = edit_message(&http, &base, chat_id, 1, "hola", Some("HTML")).await;
+        assert!(e.is_err(), "edit_message must fail fast during cooldown");
+        // sendMessage / editMessageText with inline markup
+        let e = send_or_edit_html_markup(&http, &base, "sendMessage", chat_id, None, "<b>x</b>", None).await;
+        assert!(e.is_err(), "send_or_edit_html_markup must fail fast during cooldown");
+        let e = send_or_edit_html_markup(&http, &base, "editMessageText", chat_id, Some(1), "<b>x</b>", None).await;
+        assert!(e.is_err(), "edit markup path must fail fast during cooldown");
+        // sendChatAction is a silent no-op
+        assert!(send_chat_action(&http, &base, chat_id, "typing").await.is_ok());
+
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no HTTP request may reach the Bot API while a cooldown is active"
+        );
+
+        // Once the cooldown is cleared the same call goes through.
+        clear_cooldown(chat_id);
+        let mid = send_message(&http, &base, chat_id, "hola", Some("HTML"))
+            .await
+            .expect("send_message must work after cooldown expires");
+        assert_eq!(mid, 7);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn sessions_picker_pages_clamp_and_cover_every_session() {
+        // Empty store still yields one (empty) page instead of dividing by zero.
+        assert_eq!(sessions_page_bounds(0, 0), (0, 0, 0, 1));
+        assert_eq!(sessions_page_bounds(0, 5), (0, 0, 0, 1));
+        // Exactly one page.
+        assert_eq!(sessions_page_bounds(6, 0), (0, 6, 0, 1));
+        // Two pages, second one partial.
+        assert_eq!(sessions_page_bounds(8, 0), (0, 6, 0, 2));
+        assert_eq!(sessions_page_bounds(8, 1), (6, 8, 1, 2));
+        // Out-of-range page clamps to the last page.
+        assert_eq!(sessions_page_bounds(8, 99), (6, 8, 1, 2));
+        // Every session is reachable exactly once across all pages.
+        let total = 23usize;
+        let mut seen = Vec::new();
+        let pages = sessions_page_bounds(total, 0).3;
+        for p in 0..pages {
+            let (start, end, _, _) = sessions_page_bounds(total, p);
+            seen.extend(start..end);
+        }
+        assert_eq!(seen, (0..total).collect::<Vec<_>>());
     }
 
     #[test]
