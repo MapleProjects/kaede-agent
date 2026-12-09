@@ -1,3 +1,4 @@
+mod markdown;
 mod tui;
 
 use anyhow::{Context, bail};
@@ -11,30 +12,41 @@ use std::path::PathBuf;
 use std::process::Command;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tracing_subscriber::EnvFilter;
+use tui::TuiStartup;
 
 #[derive(Parser)]
 #[command(name = "kaede", version, about = "Kaede Agent CLI, TUI, and daemon")]
 struct Cli {
+    /// Continue the most recent session instead of starting a clean session
+    #[arg(short = 'c', long = "continue")]
+    continue_latest: bool,
+    /// Attach to a specific session ID
+    #[arg(short = 's', long = "session")]
+    session: Option<String>,
     #[command(subcommand)]
     command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Attach interactive TUI to a shared session (default: main)
+    /// Attach interactive TUI to a shared session (use --latest to resume the newest one)
     Attach {
         #[arg(default_value = "main")]
         session: String,
+        #[arg(long)]
+        latest: bool,
         #[arg(long)]
         ws: Option<String>,
         #[arg(long)]
         no_autostart: bool,
     },
-    /// Send a one-shot prompt and print the response
+    /// Send a one-shot prompt and print the response (starts clean unless --session or -c is passed)
     Ask {
         prompt: String,
-        #[arg(short, long, default_value = "main")]
-        session: String,
+        #[arg(short, long)]
+        session: Option<String>,
+        #[arg(short = 'c', long = "continue")]
+        continue_latest: bool,
         #[arg(short, long)]
         image: Vec<String>,
         #[arg(long)]
@@ -111,20 +123,38 @@ async fn main() -> anyhow::Result<()> {
     let cfg = AgentConfig::load(&paths)?;
 
     match cli.command {
-        None => tui::run_tui(&cfg, &paths, "main".to_string(), None, true).await,
+        None => {
+            let startup = if let Some(s) = cli.session {
+                TuiStartup::Attach(s)
+            } else if cli.continue_latest {
+                TuiStartup::Latest
+            } else {
+                TuiStartup::Fresh
+            };
+            tui::run_tui(&cfg, &paths, startup, None, true).await
+        }
         Some(Commands::Attach {
             session,
+            latest,
             ws,
             no_autostart,
-        }) => tui::run_tui(&cfg, &paths, session, ws, !no_autostart).await,
+        }) => {
+            let startup = if latest {
+                TuiStartup::Latest
+            } else {
+                TuiStartup::Attach(session)
+            };
+            tui::run_tui(&cfg, &paths, startup, ws, !no_autostart).await
+        }
         Some(Commands::Daemon) => run_daemon(cfg, paths).await,
         Some(Commands::Init { force }) => cmd_init(&paths, force).await,
         Some(Commands::Ask {
             prompt,
             session,
+            continue_latest,
             image,
             standalone,
-        }) => cmd_ask(cfg, paths, session, prompt, image, standalone).await,
+        }) => cmd_ask(cfg, paths, session, continue_latest, prompt, image, standalone).await,
         Some(Commands::Memory { action }) => cmd_memory(&cfg, &paths, action).await,
         Some(Commands::Whatsapp { action }) => cmd_whatsapp(&cfg, &paths, action),
         Some(Commands::Doctor) => cmd_doctor(&cfg, &paths).await,
@@ -134,7 +164,8 @@ async fn main() -> anyhow::Result<()> {
 async fn cmd_ask(
     cfg: AgentConfig,
     paths: KaedePaths,
-    session: String,
+    session_opt: Option<String>,
+    continue_latest: bool,
     prompt: String,
     image_paths: Vec<String>,
     standalone: bool,
@@ -154,8 +185,20 @@ async fn cmd_ask(
 
     if standalone {
         let app = DaemonApp::initialize(cfg, paths).await?;
+        let target_sid = if let Some(s) = session_opt {
+            s
+        } else if continue_latest {
+            app.store
+                .get_latest_session()?
+                .map(|s| s.id)
+                .unwrap_or_else(|| "main".to_string())
+        } else {
+            app.store
+                .create_fresh_session("cli", None, &cwd, &app.cfg.provider.model)?
+                .id
+        };
         let reply = app
-            .run_turn(&session, &prompt, images, ChannelKind::Cli, Some(cwd))
+            .run_turn(&target_sid, &prompt, images, ChannelKind::Cli, Some(cwd))
             .await?;
         println!("{reply}");
         return Ok(());
@@ -163,6 +206,37 @@ async fn cmd_ask(
 
     let stream = tui::connect_or_autostart(&cfg, &paths, true).await?;
     let (reader, mut writer) = stream.into_split();
+    let mut lines = BufReader::new(reader).lines();
+
+    let session = if let Some(s) = session_opt {
+        let sub = ClientFrame::Subscribe {
+            session_id: s.clone(),
+        };
+        writer
+            .write_all(format!("{}\n", serde_json::to_string(&sub)?).as_bytes())
+            .await?;
+        s
+    } else if continue_latest {
+        let sub = ClientFrame::Subscribe {
+            session_id: "__latest__".to_string(),
+        };
+        writer
+            .write_all(format!("{}\n", serde_json::to_string(&sub)?).as_bytes())
+            .await?;
+        wait_snapshot_session_id(&mut lines, false).await?
+    } else {
+        let create = ClientFrame::CreateSession {
+            title: None,
+            cwd: Some(cwd.clone()),
+            model: None,
+            channel: Some(ChannelKind::Cli),
+        };
+        writer
+            .write_all(format!("{}\n", serde_json::to_string(&create)?).as_bytes())
+            .await?;
+        wait_snapshot_session_id(&mut lines, true).await?
+    };
+
     let frame = ClientFrame::SendMessage {
         session_id: session.clone(),
         text: prompt,
@@ -174,7 +248,6 @@ async fn cmd_ask(
         .write_all(format!("{}\n", serde_json::to_string(&frame)?).as_bytes())
         .await?;
 
-    let mut lines = BufReader::new(reader).lines();
     let mut streamed = false;
     while let Ok(Some(line)) = lines.next_line().await {
         let Ok(ev) = serde_json::from_str::<ServerEvent>(&line) else {
@@ -199,7 +272,7 @@ async fn cmd_ask(
                     println!();
                 }
                 eprintln!(
-                    "[tokens: in={} cached={} ({:.1}%) out={}]",
+                    "[session={session} | in={} cached={} ({:.1}%) out={}]",
                     usage.input_tokens,
                     usage.cache_read_tokens,
                     usage.cache_hit_ratio() * 100.0,
@@ -217,6 +290,22 @@ async fn cmd_ask(
         }
     }
     Ok(())
+}
+
+async fn wait_snapshot_session_id(
+    lines: &mut tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+    require_fresh: bool,
+) -> anyhow::Result<String> {
+    while let Ok(Some(line)) = lines.next_line().await {
+        let Ok(ev) = serde_json::from_str::<ServerEvent>(&line) else {
+            continue;
+        };
+        if let ServerEvent::Snapshot { session, .. } = ev {
+            let _ = require_fresh;
+            return Ok(session.id);
+        }
+    }
+    bail!("daemon closed stream before snapshot")
 }
 
 async fn cmd_init(paths: &KaedePaths, force: bool) -> anyhow::Result<()> {

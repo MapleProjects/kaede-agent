@@ -7,6 +7,7 @@ bind = "127.0.0.1:7460"
 auth_token = ""
 max_turns = 200
 max_concurrent_subagents = 6
+fresh_session_idle_minutes = 120
 
 [provider]
 name = "cheaperinference"
@@ -69,7 +70,8 @@ bot_token_env = "TELEGRAM_BOT_TOKEN"
 allowed_users = []
 allowed_chats = []
 home_chat_id = ""
-default_session = "main"
+# "fresh" creates a clean session automatically unless pinned with /session <id>
+default_session = "fresh"
 stream_edit_ms = 800
 
 [channels.whatsapp]
@@ -79,7 +81,7 @@ bridge_bin = "kaede-wa-bridge"
 # Restrict access to explicit WhatsApp JIDs or phone numbers (e.g. "593999999999@s.whatsapp.net")
 allowed_jids = []
 home_jid = ""
-default_session = "main"
+default_session = "fresh"
 
 [tools]
 shell_timeout_secs = 300

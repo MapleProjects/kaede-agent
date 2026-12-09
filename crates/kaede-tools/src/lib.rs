@@ -5,5 +5,7 @@ pub mod native;
 pub mod registry;
 
 pub use mcp::McpManager;
-pub use native::JobManager;
-pub use registry::{AgentCallbacks, ToolExecutionContext, ToolOutput, ToolRegistry};
+pub use native::{EditOp, JobFinishedEvent, JobManager, next_cron_epoch};
+pub use registry::{
+    AgentCallbacks, ParallelTaskSpec, ToolExecutionContext, ToolOutput, ToolPolicy, ToolRegistry,
+};

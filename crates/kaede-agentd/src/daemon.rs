@@ -2,12 +2,13 @@ use crate::channels::{telegram, whatsapp};
 use crate::ws;
 use anyhow::Context;
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use kaede_core::config::AgentConfig;
 use kaede_core::paths::KaedePaths;
 use kaede_core::protocol::{
-    ChannelKind, ControlCommand, ImageAttachment, MediaDelivery, ServerEvent, SessionSummary,
-    StoredMessage, UsageMetrics,
+    BackgroundTaskInfo, ChannelKind, ControlCommand, ImageAttachment, MediaDelivery,
+    PendingQuestion, QuestionSpec, ServerEvent, SessionMode, SessionSummary, StepItem,
+    StoredMessage, SubagentInfo, SubagentStatus, UsageMetrics,
 };
 use kaede_core::store::{ScheduledJob, StateStore};
 use kaede_llm::{
@@ -15,15 +16,41 @@ use kaede_llm::{
     MessageContent, StreamObserver, encode_image_attachment, types::ImageUrlRef,
 };
 use kaede_memory::{KaedeMemory, WriteRequest};
-use kaede_tools::{AgentCallbacks, McpManager, ToolExecutionContext, ToolRegistry};
+use kaede_tools::{
+    AgentCallbacks, JobFinishedEvent, McpManager, ParallelTaskSpec, ToolExecutionContext,
+    ToolPolicy, ToolRegistry, next_cron_epoch,
+};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::sync::{Mutex, Semaphore, broadcast, mpsc};
+use tokio::process::Command;
+use tokio::sync::{Mutex, Semaphore, broadcast, mpsc, oneshot};
 use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+struct SubagentDef {
+    name: String,
+    description: String,
+    system_prompt: String,
+    enable_write: bool,
+    enable_mcp: bool,
+    enable_subagents: bool,
+}
+
+struct SubagentRecord {
+    info: SubagentInfo,
+    messages: Vec<ChatMessage>,
+    enable_write: bool,
+    enable_mcp: bool,
+    enable_subagents: bool,
+    depth: usize,
+    abort: Arc<AtomicBool>,
+    worktree_repo: Option<PathBuf>,
+    worktree_path: Option<PathBuf>,
+}
 
 /// Shared central state of `kaede-agentd`.
 pub struct DaemonApp {
@@ -38,6 +65,9 @@ pub struct DaemonApp {
     abort_flags: Mutex<HashMap<String, Arc<AtomicBool>>>,
     subagent_sem: Arc<Semaphore>,
     registry: Mutex<Option<Arc<ToolRegistry>>>,
+    subagent_defs: Mutex<HashMap<String, SubagentDef>>,
+    subagent_records: Mutex<HashMap<String, SubagentRecord>>,
+    pending_questions: Mutex<HashMap<String, (PendingQuestion, oneshot::Sender<String>)>>,
 }
 
 impl DaemonApp {
@@ -76,6 +106,30 @@ impl DaemonApp {
         let mcp = Arc::new(McpManager::connect_all(&cfg.mcp.servers).await);
         let (events, _) = broadcast::channel(1024);
 
+        let mut builtin_defs = HashMap::new();
+        builtin_defs.insert(
+            "self".to_string(),
+            SubagentDef {
+                name: "self".to_string(),
+                description: "Full-capability coding subagent inheriting primary tools.".to_string(),
+                system_prompt: "Execute the delegated engineering task thoroughly and return verified findings and changed files.".to_string(),
+                enable_write: true,
+                enable_mcp: true,
+                enable_subagents: false,
+            },
+        );
+        builtin_defs.insert(
+            "research".to_string(),
+            SubagentDef {
+                name: "research".to_string(),
+                description: "Read-only exploration subagent for codebase mapping, symbol tracing, and web research.".to_string(),
+                system_prompt: "You are a read-only research subagent. Map relevant files, call paths, and evidence concisely without modifying files.".to_string(),
+                enable_write: false,
+                enable_mcp: true,
+                enable_subagents: false,
+            },
+        );
+
         let app = Arc::new(Self {
             subagent_sem: Arc::new(Semaphore::new(cfg.daemon.max_concurrent_subagents.max(1))),
             cfg,
@@ -88,6 +142,9 @@ impl DaemonApp {
             session_locks: Mutex::new(HashMap::new()),
             abort_flags: Mutex::new(HashMap::new()),
             registry: Mutex::new(None),
+            subagent_defs: Mutex::new(builtin_defs),
+            subagent_records: Mutex::new(HashMap::new()),
+            pending_questions: Mutex::new(HashMap::new()),
         });
 
         let reg = Arc::new(ToolRegistry::new(
@@ -97,7 +154,46 @@ impl DaemonApp {
             app.paths.blobs_dir.clone(),
             Some(Arc::clone(&app) as Arc<dyn AgentCallbacks>),
         ));
+
+        let (job_tx, mut job_rx) = mpsc::unbounded_channel::<JobFinishedEvent>();
+        reg.jobs().set_exit_notifier(job_tx);
         *app.registry.lock().await = Some(reg);
+
+        // Reactive background-job watcher: updates live UI and wakes idle root sessions.
+        let watch_app = Arc::clone(&app);
+        tokio::spawn(async move {
+            while let Some(ev) = job_rx.recv().await {
+                if let Some(ref sid) = ev.session_id {
+                    let tasks = watch_app.list_background_tasks_for_session(sid).await;
+                    watch_app.emit(ServerEvent::BackgroundTaskUpdated {
+                        session_id: sid.clone(),
+                        tasks,
+                    });
+                    watch_app.emit(ServerEvent::Notice {
+                        session_id: sid.clone(),
+                        level: if ev.exit_code == 0 { "info" } else { "warn" }.to_string(),
+                        message: format!(
+                            "Background job {} ('{}') exited with code {}",
+                            ev.job_id, ev.command, ev.exit_code
+                        ),
+                    });
+                    if !sid.contains(":sub:") && ev.exit_code != -9 {
+                        let wake_app = Arc::clone(&watch_app);
+                        let sid_copy = sid.clone();
+                        tokio::spawn(async move {
+                            let wake_prompt = format!(
+                                "[System Notification: Background job `{}` (`{}`) exited with code {}.\nTail output:\n{}\nReport relevant results concisely.]",
+                                ev.job_id, ev.command, ev.exit_code, ev.output_tail
+                            );
+                            let _ = wake_app
+                                .run_turn(&sid_copy, &wake_prompt, Vec::new(), ChannelKind::System, None)
+                                .await;
+                        });
+                    }
+                }
+            }
+        });
+
         Ok(app)
     }
 
@@ -152,6 +248,121 @@ impl DaemonApp {
             .ensure_session(session_id, session_id, &fallback_cwd, &self.cfg.provider.model)
     }
 
+    /// Resolve a clean or pinned session for Telegram/WhatsApp peers without defaulting to stale `"main"`.
+    pub fn resolve_peer_session(
+        &self,
+        channel: ChannelKind,
+        peer_id: &str,
+        default_setting: &str,
+    ) -> anyhow::Result<String> {
+        let prefix = match channel {
+            ChannelKind::Telegram => "tg",
+            ChannelKind::WhatsApp => "wa",
+            ChannelKind::Cli => "cli",
+            _ => "s",
+        };
+        let idle_mins = self.cfg.daemon.fresh_session_idle_minutes as i64;
+        if let Some(binding) = self.store.get_channel_binding_detail(channel, peer_id)?
+            && self.store.get_session(&binding.session_id)?.is_some()
+        {
+            if binding.pinned || default_setting != "fresh" {
+                let _ = self
+                    .store
+                    .set_channel_binding(channel, peer_id, &binding.session_id, binding.pinned);
+                return Ok(binding.session_id);
+            }
+            if idle_mins > 0
+                && let Ok(ts) = DateTime::parse_from_rfc3339(&binding.updated_at)
+            {
+                let elapsed_mins = (Utc::now() - ts.with_timezone(&Utc)).num_minutes();
+                if elapsed_mins < idle_mins {
+                    let _ = self.store.set_channel_binding(
+                        channel,
+                        peer_id,
+                        &binding.session_id,
+                        false,
+                    );
+                    return Ok(binding.session_id);
+                }
+            }
+        }
+
+        let fallback_cwd = std::env::current_dir()
+            .ok()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| ".".to_string());
+
+        let sid = if default_setting == "fresh" || default_setting.trim().is_empty() {
+            let s = self.store.create_fresh_session(
+                prefix,
+                None,
+                &fallback_cwd,
+                &self.cfg.provider.model,
+            )?;
+            self.emit(ServerEvent::SessionUpdated { session: s.clone() });
+            s.id
+        } else {
+            let s = self.ensure_session(default_setting, None)?;
+            s.id
+        };
+        self.store.set_channel_binding(channel, peer_id, &sid, false)?;
+        Ok(sid)
+    }
+
+    pub async fn list_subagents_for_session(&self, parent_session_id: &str) -> Vec<SubagentInfo> {
+        let guard = self.subagent_records.lock().await;
+        let mut out: Vec<SubagentInfo> = guard
+            .values()
+            .filter(|r| r.info.parent_session_id == parent_session_id)
+            .map(|r| r.info.clone())
+            .collect();
+        out.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+        out
+    }
+
+    pub async fn list_background_tasks_for_session(
+        &self,
+        session_id: &str,
+    ) -> Vec<BackgroundTaskInfo> {
+        self.tool_registry()
+            .await
+            .jobs()
+            .list_infos(Some(session_id))
+            .await
+    }
+
+    pub async fn get_pending_question(&self, session_id: &str) -> Option<PendingQuestion> {
+        let guard = self.pending_questions.lock().await;
+        guard
+            .values()
+            .find(|(q, _)| q.session_id == session_id)
+            .map(|(q, _)| q.clone())
+    }
+
+    pub async fn resolve_question(
+        &self,
+        session_id: &str,
+        question_id: &str,
+        answers: Vec<Vec<usize>>,
+        custom_text: Option<String>,
+    ) -> anyhow::Result<String> {
+        let removed = self.pending_questions.lock().await.remove(question_id);
+        let Some((pq, tx)) = removed else {
+            anyhow::bail!("no active pending question with id '{question_id}'");
+        };
+        if pq.session_id != session_id {
+            anyhow::bail!("question '{question_id}' belongs to session '{}'", pq.session_id);
+        }
+        let formatted = format_question_answers(&pq.questions, &answers, custom_text.as_deref());
+        let _ = tx.send(formatted.clone());
+        self.emit(ServerEvent::QuestionResolved {
+            session_id: session_id.to_string(),
+            question_id: question_id.to_string(),
+            answer_summary: formatted.clone(),
+        });
+        Ok(formatted)
+    }
+
     /// Execute a hot session control command from TUI, CLI, Telegram, or WhatsApp.
     pub async fn handle_command(
         self: &Arc<Self>,
@@ -164,17 +375,54 @@ impl DaemonApp {
                 let s = self.ensure_session(&target, None)?;
                 let msgs = self.store.get_messages(&target, Some(80))?;
                 let running = self.is_session_running(&target).await;
+                let subagents = self.list_subagents_for_session(&target).await;
+                let background_tasks = self.list_background_tasks_for_session(&target).await;
+                let pending_question = self.get_pending_question(&target).await;
                 self.emit(ServerEvent::Snapshot {
                     session: s.clone(),
                     messages: msgs,
                     running,
+                    subagents,
+                    background_tasks,
+                    pending_question,
                 });
                 Ok(format!("Switched to session '{}' (cwd={})", s.id, s.cwd))
             }
             ControlCommand::NewSession { session_id: new_id, cwd } => {
-                let id = new_id.unwrap_or_else(|| format!("s-{}", &Uuid::new_v4().to_string()[..8]));
-                let s = self.ensure_session(&id, cwd.as_deref())?;
+                let prefix = match channel {
+                    ChannelKind::Telegram => "tg",
+                    ChannelKind::WhatsApp => "wa",
+                    ChannelKind::Cli => "cli",
+                    _ => "s",
+                };
+                let fallback_cwd = cwd.unwrap_or_else(|| {
+                    self.store
+                        .get_session(session_id)
+                        .ok()
+                        .flatten()
+                        .map(|s| s.cwd)
+                        .or_else(|| std::env::current_dir().ok().map(|p| p.display().to_string()))
+                        .unwrap_or_else(|| ".".to_string())
+                });
+                let s = if let Some(explicit_id) = new_id {
+                    self.ensure_session(&explicit_id, Some(&fallback_cwd))?
+                } else {
+                    self.store.create_fresh_session(
+                        prefix,
+                        None,
+                        &fallback_cwd,
+                        &self.cfg.provider.model,
+                    )?
+                };
                 self.emit(ServerEvent::SessionUpdated { session: s.clone() });
+                self.emit(ServerEvent::Snapshot {
+                    session: s.clone(),
+                    messages: Vec::new(),
+                    running: false,
+                    subagents: Vec::new(),
+                    background_tasks: Vec::new(),
+                    pending_question: None,
+                });
                 Ok(format!("Created session '{}' (cwd={})", s.id, s.cwd))
             }
             ControlCommand::SetRoute { route } => {
@@ -204,6 +452,38 @@ impl DaemonApp {
                     self.emit(ServerEvent::SessionUpdated { session: s });
                 }
                 Ok(format!("Model set to {model}"))
+            }
+            ControlCommand::SetMode { mode } => {
+                let _ = self.ensure_session(session_id, None)?;
+                self.store.update_session_mode(session_id, mode)?;
+                if let Some(s) = self.store.get_session(session_id)? {
+                    self.emit(ServerEvent::SessionUpdated { session: s });
+                }
+                Ok(format!("Mode set to {}", mode.as_str()))
+            }
+            ControlCommand::RenameSession { title } => {
+                let _ = self.ensure_session(session_id, None)?;
+                self.store.update_session_title(session_id, &title)?;
+                if let Some(s) = self.store.get_session(session_id)? {
+                    self.emit(ServerEvent::SessionUpdated { session: s });
+                }
+                Ok(format!("Session renamed to '{title}'"))
+            }
+            ControlCommand::BindChannel { channel: ch, peer_id } => {
+                self.store.set_channel_binding(ch, &peer_id, session_id, true)?;
+                Ok(format!("Bound {ch}:{peer_id} to session '{session_id}'"))
+            }
+            ControlCommand::UnbindChannel { channel: ch, peer_id } => {
+                self.store.remove_channel_binding(ch, &peer_id)?;
+                Ok(format!("Unbound {ch}:{peer_id}"))
+            }
+            ControlCommand::AnswerQuestion {
+                question_id,
+                answers,
+                custom_text,
+            } => {
+                self.resolve_question(session_id, &question_id, answers, custom_text)
+                    .await
             }
             ControlCommand::Abort => {
                 let flag = self.abort_flag(session_id).await;
@@ -282,7 +562,13 @@ impl DaemonApp {
 
         let system_prompt = self.cfg.effective_system_prompt();
         let registry = self.tool_registry().await;
-        let tools = registry.tool_definitions(0);
+        let read_only_mode = session.mode == SessionMode::Plan;
+        let tools = registry.tool_definitions_with_policy(ToolPolicy {
+            depth: 0,
+            read_only: read_only_mode,
+            allow_mcp: true,
+            allow_subagents: true,
+        });
         let cwd_path = PathBuf::from(&session.cwd);
 
         let mut turn_usage = UsageMetrics::default();
@@ -389,7 +675,16 @@ impl DaemonApp {
                 });
 
                 let sig = format!("{}:{}", tc.name, tc.arguments);
-                let out = if !seen_tool_calls.insert(sig) {
+                let skip_dedup = matches!(
+                    tc.name.as_str(),
+                    "update_steps"
+                        | "ask_question"
+                        | "manage_task"
+                        | "send_message"
+                        | "manage_subagents"
+                        | "bash"
+                );
+                let out = if !skip_dedup && !seen_tool_calls.insert(sig) {
                     kaede_tools::ToolOutput {
                         text: format!(
                             "Skipped duplicate identical call to '{}'. Use prior tool output or vary parameters.",
@@ -397,6 +692,7 @@ impl DaemonApp {
                         ),
                         ok: false,
                         media: Vec::new(),
+                        diff: None,
                     }
                 } else {
                     registry
@@ -407,6 +703,9 @@ impl DaemonApp {
                                 session_id: session_id.to_string(),
                                 cwd: cwd_path.clone(),
                                 depth: 0,
+                                read_only: read_only_mode,
+                                allow_mcp: true,
+                                allow_subagents: true,
                             },
                         )
                         .await
@@ -422,6 +721,7 @@ impl DaemonApp {
                     ok: out.ok,
                     preview: res_preview,
                     bytes: out.text.len(),
+                    diff: out.diff.clone(),
                 });
 
                 self.store.append_message(
@@ -690,54 +990,67 @@ impl DaemonApp {
     }
 }
 
-#[async_trait]
-impl AgentCallbacks for DaemonApp {
-    async fn spawn_subagent(
-        &self,
-        parent_session_id: &str,
-        role: &str,
-        prompt: &str,
-        cwd: PathBuf,
-        depth: usize,
-    ) -> anyhow::Result<String> {
+impl DaemonApp {
+    async fn emit_subagent_state(&self, parent_session_id: &str) {
+        let list = self.list_subagents_for_session(parent_session_id).await;
+        self.emit(ServerEvent::SubagentUpdated {
+            session_id: parent_session_id.to_string(),
+            subagents: list,
+        });
+    }
+
+    async fn run_subagent_loop(&self, sub_id: &str, model_override: Option<&str>) -> anyhow::Result<String> {
         let _permit = self
             .subagent_sem
             .acquire()
             .await
             .context("subagent semaphore closed")?;
 
-        let sub_id = format!("{}:sub:{}", parent_session_id, &Uuid::new_v4().to_string()[..6]);
-        let registry = self.tool_registry().await;
-        let tools = registry.tool_definitions(depth);
-        let mut messages = vec![
-            ChatMessage {
-                role: "system".into(),
-                content: Some(MessageContent::Text(format!(
-                    "{}\n\nSubagent Role: {role}. Execute the task concisely and return only the verified findings.",
-                    self.cfg.effective_system_prompt()
-                ))),
-                reasoning_content: None,
-                tool_calls: None,
-                tool_call_id: None,
-                name: None,
-            },
-            ChatMessage {
-                role: "user".into(),
-                content: Some(MessageContent::Text(prompt.to_string())),
-                reasoning_content: None,
-                tool_calls: None,
-                tool_call_id: None,
-                name: None,
-            },
-        ];
+        let (parent_sid, workdir, enable_write, enable_mcp, enable_subagents, depth, abort) = {
+            let guard = self.subagent_records.lock().await;
+            let rec = guard.get(sub_id).with_context(|| format!("missing subagent '{sub_id}'"))?;
+            (
+                rec.info.parent_session_id.clone(),
+                PathBuf::from(&rec.info.workdir),
+                rec.enable_write,
+                rec.enable_mcp,
+                rec.enable_subagents,
+                rec.depth,
+                Arc::clone(&rec.abort),
+            )
+        };
 
-        for _ in 0..30 {
+        let registry = self.tool_registry().await;
+        let tools = registry.tool_definitions_with_policy(ToolPolicy {
+            depth,
+            read_only: !enable_write,
+            allow_mcp: enable_mcp,
+            allow_subagents: enable_subagents && depth < 2,
+        });
+        let model = model_override
+            .map(str::to_string)
+            .unwrap_or_else(|| self.cfg.provider.model.clone());
+
+        let mut final_output = String::from("Subagent reached max iterations without final answer.");
+        for _ in 0..35 {
+            if abort.load(Ordering::SeqCst) {
+                final_output = "[Subagent terminated]".to_string();
+                break;
+            }
+            let msgs_snapshot = {
+                let guard = self.subagent_records.lock().await;
+                guard
+                    .get(sub_id)
+                    .map(|r| r.messages.clone())
+                    .context("subagent removed during execution")?
+            };
+
             let res = self
                 .llm
                 .stream_chat(
                     &CompletionRequest {
-                        model: self.cfg.provider.model.clone(),
-                        messages: messages.clone(),
+                        model: model.clone(),
+                        messages: msgs_snapshot,
                         tools: tools.clone(),
                         temperature: self.cfg.provider.temperature,
                         max_tokens: self.cfg.provider.max_tokens.min(4096),
@@ -745,6 +1058,7 @@ impl AgentCallbacks for DaemonApp {
                     None,
                 )
                 .await?;
+
             let api_calls = if res.tool_calls.is_empty() {
                 None
             } else {
@@ -762,7 +1076,7 @@ impl AgentCallbacks for DaemonApp {
                         .collect(),
                 )
             };
-            messages.push(ChatMessage {
+            let assistant_msg = ChatMessage {
                 role: "assistant".into(),
                 content: Some(MessageContent::Text(res.content.clone())),
                 reasoning_content: if res.reasoning.is_empty() {
@@ -773,33 +1087,371 @@ impl AgentCallbacks for DaemonApp {
                 tool_calls: api_calls,
                 tool_call_id: None,
                 name: None,
-            });
-            if res.tool_calls.is_empty() {
-                return Ok(res.content);
+            };
+            {
+                let mut guard = self.subagent_records.lock().await;
+                if let Some(rec) = guard.get_mut(sub_id) {
+                    rec.messages.push(assistant_msg);
+                }
             }
+
+            if res.tool_calls.is_empty() {
+                final_output = res.content;
+                break;
+            }
+
             for tc in res.tool_calls {
+                if abort.load(Ordering::SeqCst) {
+                    break;
+                }
                 let out = registry
                     .execute(
                         &tc.name,
                         &tc.arguments,
                         &ToolExecutionContext {
-                            session_id: sub_id.clone(),
-                            cwd: cwd.clone(),
+                            session_id: sub_id.to_string(),
+                            cwd: workdir.clone(),
                             depth,
+                            read_only: !enable_write,
+                            allow_mcp: enable_mcp,
+                            allow_subagents: enable_subagents && depth < 2,
                         },
                     )
                     .await;
-                messages.push(ChatMessage {
+                let tool_msg = ChatMessage {
                     role: "tool".into(),
                     content: Some(MessageContent::Text(out.text)),
                     reasoning_content: None,
                     tool_calls: None,
                     tool_call_id: Some(tc.id),
                     name: Some(tc.name),
-                });
+                };
+                let mut guard = self.subagent_records.lock().await;
+                if let Some(rec) = guard.get_mut(sub_id) {
+                    rec.messages.push(tool_msg);
+                }
             }
         }
-        Ok("Subagent reached max iterations without final answer.".to_string())
+
+        let wt_info = {
+            let mut guard = self.subagent_records.lock().await;
+            let status = if abort.load(Ordering::SeqCst) {
+                SubagentStatus::Killed
+            } else {
+                SubagentStatus::Waiting
+            };
+            let mut wt_meta = None;
+            if let Some(rec) = guard.get_mut(sub_id) {
+                rec.info.status = status;
+                rec.info.finished_at = Some(Utc::now().to_rfc3339());
+                rec.info.summary = Some(final_output.chars().take(240).collect());
+                if let (Some(repo), Some(wt)) = (&rec.worktree_repo, &rec.worktree_path) {
+                    wt_meta = Some((repo.clone(), wt.clone()));
+                }
+            }
+            wt_meta
+        };
+
+        self.emit_subagent_state(&parent_sid).await;
+
+        if let Some((repo, wt)) = wt_info {
+            let wt_report = inspect_and_prune_worktree_if_clean(&repo, &wt).await;
+            if !wt_report.is_empty() {
+                return Ok(format!(
+                    "[subagent_id={sub_id}]\n{final_output}\n\n[Worktree Status]\n{wt_report}"
+                ));
+            }
+        }
+
+        Ok(format!("[subagent_id={sub_id}]\n{final_output}"))
+    }
+}
+
+#[async_trait]
+impl AgentCallbacks for DaemonApp {
+    async fn update_steps(
+        &self,
+        session_id: &str,
+        steps: Vec<StepItem>,
+    ) -> anyhow::Result<String> {
+        self.store.update_session_steps(session_id, &steps)?;
+        self.emit(ServerEvent::StepsUpdated {
+            session_id: session_id.to_string(),
+            steps: steps.clone(),
+        });
+        if let Some(updated) = self.store.get_session(session_id)? {
+            self.emit(ServerEvent::SessionUpdated { session: updated });
+        }
+        let done = steps
+            .iter()
+            .filter(|s| matches!(s.status, kaede_core::protocol::StepStatus::Done))
+            .count();
+        Ok(format!("Updated {} checklist steps ({done}/{} done)", steps.len(), steps.len()))
+    }
+
+    async fn ask_question(
+        &self,
+        session_id: &str,
+        questions: Vec<QuestionSpec>,
+    ) -> anyhow::Result<String> {
+        let qid = Uuid::new_v4().to_string()[..8].to_string();
+        let pq = PendingQuestion {
+            id: qid.clone(),
+            session_id: session_id.to_string(),
+            questions,
+            created_at: Utc::now().to_rfc3339(),
+        };
+        let (tx, rx) = oneshot::channel();
+        self.pending_questions
+            .lock()
+            .await
+            .insert(qid.clone(), (pq.clone(), tx));
+        self.emit(ServerEvent::QuestionPrompt {
+            session_id: session_id.to_string(),
+            question: pq,
+        });
+
+        let wait_res = tokio::time::timeout(Duration::from_secs(900), rx).await;
+        self.pending_questions.lock().await.remove(&qid);
+        match wait_res {
+            Ok(Ok(answer)) => Ok(answer),
+            Ok(Err(_)) => anyhow::bail!("question prompt cancelled"),
+            Err(_) => anyhow::bail!("question prompt timed out after 900s without user reply"),
+        }
+    }
+
+    async fn define_subagent(
+        &self,
+        name: &str,
+        description: &str,
+        system_prompt: &str,
+        enable_write: bool,
+        enable_mcp: bool,
+        enable_subagents: bool,
+    ) -> anyhow::Result<String> {
+        let clean = name.trim().to_string();
+        if clean.is_empty() {
+            anyhow::bail!("subagent type name cannot be empty");
+        }
+        self.subagent_defs.lock().await.insert(
+            clean.clone(),
+            SubagentDef {
+                name: clean.clone(),
+                description: description.to_string(),
+                system_prompt: system_prompt.to_string(),
+                enable_write,
+                enable_mcp,
+                enable_subagents,
+            },
+        );
+        Ok(format!(
+            "Defined subagent type '{clean}' (write={enable_write}, mcp={enable_mcp}, nested={enable_subagents})"
+        ))
+    }
+
+    async fn invoke_subagent(
+        &self,
+        parent_session_id: &str,
+        type_name: &str,
+        role: &str,
+        prompt: &str,
+        cwd: PathBuf,
+        workspace: &str,
+        model: Option<&str>,
+        depth: usize,
+    ) -> anyhow::Result<String> {
+        let def = {
+            let defs = self.subagent_defs.lock().await;
+            defs.get(type_name)
+                .or_else(|| defs.get("self"))
+                .cloned()
+                .context("no subagent definition available")?
+        };
+
+        let short_id = Uuid::new_v4().to_string()[..6].to_string();
+        let sub_id = format!("{parent_session_id}:sub:{short_id}");
+
+        let (workdir, wt_repo, wt_path) = if workspace == "worktree" {
+            create_git_worktree(&cwd, &short_id).await?
+        } else {
+            (cwd, None, None)
+        };
+
+        let sys_prompt = format!(
+            "{}\n\nSubagent Type: {} ({})\nSubagent Role: {}.\n{}\nReturn only verified findings, changed paths, and test outputs.",
+            self.cfg.effective_system_prompt(),
+            def.name,
+            def.description,
+            role,
+            def.system_prompt
+        );
+        let init_msgs = vec![
+            ChatMessage {
+                role: "system".into(),
+                content: Some(MessageContent::Text(sys_prompt)),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: Some(MessageContent::Text(prompt.to_string())),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+        ];
+
+        let info = SubagentInfo {
+            id: sub_id.clone(),
+            parent_session_id: parent_session_id.to_string(),
+            session_id: sub_id.clone(),
+            role: role.to_string(),
+            type_name: def.name.clone(),
+            status: SubagentStatus::Running,
+            workspace: workspace.to_string(),
+            workdir: workdir.display().to_string(),
+            started_at: Utc::now().to_rfc3339(),
+            finished_at: None,
+            summary: None,
+        };
+
+        self.subagent_records.lock().await.insert(
+            sub_id.clone(),
+            SubagentRecord {
+                info,
+                messages: init_msgs,
+                enable_write: def.enable_write,
+                enable_mcp: def.enable_mcp,
+                enable_subagents: def.enable_subagents,
+                depth,
+                abort: Arc::new(AtomicBool::new(false)),
+                worktree_repo: wt_repo,
+                worktree_path: wt_path,
+            },
+        );
+        self.emit_subagent_state(parent_session_id).await;
+
+        self.run_subagent_loop(&sub_id, model).await
+    }
+
+    async fn send_subagent_message(
+        &self,
+        recipient_id: &str,
+        message: &str,
+    ) -> anyhow::Result<String> {
+        let parent_sid = {
+            let mut guard = self.subagent_records.lock().await;
+            let resolved_id = if guard.contains_key(recipient_id) {
+                recipient_id.to_string()
+            } else {
+                guard
+                    .values()
+                    .find(|r| r.info.role.eq_ignore_ascii_case(recipient_id))
+                    .map(|r| r.info.id.clone())
+                    .with_context(|| format!("unknown subagent '{recipient_id}'"))?
+            };
+            let rec = guard.get_mut(&resolved_id).unwrap();
+            rec.info.status = SubagentStatus::Running;
+            rec.info.finished_at = None;
+            rec.abort.store(false, Ordering::SeqCst);
+            rec.messages.push(ChatMessage {
+                role: "user".into(),
+                content: Some(MessageContent::Text(message.to_string())),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            });
+            (rec.info.parent_session_id.clone(), resolved_id)
+        };
+        self.emit_subagent_state(&parent_sid.0).await;
+        self.run_subagent_loop(&parent_sid.1, None).await
+    }
+
+    async fn manage_subagents(
+        &self,
+        parent_session_id: &str,
+        action: &str,
+        ids: Vec<String>,
+    ) -> anyhow::Result<String> {
+        match action {
+            "list" => {
+                let list = self.list_subagents_for_session(parent_session_id).await;
+                Ok(serde_json::to_string_pretty(&list)?)
+            }
+            "kill" | "kill_all" => {
+                let mut to_prune: Vec<(PathBuf, PathBuf)> = Vec::new();
+                let mut killed = Vec::new();
+                {
+                    let mut guard = self.subagent_records.lock().await;
+                    for (id, rec) in guard.iter_mut() {
+                        if rec.info.parent_session_id != parent_session_id {
+                            continue;
+                        }
+                        if action == "kill" && !ids.iter().any(|x| x == id || x == &rec.info.role) {
+                            continue;
+                        }
+                        rec.abort.store(true, Ordering::SeqCst);
+                        rec.info.status = SubagentStatus::Killed;
+                        rec.info.finished_at = Some(Utc::now().to_rfc3339());
+                        killed.push(id.clone());
+                        if let (Some(repo), Some(wt)) = (rec.worktree_repo.take(), rec.worktree_path.take()) {
+                            to_prune.push((repo, wt));
+                        }
+                    }
+                }
+                for (repo, wt) in to_prune {
+                    let _ = remove_git_worktree(&repo, &wt).await;
+                }
+                self.emit_subagent_state(parent_session_id).await;
+                Ok(format!("Terminated {} subagent(s): {}", killed.len(), killed.join(", ")))
+            }
+            other => anyhow::bail!("unknown manage_subagents action '{other}'"),
+        }
+    }
+
+    async fn parallel_tasks(
+        &self,
+        parent_session_id: &str,
+        tasks: Vec<ParallelTaskSpec>,
+        default_cwd: PathBuf,
+        depth: usize,
+    ) -> anyhow::Result<String> {
+        let mut futs = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            let cwd = task.cwd.unwrap_or_else(|| default_cwd.clone());
+            let role = task.role.clone();
+            let type_name = task.type_name.clone();
+            let prompt = task.prompt.clone();
+            let workspace = task.workspace.clone();
+            futs.push(async move {
+                let res = self
+                    .invoke_subagent(
+                        parent_session_id,
+                        &type_name,
+                        &role,
+                        &prompt,
+                        cwd,
+                        &workspace,
+                        None,
+                        depth,
+                    )
+                    .await;
+                (role, res)
+            });
+        }
+        let results = futures::future::join_all(futs).await;
+        let mut out = Vec::with_capacity(results.len());
+        for (role, res) in results {
+            match res {
+                Ok(body) => out.push(format!("### Subagent: {role}\n{body}")),
+                Err(err) => out.push(format!("### Subagent: {role} (FAILED)\n{err:#}")),
+            }
+        }
+        Ok(out.join("\n\n"))
     }
 
     async fn schedule_job(
@@ -808,31 +1460,141 @@ impl AgentCallbacks for DaemonApp {
         prompt: &str,
         delay_secs: Option<i64>,
         interval_secs: Option<i64>,
+        cron_expr: Option<String>,
+        one_shot: bool,
     ) -> anyhow::Result<String> {
         let now = Utc::now().timestamp();
         let id = Uuid::new_v4().to_string()[..8].to_string();
-        let (one_shot, next_run, interval) = if let Some(iv) = interval_secs {
+        let (final_one_shot, next_run, interval, clean_cron) = if let Some(ref expr) = cron_expr {
+            let next = next_cron_epoch(expr, now)?;
+            (false, next, None, Some(expr.clone()))
+        } else if let Some(iv) = interval_secs {
             let iv = iv.max(10);
-            (false, now + delay_secs.unwrap_or(iv), Some(iv))
+            (false, now + delay_secs.unwrap_or(iv), Some(iv), None)
         } else {
             let d = delay_secs.unwrap_or(60).max(5);
-            (true, now + d, None)
+            (one_shot || interval_secs.is_none(), now + d, None, None)
         };
         let job = ScheduledJob {
             id: id.clone(),
             session_id: session_id.to_string(),
             prompt: prompt.to_string(),
             interval_secs: interval,
+            cron_expr: clean_cron,
             next_run_epoch: next_run,
             last_run_epoch: None,
-            one_shot,
+            one_shot: final_one_shot,
             enabled: true,
         };
         self.store.add_schedule(&job)?;
         Ok(format!(
-            "Scheduled job id={id} for session '{session_id}' (next_epoch={next_run}, one_shot={one_shot})"
+            "Scheduled job id={id} for session '{session_id}' (next_epoch={next_run}, one_shot={final_one_shot})"
         ))
     }
+
+    async fn list_schedules(&self) -> anyhow::Result<String> {
+        Ok(serde_json::to_string_pretty(&self.store.list_schedules()?)?)
+    }
+
+    async fn cancel_schedule(&self, id: &str) -> anyhow::Result<bool> {
+        self.store.cancel_schedule(id)
+    }
+
+    async fn notify_background_tasks(&self, session_id: &str) {
+        let tasks = self.list_background_tasks_for_session(session_id).await;
+        self.emit(ServerEvent::BackgroundTaskUpdated {
+            session_id: session_id.to_string(),
+            tasks,
+        });
+    }
+}
+
+fn format_question_answers(
+    questions: &[QuestionSpec],
+    answers: &[Vec<usize>],
+    custom_text: Option<&str>,
+) -> String {
+    if let Some(custom) = custom_text.map(str::trim).filter(|s| !s.is_empty()) && answers.is_empty() {
+        return format!("User custom reply: {custom}");
+    }
+    let mut lines = Vec::new();
+    for (qi, q) in questions.iter().enumerate() {
+        let chosen: Vec<String> = answers
+            .get(qi)
+            .into_iter()
+            .flatten()
+            .filter_map(|&idx| q.options.get(idx).cloned())
+            .collect();
+        if !chosen.is_empty() {
+            lines.push(format!("- {}: {}", q.question, chosen.join(", ")));
+        }
+    }
+    if let Some(custom) = custom_text.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(format!("Additional note: {custom}"));
+    }
+    if lines.is_empty() {
+        "User submitted empty response.".to_string()
+    } else {
+        lines.join("\n")
+    }
+}
+
+async fn create_git_worktree(
+    cwd: &Path,
+    tag: &str,
+) -> anyhow::Result<(PathBuf, Option<PathBuf>, Option<PathBuf>)> {
+    let top = Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(cwd)
+        .output()
+        .await;
+    let Ok(out) = top else {
+        return Ok((cwd.to_path_buf(), None, None));
+    };
+    if !out.status.success() {
+        return Ok((cwd.to_path_buf(), None, None));
+    }
+    let repo_root = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    let wt_dir = std::env::temp_dir().join(format!("kaede-wt-{tag}"));
+    let add = Command::new("git")
+        .args(["worktree", "add", "--detach", &wt_dir.display().to_string(), "HEAD"])
+        .current_dir(&repo_root)
+        .output()
+        .await?;
+    if !add.status.success() {
+        let err = String::from_utf8_lossy(&add.stderr);
+        anyhow::bail!("git worktree add failed: {err}");
+    }
+    Ok((wt_dir.clone(), Some(repo_root), Some(wt_dir)))
+}
+
+async fn inspect_and_prune_worktree_if_clean(repo: &Path, wt: &Path) -> String {
+    let status = Command::new("git")
+        .args(["status", "--short"])
+        .current_dir(wt)
+        .output()
+        .await;
+    let Ok(out) = status else {
+        return String::new();
+    };
+    let short = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if short.is_empty() {
+        let _ = remove_git_worktree(repo, wt).await;
+        return String::new();
+    }
+    format!(
+        "Isolated worktree preserved at {} with changes:\n{short}",
+        wt.display()
+    )
+}
+
+async fn remove_git_worktree(repo: &Path, wt: &Path) -> anyhow::Result<()> {
+    let _ = Command::new("git")
+        .args(["worktree", "remove", "--force", &wt.display().to_string()])
+        .current_dir(repo)
+        .output()
+        .await;
+    Ok(())
 }
 
 /// Start the daemon servers (TCP WebSocket, Unix socket, scheduler, Telegram, WhatsApp).
@@ -849,7 +1611,11 @@ pub async fn run_daemon(cfg: AgentConfig, paths: KaedePaths) -> anyhow::Result<(
                 let now = Utc::now().timestamp();
                 if let Ok(due) = sched_app.store.due_schedules(now) {
                     for job in due {
-                        let _ = sched_app.store.mark_schedule_ran(&job, now);
+                        let next_epoch = job
+                            .cron_expr
+                            .as_deref()
+                            .and_then(|expr| next_cron_epoch(expr, now).ok());
+                        let _ = sched_app.store.mark_schedule_ran(&job, now, next_epoch);
                         let run_app = Arc::clone(&sched_app);
                         tokio::spawn(async move {
                             let _ = run_app

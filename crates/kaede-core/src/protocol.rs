@@ -110,6 +110,128 @@ impl UsageMetrics {
 }
 
 /// Persistent session metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum StepStatus {
+    #[default]
+    Pending,
+    InProgress,
+    Done,
+    Skipped,
+    Failed,
+}
+
+impl StepStatus {
+    pub fn symbol(&self) -> &'static str {
+        match self {
+            Self::Pending => "○",
+            Self::InProgress => "◐",
+            Self::Done => "✓",
+            Self::Skipped => "–",
+            Self::Failed => "✗",
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::InProgress => "in_progress",
+            Self::Done => "done",
+            Self::Skipped => "skipped",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Live checklist item displayed in TUI and channel summaries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepItem {
+    pub title: String,
+    #[serde(default)]
+    pub status: StepStatus,
+}
+
+/// Execution mode for a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionMode {
+    #[default]
+    Build,
+    Plan,
+}
+
+impl SessionMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Build => "build",
+            Self::Plan => "plan",
+        }
+    }
+}
+
+/// Subagent execution state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentStatus {
+    Running,
+    Waiting,
+    Completed,
+    Failed,
+    Killed,
+}
+
+/// Active or recently finished subagent metadata.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubagentInfo {
+    pub id: String,
+    pub parent_session_id: String,
+    pub session_id: String,
+    pub role: String,
+    pub type_name: String,
+    pub status: SubagentStatus,
+    pub workspace: String,
+    pub workdir: String,
+    pub started_at: String,
+    #[serde(default)]
+    pub finished_at: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+}
+
+/// Background shell task status tracked by the daemon.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackgroundTaskInfo {
+    pub id: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub command: String,
+    pub cwd: String,
+    pub running: bool,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    pub started_at: String,
+    pub elapsed_secs: u64,
+}
+
+/// Multiple-choice prompt specification sent via `ask_question`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuestionSpec {
+    pub question: String,
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub is_multi_select: bool,
+}
+
+/// Interactive question awaiting user selection across connected channels.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingQuestion {
+    pub id: String,
+    pub session_id: String,
+    pub questions: Vec<QuestionSpec>,
+    pub created_at: String,
+}
+
+/// Persistent session metadata.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionSummary {
     pub id: String,
@@ -117,8 +239,14 @@ pub struct SessionSummary {
     pub cwd: String,
     pub model: String,
     pub route: RouteTarget,
+    #[serde(default)]
+    pub mode: SessionMode,
+    #[serde(default)]
+    pub steps: Vec<StepItem>,
     pub message_count: usize,
     pub usage: UsageMetrics,
+    #[serde(default)]
+    pub created_at: String,
     pub updated_at: String,
 }
 
@@ -154,6 +282,16 @@ pub enum ControlCommand {
     SetRoute { route: RouteTarget },
     SetCwd { cwd: String },
     SetModel { model: String },
+    SetMode { mode: SessionMode },
+    RenameSession { title: String },
+    BindChannel { channel: ChannelKind, peer_id: String },
+    UnbindChannel { channel: ChannelKind, peer_id: String },
+    AnswerQuestion {
+        question_id: String,
+        answers: Vec<Vec<usize>>,
+        #[serde(default)]
+        custom_text: Option<String>,
+    },
     Compact,
     Abort,
 }
@@ -164,6 +302,16 @@ pub enum ControlCommand {
 pub enum ClientFrame {
     Auth { token: String },
     Subscribe { session_id: String },
+    CreateSession {
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        channel: Option<ChannelKind>,
+    },
     SendMessage {
         session_id: String,
         text: String,
@@ -178,7 +326,15 @@ pub enum ClientFrame {
         command: ControlCommand,
         channel: ChannelKind,
     },
+    AnswerQuestion {
+        session_id: String,
+        question_id: String,
+        answers: Vec<Vec<usize>>,
+        #[serde(default)]
+        custom_text: Option<String>,
+    },
     ListSessions,
+    ListTasks { session_id: String },
     GetHistory { session_id: String, limit: usize },
     Status,
 }
@@ -191,6 +347,12 @@ pub enum ServerEvent {
         session: SessionSummary,
         messages: Vec<StoredMessage>,
         running: bool,
+        #[serde(default)]
+        subagents: Vec<SubagentInfo>,
+        #[serde(default)]
+        background_tasks: Vec<BackgroundTaskInfo>,
+        #[serde(default)]
+        pending_question: Option<PendingQuestion>,
     },
     SessionsList {
         sessions: Vec<SessionSummary>,
@@ -234,6 +396,8 @@ pub enum ServerEvent {
         ok: bool,
         preview: String,
         bytes: usize,
+        #[serde(default)]
+        diff: Option<String>,
     },
     TurnComplete {
         session_id: String,
@@ -246,6 +410,33 @@ pub enum ServerEvent {
     },
     SessionUpdated {
         session: SessionSummary,
+    },
+    StepsUpdated {
+        session_id: String,
+        steps: Vec<StepItem>,
+    },
+    SubagentUpdated {
+        session_id: String,
+        subagents: Vec<SubagentInfo>,
+    },
+    BackgroundTaskUpdated {
+        session_id: String,
+        tasks: Vec<BackgroundTaskInfo>,
+    },
+    QuestionPrompt {
+        session_id: String,
+        question: PendingQuestion,
+    },
+    QuestionResolved {
+        session_id: String,
+        question_id: String,
+        answer_summary: String,
+    },
+    TasksReport {
+        session_id: String,
+        steps: Vec<StepItem>,
+        subagents: Vec<SubagentInfo>,
+        background_tasks: Vec<BackgroundTaskInfo>,
     },
     Notice {
         session_id: String,

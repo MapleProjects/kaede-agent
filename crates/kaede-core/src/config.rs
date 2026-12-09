@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_SYSTEM_PROMPT: &str = "\
 You are Kaede, a fast technical AI assistant and coding agent.\n\
 Be direct, concise, and factual. Match the user's language; keep technical terms in English.\n\
+For multi-step tasks (3+ steps), maintain a live checklist with `update_steps`.\n\
+When design choices or requirements are ambiguous, use `ask_question` instead of guessing.\n\
+Delegate independent parallel work with `parallel_tasks` or `invoke_subagent` (supporting `worktree` isolation).\n\
 When inspecting or modifying codebases, map architecture and symbol callers via codebase-memory tools before reading or editing files directly.\n\
 Use Kaede Memory tools (`memory_recall`, `memory_write`, `memory_update`, `memory_delete`) for durable facts, procedures, decisions, and fixes.\n\
 Never invent command output, file paths, or verification results.";
@@ -48,6 +51,7 @@ pub struct DaemonConfig {
     pub auth_token_env: String,
     pub max_turns: usize,
     pub max_concurrent_subagents: usize,
+    pub fresh_session_idle_minutes: u64,
 }
 
 impl Default for DaemonConfig {
@@ -59,6 +63,7 @@ impl Default for DaemonConfig {
             auth_token_env: "KAEDE_DAEMON_TOKEN".to_string(),
             max_turns: 200,
             max_concurrent_subagents: 6,
+            fresh_session_idle_minutes: 120,
         }
     }
 }
@@ -226,7 +231,7 @@ impl Default for TelegramConfig {
             allowed_users: Vec::new(),
             allowed_chats: Vec::new(),
             home_chat_id: None,
-            default_session: "main".to_string(),
+            default_session: "fresh".to_string(),
             stream_edit_ms: 800,
         }
     }
@@ -251,7 +256,7 @@ impl Default for WhatsAppConfig {
             bridge_socket: None,
             allowed_jids: Vec::new(),
             home_jid: String::new(),
-            default_session: "main".to_string(),
+            default_session: "fresh".to_string(),
         }
     }
 }

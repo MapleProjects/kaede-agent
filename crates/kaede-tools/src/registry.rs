@@ -1,12 +1,13 @@
 use crate::mcp::McpManager;
 use crate::native::{
-    JobManager, edit_file_exact, find_files_in_dir, grep_in_dir, read_file_lines, resolve_path,
-    run_bash_foreground, web_fetch_url, write_file_content,
+    EditOp, JobManager, edit_file_exact, edit_file_multi, find_files_in_dir,
+    generate_unified_diff, grep_in_dir, read_file_lines, resolve_path, run_bash_foreground,
+    web_fetch_url, write_file_content,
 };
 use anyhow::{Context, bail};
 use async_trait::async_trait;
 use kaede_core::config::AgentConfig;
-use kaede_core::protocol::MediaDelivery;
+use kaede_core::protocol::{MediaDelivery, QuestionSpec, StepItem, StepStatus};
 use kaede_llm::{ToolDefinition, types::ToolFunctionSpec};
 use kaede_memory::{
     DeleteRequest, KaedeMemory, RecallRequest, UpdateRequest, WriteRequest,
@@ -21,6 +22,30 @@ pub struct ToolExecutionContext {
     pub session_id: String,
     pub cwd: PathBuf,
     pub depth: usize,
+    pub read_only: bool,
+    pub allow_mcp: bool,
+    pub allow_subagents: bool,
+}
+
+impl ToolExecutionContext {
+    pub fn root(session_id: impl Into<String>, cwd: PathBuf) -> Self {
+        Self {
+            session_id: session_id.into(),
+            cwd,
+            depth: 0,
+            read_only: false,
+            allow_mcp: true,
+            allow_subagents: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ToolPolicy {
+    pub depth: usize,
+    pub read_only: bool,
+    pub allow_mcp: bool,
+    pub allow_subagents: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -28,6 +53,7 @@ pub struct ToolOutput {
     pub text: String,
     pub ok: bool,
     pub media: Vec<MediaDelivery>,
+    pub diff: Option<String>,
 }
 
 impl ToolOutput {
@@ -36,6 +62,15 @@ impl ToolOutput {
             text,
             ok: true,
             media: Vec::new(),
+            diff: None,
+        }
+    }
+    fn ok_with_diff(text: String, diff: Option<String>) -> Self {
+        Self {
+            text,
+            ok: true,
+            media: Vec::new(),
+            diff: diff.filter(|d| !d.trim().is_empty()),
         }
     }
     fn err(text: String) -> Self {
@@ -43,19 +78,77 @@ impl ToolOutput {
             text,
             ok: false,
             media: Vec::new(),
+            diff: None,
         }
     }
 }
 
-/// Host callbacks implemented by `kaede-agentd` for subagents and scheduling.
+/// Fan-out task specification passed from `parallel_tasks` to the daemon.
+#[derive(Debug, Clone)]
+pub struct ParallelTaskSpec {
+    pub role: String,
+    pub type_name: String,
+    pub prompt: String,
+    pub workspace: String,
+    pub cwd: Option<PathBuf>,
+}
+
+/// Host callbacks implemented by `kaede-agentd` for steps, questions, subagents, and scheduling.
 #[async_trait]
 pub trait AgentCallbacks: Send + Sync {
-    async fn spawn_subagent(
+    async fn update_steps(
+        &self,
+        session_id: &str,
+        steps: Vec<StepItem>,
+    ) -> anyhow::Result<String>;
+
+    async fn ask_question(
+        &self,
+        session_id: &str,
+        questions: Vec<QuestionSpec>,
+    ) -> anyhow::Result<String>;
+
+    #[allow(clippy::too_many_arguments)]
+    async fn invoke_subagent(
         &self,
         parent_session_id: &str,
+        type_name: &str,
         role: &str,
         prompt: &str,
         cwd: PathBuf,
+        workspace: &str,
+        model: Option<&str>,
+        depth: usize,
+    ) -> anyhow::Result<String>;
+
+    async fn define_subagent(
+        &self,
+        name: &str,
+        description: &str,
+        system_prompt: &str,
+        enable_write: bool,
+        enable_mcp: bool,
+        enable_subagents: bool,
+    ) -> anyhow::Result<String>;
+
+    async fn send_subagent_message(
+        &self,
+        recipient_id: &str,
+        message: &str,
+    ) -> anyhow::Result<String>;
+
+    async fn manage_subagents(
+        &self,
+        parent_session_id: &str,
+        action: &str,
+        ids: Vec<String>,
+    ) -> anyhow::Result<String>;
+
+    async fn parallel_tasks(
+        &self,
+        parent_session_id: &str,
+        tasks: Vec<ParallelTaskSpec>,
+        default_cwd: PathBuf,
         depth: usize,
     ) -> anyhow::Result<String>;
 
@@ -65,7 +158,15 @@ pub trait AgentCallbacks: Send + Sync {
         prompt: &str,
         delay_secs: Option<i64>,
         interval_secs: Option<i64>,
+        cron_expr: Option<String>,
+        one_shot: bool,
     ) -> anyhow::Result<String>;
+
+    async fn list_schedules(&self) -> anyhow::Result<String>;
+
+    async fn cancel_schedule(&self, id: &str) -> anyhow::Result<bool>;
+
+    async fn notify_background_tasks(&self, session_id: &str);
 }
 
 /// Combined native, Memory OS, and MCP tool registry with deterministic schema ordering.
@@ -96,36 +197,22 @@ impl ToolRegistry {
         }
     }
 
+    pub fn jobs(&self) -> &JobManager {
+        &self.jobs
+    }
+
     /// Return deterministically sorted tool schemas to preserve LLM KV prefix caching.
     pub fn tool_definitions(&self, depth: usize) -> Vec<ToolDefinition> {
+        self.tool_definitions_with_policy(ToolPolicy {
+            depth,
+            read_only: false,
+            allow_mcp: true,
+            allow_subagents: depth < 2,
+        })
+    }
+
+    pub fn tool_definitions_with_policy(&self, policy: ToolPolicy) -> Vec<ToolDefinition> {
         let mut defs = vec![
-            tool_def(
-                "bash",
-                "Execute a shell command in foreground or manage background jobs (spawn/status/list/kill).",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "command": { "type": "string" },
-                        "action": { "type": "string", "enum": ["run", "spawn", "status", "list", "kill"] },
-                        "job_id": { "type": "string" },
-                        "timeout_secs": { "type": "integer" }
-                    }
-                }),
-            ),
-            tool_def(
-                "edit_file",
-                "Replace an exact target snippet inside an existing file.",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string" },
-                        "target": { "type": "string" },
-                        "replacement": { "type": "string" },
-                        "replace_all": { "type": "boolean" }
-                    },
-                    "required": ["path", "target", "replacement"]
-                }),
-            ),
             tool_def(
                 "find_files",
                 "List files under a workspace directory matching an optional regex.",
@@ -166,19 +253,6 @@ impl ToolRegistry {
                 }),
             ),
             tool_def(
-                "send_media",
-                "Deliver a local file, image, or audio file to the active channel route.",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string" },
-                        "kind": { "type": "string", "enum": ["document", "photo", "audio"] },
-                        "caption": { "type": "string" }
-                    },
-                    "required": ["path"]
-                }),
-            ),
-            tool_def(
                 "web_fetch",
                 "Fetch a URL using Obscura or HTTP fallback and return cleaned text.",
                 json!({
@@ -189,20 +263,91 @@ impl ToolRegistry {
                     "required": ["url"]
                 }),
             ),
-            tool_def(
-                "write_file",
-                "Create, overwrite, or append to a file.",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "path": { "type": "string" },
-                        "content": { "type": "string" },
-                        "append": { "type": "boolean" }
-                    },
-                    "required": ["path", "content"]
-                }),
-            ),
         ];
+
+        if !policy.read_only {
+            defs.extend([
+                tool_def(
+                    "bash",
+                    "Execute a shell command in foreground or manage background jobs (run/spawn/status/send_input/list/kill).",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "command": { "type": "string" },
+                            "action": { "type": "string", "enum": ["run", "spawn", "status", "send_input", "list", "kill"] },
+                            "job_id": { "type": "string" },
+                            "input": { "type": "string" },
+                            "timeout_secs": { "type": "integer" }
+                        }
+                    }),
+                ),
+                tool_def(
+                    "edit_file",
+                    "Replace exact snippet(s) inside an existing file (single target+replacement or atomic non-overlapping edits array) and emit a unified diff.",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "target": { "type": "string" },
+                            "replacement": { "type": "string" },
+                            "replace_all": { "type": "boolean" },
+                            "edits": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "target": { "type": "string" },
+                                        "replacement": { "type": "string" },
+                                        "replace_all": { "type": "boolean" }
+                                    },
+                                    "required": ["target", "replacement"]
+                                }
+                            }
+                        },
+                        "required": ["path"]
+                    }),
+                ),
+                tool_def(
+                    "manage_task",
+                    "Inspect, deliver stdin input, or terminate background shell tasks managed by the daemon.",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "action": { "type": "string", "enum": ["list", "status", "send_input", "kill"] },
+                            "task_id": { "type": "string" },
+                            "input": { "type": "string" }
+                        },
+                        "required": ["action"]
+                    }),
+                ),
+                tool_def(
+                    "send_media",
+                    "Deliver a local file, image, or audio file to the active channel route.",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "kind": { "type": "string", "enum": ["document", "photo", "audio"] },
+                            "caption": { "type": "string" }
+                        },
+                        "required": ["path"]
+                    }),
+                ),
+                tool_def(
+                    "write_file",
+                    "Create, overwrite, or append to a file.",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "content": { "type": "string" },
+                            "append": { "type": "boolean" }
+                        },
+                        "required": ["path", "content"]
+                    }),
+                ),
+            ]);
+        }
 
         if self.cfg.memory.enabled {
             defs.extend([
@@ -276,69 +421,193 @@ impl ToolRegistry {
             ]);
         }
 
-        for spec in self.mcp.eager_tools() {
-            defs.push(tool_def(
-                &spec.exposed_name,
-                &spec.description,
-                spec.parameters.clone(),
-            ));
+        if policy.allow_mcp {
+            for spec in self.mcp.eager_tools() {
+                defs.push(tool_def(
+                    &spec.exposed_name,
+                    &spec.description,
+                    spec.parameters.clone(),
+                ));
+            }
+
+            if self.mcp.has_deferred() {
+                defs.push(tool_def(
+                    "tool_search",
+                    "Discover deferred MCP tools and inspect their JSON argument schemas.",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "query": { "type": "string" },
+                            "limit": { "type": "integer" }
+                        },
+                        "required": ["query"]
+                    }),
+                ));
+                defs.push(tool_def(
+                    "tool_call_mcp",
+                    "Invoke a deferred MCP tool discovered via tool_search.",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "server": { "type": "string" },
+                            "tool": { "type": "string" },
+                            "arguments": { "type": "object" }
+                        },
+                        "required": ["server", "tool", "arguments"]
+                    }),
+                ));
+            }
         }
 
-        if self.mcp.has_deferred() {
-            defs.push(tool_def(
-                "tool_search",
-                "Discover deferred MCP tools and inspect their JSON argument schemas.",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "query": { "type": "string" },
-                        "limit": { "type": "integer" }
-                    },
-                    "required": ["query"]
-                }),
-            ));
-            defs.push(tool_def(
-                "tool_call_mcp",
-                "Invoke a deferred MCP tool discovered via tool_search.",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "server": { "type": "string" },
-                        "tool": { "type": "string" },
-                        "arguments": { "type": "object" }
-                    },
-                    "required": ["server", "tool", "arguments"]
-                }),
-            ));
-        }
+        if self.callbacks.is_some() {
+            if policy.depth == 0 {
+                defs.push(tool_def(
+                    "update_steps",
+                    "Show or update the live graphical task checklist shown to the user.",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "steps": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "title": { "type": "string" },
+                                        "status": {
+                                            "type": "string",
+                                            "enum": ["pending", "in_progress", "done", "skipped", "failed"]
+                                        }
+                                    },
+                                    "required": ["title", "status"]
+                                }
+                            }
+                        },
+                        "required": ["steps"]
+                    }),
+                ));
+                defs.push(tool_def(
+                    "ask_question",
+                    "Prompt the user with multiple-choice questions and wait for their interactive answer across active channels.",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "questions": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "question": { "type": "string" },
+                                        "options": { "type": "array", "items": { "type": "string" } },
+                                        "is_multi_select": { "type": "boolean" }
+                                    },
+                                    "required": ["question", "options"]
+                                }
+                            }
+                        },
+                        "required": ["questions"]
+                    }),
+                ));
+            }
 
-        if self.callbacks.is_some() && depth < 1 {
-            defs.push(tool_def(
-                "spawn_task",
-                "Run an isolated subagent task and return only its concise summary to save context.",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "role": { "type": "string" },
-                        "prompt": { "type": "string" },
-                        "cwd": { "type": "string" }
-                    },
-                    "required": ["role", "prompt"]
-                }),
-            ));
-            defs.push(tool_def(
-                "schedule_task",
-                "Schedule a one-shot delayed task or recurring interval job in the daemon.",
-                json!({
-                    "type": "object",
-                    "properties": {
-                        "prompt": { "type": "string" },
-                        "delay_secs": { "type": "integer" },
-                        "interval_secs": { "type": "integer" }
-                    },
-                    "required": ["prompt"]
-                }),
-            ));
+            if policy.allow_subagents && policy.depth < 2 {
+                defs.extend([
+                    tool_def(
+                        "define_subagent",
+                        "Define a custom reusable subagent type with system prompt and capability flags.",
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string" },
+                                "description": { "type": "string" },
+                                "system_prompt": { "type": "string" },
+                                "enable_write": { "type": "boolean" },
+                                "enable_mcp": { "type": "boolean" },
+                                "enable_subagents": { "type": "boolean" }
+                            },
+                            "required": ["name", "description", "system_prompt"]
+                        }),
+                    ),
+                    tool_def(
+                        "invoke_subagent",
+                        "Run a subagent (type 'self', 'research', or custom) in 'inherit' or isolated git 'worktree' workspace.",
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "type_name": { "type": "string" },
+                                "role": { "type": "string" },
+                                "prompt": { "type": "string" },
+                                "workspace": { "type": "string", "enum": ["inherit", "worktree"] },
+                                "cwd": { "type": "string" },
+                                "model": { "type": "string" }
+                            },
+                            "required": ["role", "prompt"]
+                        }),
+                    ),
+                    tool_def(
+                        "manage_subagents",
+                        "List or terminate active subagents (list, kill, kill_all).",
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "action": { "type": "string", "enum": ["list", "kill", "kill_all"] },
+                                "conversation_ids": { "type": "array", "items": { "type": "string" } }
+                            },
+                            "required": ["action"]
+                        }),
+                    ),
+                    tool_def(
+                        "parallel_tasks",
+                        "Execute multiple independent subagent tasks concurrently and aggregate their results.",
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "tasks": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "role": { "type": "string" },
+                                            "type_name": { "type": "string" },
+                                            "prompt": { "type": "string" },
+                                            "workspace": { "type": "string", "enum": ["inherit", "worktree"] },
+                                            "cwd": { "type": "string" }
+                                        },
+                                        "required": ["role", "prompt"]
+                                    }
+                                }
+                            },
+                            "required": ["tasks"]
+                        }),
+                    ),
+                    tool_def(
+                        "schedule",
+                        "Manage delayed timers, intervals, or 5-field cron jobs (create, list, cancel).",
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "action": { "type": "string", "enum": ["create", "list", "cancel"] },
+                                "prompt": { "type": "string" },
+                                "delay_secs": { "type": "integer" },
+                                "interval_secs": { "type": "integer" },
+                                "cron_expr": { "type": "string" },
+                                "id": { "type": "string" }
+                            }
+                        }),
+                    ),
+                    tool_def(
+                        "send_message",
+                        "Send a follow-up message to an existing subagent conversation ID and receive its response.",
+                        json!({
+                            "type": "object",
+                            "properties": {
+                                "recipient": { "type": "string" },
+                                "message": { "type": "string" }
+                            },
+                            "required": ["recipient", "message"]
+                        }),
+                    ),
+                ]);
+            }
         }
 
         defs.sort_by(|a, b| a.function.name.cmp(&b.function.name));
@@ -379,27 +648,56 @@ impl ToolRegistry {
                 Ok(ToolOutput::ok(read_file_lines(&path, start, end)?))
             }
             "write_file" => {
+                if ctx.read_only {
+                    bail!("write_file disabled in read-only subagent");
+                }
                 let raw_path = req_str(&args, "path")?;
                 let content = req_str(&args, "content")?;
                 let append = args.get("append").and_then(|v| v.as_bool()).unwrap_or(false);
                 let path = resolve_path(raw_path, &ctx.cwd);
-                Ok(ToolOutput::ok(write_file_content(&path, content, append)?))
+                let before = if !append && path.exists() {
+                    std::fs::read_to_string(&path).ok().filter(|s| s.len() <= 128_000)
+                } else {
+                    None
+                };
+                let summary = write_file_content(&path, content, append)?;
+                let diff = before.map(|prev| {
+                    generate_unified_diff(&prev, content, &path.display().to_string())
+                });
+                Ok(ToolOutput::ok_with_diff(summary, diff))
             }
             "edit_file" => {
+                if ctx.read_only {
+                    bail!("edit_file disabled in read-only subagent");
+                }
                 let raw_path = req_str(&args, "path")?;
-                let target = req_str(&args, "target")?;
-                let replacement = req_str(&args, "replacement")?;
-                let replace_all = args
-                    .get("replace_all")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
                 let path = resolve_path(raw_path, &ctx.cwd);
-                Ok(ToolOutput::ok(edit_file_exact(
-                    &path,
-                    target,
-                    replacement,
-                    replace_all,
-                )?))
+                let res = if let Some(arr) = args.get("edits").and_then(|v| v.as_array()) {
+                    let mut ops = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let target = req_str(item, "target")?.to_string();
+                        let replacement = req_str(item, "replacement")?.to_string();
+                        let replace_all = item
+                            .get("replace_all")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        ops.push(EditOp {
+                            target,
+                            replacement,
+                            replace_all,
+                        });
+                    }
+                    edit_file_multi(&path, &ops)?
+                } else {
+                    let target = req_str(&args, "target")?;
+                    let replacement = req_str(&args, "replacement")?;
+                    let replace_all = args
+                        .get("replace_all")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    edit_file_exact(&path, target, replacement, replace_all)?
+                };
+                Ok(ToolOutput::ok_with_diff(res.summary, Some(res.diff)))
             }
             "find_files" => {
                 let root = args
@@ -428,6 +726,9 @@ impl ToolRegistry {
                 )?))
             }
             "bash" => {
+                if ctx.read_only {
+                    bail!("bash disabled in read-only subagent");
+                }
                 let action = args
                     .get("action")
                     .and_then(|v| v.as_str())
@@ -443,19 +744,61 @@ impl ToolRegistry {
                     }
                     "spawn" => {
                         let cmd = req_str(&args, "command")?;
-                        let id = self.jobs.spawn(cmd, &ctx.cwd).await?;
+                        let id = self
+                            .jobs
+                            .spawn_for_session(cmd, &ctx.cwd, Some(&ctx.session_id))
+                            .await?;
+                        if let Some(ref cb) = self.callbacks {
+                            cb.notify_background_tasks(&ctx.session_id).await;
+                        }
                         Ok(ToolOutput::ok(format!("Started background job_id={id}")))
                     }
                     "status" => {
                         let id = req_str(&args, "job_id")?;
                         Ok(ToolOutput::ok(self.jobs.status(id).await?))
                     }
+                    "send_input" => {
+                        let id = req_str(&args, "job_id")?;
+                        let input = req_str(&args, "input")?;
+                        Ok(ToolOutput::ok(self.jobs.send_input(id, input).await?))
+                    }
                     "list" => Ok(ToolOutput::ok(self.jobs.list().await)),
                     "kill" => {
                         let id = req_str(&args, "job_id")?;
-                        Ok(ToolOutput::ok(self.jobs.kill(id).await?))
+                        let msg = self.jobs.kill(id).await?;
+                        if let Some(ref cb) = self.callbacks {
+                            cb.notify_background_tasks(&ctx.session_id).await;
+                        }
+                        Ok(ToolOutput::ok(msg))
                     }
                     other => bail!("unknown bash action '{other}'"),
+                }
+            }
+            "manage_task" => {
+                if ctx.read_only {
+                    bail!("manage_task disabled in read-only subagent");
+                }
+                let action = req_str(&args, "action")?;
+                match action {
+                    "list" => Ok(ToolOutput::ok(self.jobs.list().await)),
+                    "status" => {
+                        let id = req_str(&args, "task_id")?;
+                        Ok(ToolOutput::ok(self.jobs.status(id).await?))
+                    }
+                    "send_input" => {
+                        let id = req_str(&args, "task_id")?;
+                        let input = req_str(&args, "input")?;
+                        Ok(ToolOutput::ok(self.jobs.send_input(id, input).await?))
+                    }
+                    "kill" => {
+                        let id = req_str(&args, "task_id")?;
+                        let msg = self.jobs.kill(id).await?;
+                        if let Some(ref cb) = self.callbacks {
+                            cb.notify_background_tasks(&ctx.session_id).await;
+                        }
+                        Ok(ToolOutput::ok(msg))
+                    }
+                    other => bail!("unknown manage_task action '{other}'"),
                 }
             }
             "web_fetch" => {
@@ -487,6 +830,7 @@ impl ToolRegistry {
                         kind,
                         caption,
                     }],
+                    diff: None,
                 })
             }
             "memory_recall" => {
@@ -588,6 +932,9 @@ impl ToolRegistry {
                 Ok(ToolOutput::ok(lines.join("\n")))
             }
             "tool_search" => {
+                if !ctx.allow_mcp {
+                    bail!("MCP tools disabled in this subagent");
+                }
                 let query = req_str(&args, "query")?;
                 let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
                 let hits = self.mcp.search_deferred(query, limit.clamp(1, 20));
@@ -608,6 +955,9 @@ impl ToolRegistry {
                 Ok(ToolOutput::ok(serde_json::to_string_pretty(&list)?))
             }
             "tool_call_mcp" => {
+                if !ctx.allow_mcp {
+                    bail!("MCP tools disabled in this subagent");
+                }
                 let server = req_str(&args, "server")?;
                 let tool = req_str(&args, "tool")?;
                 let call_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
@@ -615,38 +965,263 @@ impl ToolRegistry {
                     self.mcp.call_direct(server, tool, call_args).await?,
                 ))
             }
-            "spawn_task" => {
+            "update_steps" => {
+                let cb = self
+                    .callbacks
+                    .as_ref()
+                    .context("update_steps requires daemon callbacks")?;
+                let arr = args
+                    .get("steps")
+                    .and_then(|v| v.as_array())
+                    .context("missing required 'steps' array")?;
+                if arr.len() > 12 {
+                    bail!("maximum 12 steps allowed, got {}", arr.len());
+                }
+                let mut steps = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let title = req_str(item, "title")?.to_string();
+                    let status = match item
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("pending")
+                    {
+                        "pending" => StepStatus::Pending,
+                        "in_progress" => StepStatus::InProgress,
+                        "done" => StepStatus::Done,
+                        "skipped" => StepStatus::Skipped,
+                        "failed" => StepStatus::Failed,
+                        other => bail!("invalid step status '{other}'"),
+                    };
+                    steps.push(StepItem { title, status });
+                }
+                Ok(ToolOutput::ok(cb.update_steps(&ctx.session_id, steps).await?))
+            }
+            "ask_question" => {
+                let cb = self
+                    .callbacks
+                    .as_ref()
+                    .context("ask_question requires daemon callbacks")?;
+                let arr = args
+                    .get("questions")
+                    .and_then(|v| v.as_array())
+                    .context("missing required 'questions' array")?;
+                if arr.is_empty() {
+                    bail!("questions array cannot be empty");
+                }
+                let mut questions = Vec::with_capacity(arr.len());
+                for q in arr {
+                    let text = req_str(q, "question")?.to_string();
+                    let options = q
+                        .get("options")
+                        .and_then(|v| v.as_array())
+                        .context("each question must have an 'options' array")?
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect::<Vec<_>>();
+                    if options.is_empty() {
+                        bail!("question '{text}' options cannot be empty");
+                    }
+                    let is_multi_select = q
+                        .get("is_multi_select")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    questions.push(QuestionSpec {
+                        question: text,
+                        options,
+                        is_multi_select,
+                    });
+                }
+                Ok(ToolOutput::ok(
+                    cb.ask_question(&ctx.session_id, questions).await?,
+                ))
+            }
+            "define_subagent" => {
                 let cb = self
                     .callbacks
                     .as_ref()
                     .context("subagents disabled in this context")?;
+                let name = req_str(&args, "name")?;
+                let description = req_str(&args, "description")?;
+                let system_prompt = req_str(&args, "system_prompt")?;
+                let enable_write = args
+                    .get("enable_write")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let enable_mcp = args
+                    .get("enable_mcp")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let enable_subagents = args
+                    .get("enable_subagents")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                Ok(ToolOutput::ok(
+                    cb.define_subagent(
+                        name,
+                        description,
+                        system_prompt,
+                        enable_write,
+                        enable_mcp,
+                        enable_subagents,
+                    )
+                    .await?,
+                ))
+            }
+            "invoke_subagent" => {
+                if !ctx.allow_subagents {
+                    bail!("subagent invocation disabled at this depth");
+                }
+                let cb = self
+                    .callbacks
+                    .as_ref()
+                    .context("subagents disabled in this context")?;
+                let type_name = args
+                    .get("type_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("self");
                 let role = req_str(&args, "role")?;
                 let prompt = req_str(&args, "prompt")?;
+                let workspace = args
+                    .get("workspace")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("inherit");
+                let model = args.get("model").and_then(|v| v.as_str());
                 let cwd = args
                     .get("cwd")
                     .and_then(|v| v.as_str())
                     .map(|p| resolve_path(p, &ctx.cwd))
                     .unwrap_or_else(|| ctx.cwd.clone());
                 let res = cb
-                    .spawn_subagent(&ctx.session_id, role, prompt, cwd, ctx.depth + 1)
+                    .invoke_subagent(
+                        &ctx.session_id,
+                        type_name,
+                        role,
+                        prompt,
+                        cwd,
+                        workspace,
+                        model,
+                        ctx.depth + 1,
+                    )
                     .await?;
                 Ok(ToolOutput::ok(res))
             }
-            "schedule_task" => {
+            "send_message" => {
+                let cb = self
+                    .callbacks
+                    .as_ref()
+                    .context("subagents disabled in this context")?;
+                let recipient = req_str(&args, "recipient")?;
+                let message = req_str(&args, "message")?;
+                Ok(ToolOutput::ok(
+                    cb.send_subagent_message(recipient, message).await?,
+                ))
+            }
+            "manage_subagents" => {
+                let cb = self
+                    .callbacks
+                    .as_ref()
+                    .context("subagents disabled in this context")?;
+                let action = req_str(&args, "action")?;
+                let ids = args
+                    .get("conversation_ids")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Ok(ToolOutput::ok(
+                    cb.manage_subagents(&ctx.session_id, action, ids).await?,
+                ))
+            }
+            "parallel_tasks" => {
+                if !ctx.allow_subagents {
+                    bail!("subagent invocation disabled at this depth");
+                }
+                let cb = self
+                    .callbacks
+                    .as_ref()
+                    .context("subagents disabled in this context")?;
+                let arr = args
+                    .get("tasks")
+                    .and_then(|v| v.as_array())
+                    .context("missing required 'tasks' array")?;
+                if arr.is_empty() {
+                    bail!("tasks array cannot be empty");
+                }
+                let mut tasks = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let role = req_str(item, "role")?.to_string();
+                    let type_name = item
+                        .get("type_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("self")
+                        .to_string();
+                    let prompt = req_str(item, "prompt")?.to_string();
+                    let workspace = item
+                        .get("workspace")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("inherit")
+                        .to_string();
+                    let cwd = item
+                        .get("cwd")
+                        .and_then(|v| v.as_str())
+                        .map(|p| resolve_path(p, &ctx.cwd));
+                    tasks.push(ParallelTaskSpec {
+                        role,
+                        type_name,
+                        prompt,
+                        workspace,
+                        cwd,
+                    });
+                }
+                Ok(ToolOutput::ok(
+                    cb.parallel_tasks(&ctx.session_id, tasks, ctx.cwd.clone(), ctx.depth + 1)
+                        .await?,
+                ))
+            }
+            "schedule" => {
                 let cb = self
                     .callbacks
                     .as_ref()
                     .context("scheduler disabled in this context")?;
-                let prompt = req_str(&args, "prompt")?;
-                let delay = args.get("delay_secs").and_then(|v| v.as_i64());
-                let interval = args.get("interval_secs").and_then(|v| v.as_i64());
-                let res = cb
-                    .schedule_job(&ctx.session_id, prompt, delay, interval)
-                    .await?;
-                Ok(ToolOutput::ok(res))
+                let action = args
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("create");
+                match action {
+                    "list" => Ok(ToolOutput::ok(cb.list_schedules().await?)),
+                    "cancel" => {
+                        let id = req_str(&args, "id")?;
+                        let canceled = cb.cancel_schedule(id).await?;
+                        Ok(ToolOutput::ok(if canceled {
+                            format!("Cancelled schedule {id}")
+                        } else {
+                            format!("No active schedule found for id {id}")
+                        }))
+                    }
+                    "create" => {
+                        let prompt = req_str(&args, "prompt")?;
+                        let delay = args.get("delay_secs").and_then(|v| v.as_i64());
+                        let interval = args.get("interval_secs").and_then(|v| v.as_i64());
+                        let cron = args
+                            .get("cron_expr")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        let one_shot = delay.is_some() && interval.is_none() && cron.is_none();
+                        let res = cb
+                            .schedule_job(&ctx.session_id, prompt, delay, interval, cron, one_shot)
+                            .await?;
+                        Ok(ToolOutput::ok(res))
+                    }
+                    other => bail!("unknown schedule action '{other}'"),
+                }
             }
             other => {
-                if let Some(res) = self.mcp.call_exposed(other, args).await {
+                if ctx.allow_mcp
+                    && let Some(res) = self.mcp.call_exposed(other, args).await
+                {
                     Ok(ToolOutput::ok(res?))
                 } else {
                     bail!("unknown tool '{other}'")

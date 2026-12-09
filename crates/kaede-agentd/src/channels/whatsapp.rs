@@ -1,6 +1,8 @@
-use crate::channels::{parse_control_command, route_includes};
+use crate::channels::{
+    format_question_text, parse_control_command, parse_question_reply, route_includes,
+};
 use crate::daemon::DaemonApp;
-use kaede_core::protocol::{ChannelKind, ImageAttachment, ServerEvent};
+use kaede_core::protocol::{ChannelKind, ControlCommand, ImageAttachment, ServerEvent};
 use serde_json::{Value, json};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -140,6 +142,18 @@ pub async fn run_whatsapp_adapter(app: Arc<DaemonApp>) {
                             }));
                         }
                     }
+                    ServerEvent::QuestionPrompt {
+                        session_id,
+                        question,
+                    } => {
+                        if let Some(jid) = resolve_target_jid(&ev_app, &session_id) {
+                            let _ = ev_tx.send(json!({
+                                "type": "send_text",
+                                "jid": jid,
+                                "text": format_question_text(&question)
+                            }));
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -167,15 +181,17 @@ pub async fn run_whatsapp_adapter(app: Arc<DaemonApp>) {
                         tracing::warn!(jid = %jid, "blocked unauthorized WhatsApp sender");
                         continue;
                     }
-                    let active_session = app
-                        .store
-                        .get_channel_binding(ChannelKind::WhatsApp, &jid)
-                        .ok()
-                        .flatten()
-                        .unwrap_or_else(|| app.cfg.channels.whatsapp.default_session.clone());
-                    let _ = app
-                        .store
-                        .set_channel_binding(ChannelKind::WhatsApp, &jid, &active_session);
+                    let active_session = match app.resolve_peer_session(
+                        ChannelKind::WhatsApp,
+                        &jid,
+                        &app.cfg.channels.whatsapp.default_session,
+                    ) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "failed to resolve whatsapp session");
+                            continue;
+                        }
+                    };
 
                     let mut text = msg
                         .get("text")
@@ -200,18 +216,63 @@ pub async fn run_whatsapp_adapter(app: Arc<DaemonApp>) {
                         text = "Inspect the attached image.".to_string();
                     }
 
+                    if text.starts_with("/sessions") {
+                        if let Ok(list) = app.store.list_sessions() {
+                            let lines: Vec<String> = list
+                                .into_iter()
+                                .take(12)
+                                .map(|s| {
+                                    let mark = if s.id == active_session { "* " } else { "  " };
+                                    format!("{mark}{} ({} msgs, {})", s.id, s.message_count, s.cwd)
+                                })
+                                .collect();
+                            let _ = out_tx.send(json!({
+                                "type": "send_text",
+                                "jid": jid,
+                                "text": lines.join("\n")
+                            }));
+                        }
+                        continue;
+                    }
+                    if text.starts_with("/unbind") {
+                        let _ = app.store.remove_channel_binding(ChannelKind::WhatsApp, &jid);
+                        let _ = out_tx.send(json!({
+                            "type": "send_text",
+                            "jid": jid,
+                            "text": "Session unbound. Next message will start in a clean session."
+                        }));
+                        continue;
+                    }
+
                     if let Some(cmd) = parse_control_command(&text) {
                         match app
                             .handle_command(&active_session, cmd.clone(), ChannelKind::WhatsApp)
                             .await
                         {
                             Ok(reply) => {
-                                if let kaede_core::protocol::ControlCommand::SwitchSession { session_id } = cmd {
-                                    let _ = app.store.set_channel_binding(
-                                        ChannelKind::WhatsApp,
-                                        &jid,
-                                        &session_id,
-                                    );
+                                match cmd {
+                                    ControlCommand::SwitchSession { session_id } => {
+                                        let _ = app.store.set_channel_binding(
+                                            ChannelKind::WhatsApp,
+                                            &jid,
+                                            &session_id,
+                                            true,
+                                        );
+                                    }
+                                    ControlCommand::NewSession { .. } => {
+                                        if let Some(start) = reply.find('\'')
+                                            && let Some(end) = reply[start + 1..].find('\'')
+                                        {
+                                            let new_id = &reply[start + 1..start + 1 + end];
+                                            let _ = app.store.set_channel_binding(
+                                                ChannelKind::WhatsApp,
+                                                &jid,
+                                                new_id,
+                                                false,
+                                            );
+                                        }
+                                    }
+                                    _ => {}
                                 }
                                 let _ = out_tx.send(json!({
                                     "type": "send_text",
@@ -227,6 +288,23 @@ pub async fn run_whatsapp_adapter(app: Arc<DaemonApp>) {
                                 }));
                             }
                         }
+                        continue;
+                    }
+
+                    if let Some(pq) = app.get_pending_question(&active_session).await {
+                        let (answers, custom) = parse_question_reply(&pq, &text);
+                        let reply_msg = match app
+                            .resolve_question(&active_session, &pq.id, answers, custom)
+                            .await
+                        {
+                            Ok(summary) => format!("Recorded answer:\n{summary}"),
+                            Err(err) => format!("Error: {err:#}"),
+                        };
+                        let _ = out_tx.send(json!({
+                            "type": "send_text",
+                            "jid": jid,
+                            "text": reply_msg
+                        }));
                         continue;
                     }
 

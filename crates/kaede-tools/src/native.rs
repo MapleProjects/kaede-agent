@@ -1,6 +1,9 @@
 use anyhow::{Context, bail};
+use chrono::{DateTime, Datelike, Local, TimeZone, Timelike, Utc};
 use ignore::WalkBuilder;
+use kaede_core::protocol::BackgroundTaskInfo;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -8,37 +11,69 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::io::AsyncReadExt;
-use tokio::process::{Child, Command};
-use tokio::sync::Mutex;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::{Mutex, mpsc};
 use uuid::Uuid;
 
+/// Notification emitted when a background shell task terminates.
+#[derive(Debug, Clone)]
+pub struct JobFinishedEvent {
+    pub job_id: String,
+    pub session_id: Option<String>,
+    pub command: String,
+    pub cwd: String,
+    pub exit_code: i32,
+    pub output_tail: String,
+}
+
 struct JobEntry {
+    session_id: Option<String>,
     command: String,
     cwd: String,
+    started_at: DateTime<Utc>,
     output: Arc<Mutex<String>>,
     exit_code: Arc<Mutex<Option<i32>>>,
+    stdin: Option<ChildStdin>,
     child: Option<Child>,
 }
 
-/// Manages background shell processes spawned via `bash(action="spawn")`.
+/// Manages background shell processes with stdin interaction and exit notifications.
 #[derive(Clone, Default)]
 pub struct JobManager {
     jobs: Arc<Mutex<HashMap<String, JobEntry>>>,
+    watcher_running: Arc<AtomicBool>,
+    exit_tx: Arc<std::sync::Mutex<Option<mpsc::UnboundedSender<JobFinishedEvent>>>>,
 }
 
 impl JobManager {
+    pub fn set_exit_notifier(&self, tx: mpsc::UnboundedSender<JobFinishedEvent>) {
+        *self.exit_tx.lock().unwrap() = Some(tx);
+    }
+
     pub async fn spawn(&self, command: &str, cwd: &Path) -> anyhow::Result<String> {
+        self.spawn_for_session(command, cwd, None).await
+    }
+
+    pub async fn spawn_for_session(
+        &self,
+        command: &str,
+        cwd: &Path,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<String> {
         let mut child = Command::new("bash")
             .arg("-lc")
             .arg(command)
             .current_dir(cwd)
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .context("failed to spawn background command")?;
 
+        let stdin = child.stdin.take();
         let out = Arc::new(Mutex::new(String::new()));
         let code = Arc::new(Mutex::new(None));
 
@@ -79,14 +114,80 @@ impl JobManager {
         self.jobs.lock().await.insert(
             job_id.clone(),
             JobEntry {
+                session_id: session_id.map(str::to_string),
                 command: command.to_string(),
                 cwd: cwd.display().to_string(),
+                started_at: Utc::now(),
                 output: out,
                 exit_code: code,
+                stdin,
                 child: Some(child),
             },
         );
+        self.ensure_watcher();
         Ok(job_id)
+    }
+
+    fn ensure_watcher(&self) {
+        if self
+            .watcher_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                let (finished, has_running) = mgr.poll_finished().await;
+                if let Some(tx) = mgr.exit_tx.lock().unwrap().clone() {
+                    for ev in finished {
+                        let _ = tx.send(ev);
+                    }
+                }
+                if !has_running {
+                    mgr.watcher_running.store(false, Ordering::SeqCst);
+                    break;
+                }
+            }
+        });
+    }
+
+    async fn poll_finished(&self) -> (Vec<JobFinishedEvent>, bool) {
+        let mut jobs = self.jobs.lock().await;
+        let mut finished = Vec::new();
+        let mut any_running = false;
+
+        for (id, entry) in jobs.iter_mut() {
+            if let Some(ref mut ch) = entry.child {
+                match ch.try_wait() {
+                    Ok(Some(status)) => {
+                        let c = status.code().unwrap_or(-1);
+                        *entry.exit_code.lock().await = Some(c);
+                        entry.child = None;
+                        entry.stdin = None;
+                        let out = entry.output.lock().await.clone();
+                        finished.push(JobFinishedEvent {
+                            job_id: id.clone(),
+                            session_id: entry.session_id.clone(),
+                            command: entry.command.clone(),
+                            cwd: entry.cwd.clone(),
+                            exit_code: c,
+                            output_tail: tail_chars(&out, 2000),
+                        });
+                    }
+                    Ok(None) => {
+                        any_running = true;
+                    }
+                    Err(_) => {
+                        entry.child = None;
+                        entry.stdin = None;
+                    }
+                }
+            }
+        }
+        (finished, any_running)
     }
 
     pub async fn status(&self, job_id: &str) -> anyhow::Result<String> {
@@ -99,21 +200,17 @@ impl JobManager {
         {
             *entry.exit_code.lock().await = Some(status.code().unwrap_or(-1));
             entry.child = None;
+            entry.stdin = None;
         }
         let code = *entry.exit_code.lock().await;
         let out = entry.output.lock().await.clone();
-        let tail: String = out
-            .chars()
-            .rev()
-            .take(4000)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
+        let tail = tail_chars(&out, 4000);
+        let elapsed_secs = (Utc::now() - entry.started_at).num_seconds().max(0) as u64;
         Ok(json!({
             "job_id": job_id,
             "running": code.is_none(),
             "exit_code": code,
+            "elapsed_secs": elapsed_secs,
             "cwd": entry.cwd,
             "command": entry.command,
             "output_tail": tail
@@ -121,7 +218,42 @@ impl JobManager {
         .to_string())
     }
 
+    pub async fn send_input(&self, job_id: &str, input: &str) -> anyhow::Result<String> {
+        let mut jobs = self.jobs.lock().await;
+        let entry = jobs
+            .get_mut(job_id)
+            .with_context(|| format!("unknown job_id '{job_id}'"))?;
+        let stdin = entry
+            .stdin
+            .as_mut()
+            .context("background job stdin is closed or job has exited")?;
+        stdin
+            .write_all(input.as_bytes())
+            .await
+            .context("failed to write stdin to background job")?;
+        stdin.flush().await.ok();
+        Ok(format!("Delivered {} bytes to job {job_id} stdin", input.len()))
+    }
+
     pub async fn list(&self) -> String {
+        let items: Vec<Value> = self
+            .list_infos(None)
+            .await
+            .into_iter()
+            .map(|info| {
+                json!({
+                    "job_id": info.id,
+                    "running": info.running,
+                    "exit_code": info.exit_code,
+                    "elapsed_secs": info.elapsed_secs,
+                    "command": info.command
+                })
+            })
+            .collect();
+        Value::Array(items).to_string()
+    }
+
+    pub async fn list_infos(&self, session_filter: Option<&str>) -> Vec<BackgroundTaskInfo> {
         let mut jobs = self.jobs.lock().await;
         let mut items = Vec::new();
         for (id, entry) in jobs.iter_mut() {
@@ -130,16 +262,28 @@ impl JobManager {
             {
                 *entry.exit_code.lock().await = Some(status.code().unwrap_or(-1));
                 entry.child = None;
+                entry.stdin = None;
+            }
+            if let Some(filter) = session_filter
+                && entry.session_id.as_deref() != Some(filter)
+            {
+                continue;
             }
             let code = *entry.exit_code.lock().await;
-            items.push(json!({
-                "job_id": id,
-                "running": code.is_none(),
-                "exit_code": code,
-                "command": entry.command
-            }));
+            let elapsed_secs = (Utc::now() - entry.started_at).num_seconds().max(0) as u64;
+            items.push(BackgroundTaskInfo {
+                id: id.clone(),
+                session_id: entry.session_id.clone(),
+                command: entry.command.clone(),
+                cwd: entry.cwd.clone(),
+                running: code.is_none(),
+                exit_code: code,
+                started_at: entry.started_at.to_rfc3339(),
+                elapsed_secs,
+            });
         }
-        Value::Array(items).to_string()
+        items.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+        items
     }
 
     pub async fn kill(&self, job_id: &str) -> anyhow::Result<String> {
@@ -151,10 +295,21 @@ impl JobManager {
             ch.kill().await?;
             *entry.exit_code.lock().await = Some(-9);
             entry.child = None;
+            entry.stdin = None;
             return Ok(format!("Killed background job {job_id}"));
         }
         Ok(format!("Background job {job_id} already finished"))
     }
+}
+
+fn tail_chars(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .rev()
+        .take(max_chars)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect()
 }
 
 pub fn resolve_path(raw: &str, cwd: &Path) -> PathBuf {
@@ -206,6 +361,21 @@ pub fn read_file_lines(
     Ok(out.join("\n"))
 }
 
+/// Atomic edit operation for `edit_file`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EditOp {
+    pub target: String,
+    pub replacement: String,
+    #[serde(default)]
+    pub replace_all: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct EditResult {
+    pub summary: String,
+    pub diff: String,
+}
+
 pub fn write_file_content(path: &Path, content: &str, append: bool) -> anyhow::Result<String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -225,30 +395,300 @@ pub fn edit_file_exact(
     target: &str,
     replacement: &str,
     replace_all: bool,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<EditResult> {
+    edit_file_multi(
+        path,
+        &[EditOp {
+            target: target.to_string(),
+            replacement: replacement.to_string(),
+            replace_all,
+        }],
+    )
+}
+
+/// Apply one or more non-overlapping edits atomically against the current file contents and return a unified diff.
+pub fn edit_file_multi(path: &Path, edits: &[EditOp]) -> anyhow::Result<EditResult> {
+    if edits.is_empty() {
+        bail!("edits list cannot be empty");
+    }
     let raw = fs::read_to_string(path)
         .with_context(|| format!("failed to read {}", path.display()))?;
-    let count = raw.matches(target).count();
-    if count == 0 {
-        bail!("target text not found in {}", path.display());
+
+    let mut spans: Vec<(usize, usize, &str)> = Vec::new();
+    let mut total_replaced = 0usize;
+
+    for (idx, op) in edits.iter().enumerate() {
+        if op.target.is_empty() {
+            bail!("edit #{idx} has empty target");
+        }
+        let matches: Vec<(usize, &str)> = raw.match_indices(&op.target).collect();
+        if matches.is_empty() {
+            bail!("target text #{} not found in {}", idx + 1, path.display());
+        }
+        if matches.len() > 1 && !op.replace_all {
+            bail!(
+                "target #{} matched {} times in {}; provide more context or set replace_all=true",
+                idx + 1,
+                matches.len(),
+                path.display()
+            );
+        }
+        for (start, m) in matches {
+            spans.push((start, start + m.len(), op.replacement.as_str()));
+            total_replaced += 1;
+        }
     }
-    if count > 1 && !replace_all {
-        bail!(
-            "target matched {count} times in {}; provide more context or set replace_all=true",
-            path.display()
-        );
+
+    spans.sort_by_key(|(s, e, _)| (*s, *e));
+    for w in spans.windows(2) {
+        if w[0].1 > w[1].0 {
+            bail!(
+                "overlapping edit targets detected near byte {} in {}",
+                w[1].0,
+                path.display()
+            );
+        }
     }
-    let updated = if replace_all {
-        raw.replace(target, replacement)
+
+    let mut updated = String::with_capacity(raw.len());
+    let mut cursor = 0usize;
+    for (start, end, repl) in spans {
+        updated.push_str(&raw[cursor..start]);
+        updated.push_str(repl);
+        cursor = end;
+    }
+    updated.push_str(&raw[cursor..]);
+
+    fs::write(path, &updated)?;
+    let diff = generate_unified_diff(&raw, &updated, &path.display().to_string());
+    Ok(EditResult {
+        summary: format!(
+            "Edited {} ({total_replaced} replacement(s) across {} edit(s))",
+            path.display(),
+            edits.len()
+        ),
+        diff,
+    })
+}
+
+/// Generate a compact unified diff for display in TUI and tool results.
+pub fn generate_unified_diff(before: &str, after: &str, label: &str) -> String {
+    if before == after {
+        return String::new();
+    }
+    let a: Vec<&str> = before.lines().collect();
+    let b: Vec<&str> = after.lines().collect();
+
+    // Trim common prefix and suffix to keep LCS fast and focused.
+    let mut prefix = 0usize;
+    while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
+        prefix += 1;
+    }
+    let mut a_end = a.len();
+    let mut b_end = b.len();
+    while a_end > prefix && b_end > prefix && a[a_end - 1] == b[b_end - 1] {
+        a_end -= 1;
+        b_end -= 1;
+    }
+
+    #[derive(Clone, Copy)]
+    enum Op<'a> {
+        Eq(usize, &'a str),
+        Del(&'a str),
+        Add(&'a str),
+    }
+
+    let mut ops: Vec<Op<'_>> = Vec::new();
+    for (idx, line) in a[..prefix].iter().enumerate() {
+        ops.push(Op::Eq(idx + 1, line));
+    }
+
+    let mid_a = &a[prefix..a_end];
+    let mid_b = &b[prefix..b_end];
+    if mid_a.len() * mid_b.len() <= 250_000 {
+        let m = mid_a.len();
+        let n = mid_b.len();
+        let mut dp = vec![vec![0u32; n + 1]; m + 1];
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                dp[i][j] = if mid_a[i] == mid_b[j] {
+                    dp[i + 1][j + 1] + 1
+                } else {
+                    dp[i + 1][j].max(dp[i][j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < m && j < n {
+            if mid_a[i] == mid_b[j] {
+                ops.push(Op::Eq(prefix + i + 1, mid_a[i]));
+                i += 1;
+                j += 1;
+            } else if dp[i + 1][j] >= dp[i][j + 1] {
+                ops.push(Op::Del(mid_a[i]));
+                i += 1;
+            } else {
+                ops.push(Op::Add(mid_b[j]));
+                j += 1;
+            }
+        }
+        while i < m {
+            ops.push(Op::Del(mid_a[i]));
+            i += 1;
+        }
+        while j < n {
+            ops.push(Op::Add(mid_b[j]));
+            j += 1;
+        }
     } else {
-        raw.replacen(target, replacement, 1)
-    };
-    fs::write(path, updated)?;
-    Ok(format!(
-        "Edited {} ({} occurrence(s) replaced)",
-        path.display(),
-        if replace_all { count } else { 1 }
-    ))
+        for line in mid_a {
+            ops.push(Op::Del(line));
+        }
+        for line in mid_b {
+            ops.push(Op::Add(line));
+        }
+    }
+
+    for (offset, line) in a[a_end..].iter().enumerate() {
+        ops.push(Op::Eq(a_end + offset + 1, line));
+    }
+
+    let changed_indices: Vec<usize> = ops
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, op)| match op {
+            Op::Del(_) | Op::Add(_) => Some(idx),
+            Op::Eq(_, _) => None,
+        })
+        .collect();
+    if changed_indices.is_empty() {
+        return String::new();
+    }
+
+    let ctx = 2usize;
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for idx in changed_indices {
+        let s = idx.saturating_sub(ctx);
+        let e = (idx + ctx + 1).min(ops.len());
+        if let Some(last) = ranges.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+        } else {
+            ranges.push((s, e));
+        }
+    }
+
+    let mut out = vec![format!("--- a/{label}"), format!("+++ b/{label}")];
+    for (s, e) in ranges {
+        let start_line = ops[s..]
+            .iter()
+            .find_map(|o| match o {
+                Op::Eq(l, _) => Some(*l),
+                _ => None,
+            })
+            .unwrap_or(prefix + 1);
+        let old_count = ops[s..e]
+            .iter()
+            .filter(|o| matches!(o, Op::Eq(_, _) | Op::Del(_)))
+            .count();
+        let new_count = ops[s..e]
+            .iter()
+            .filter(|o| matches!(o, Op::Eq(_, _) | Op::Add(_)))
+            .count();
+        out.push(format!("@@ -{start_line},{old_count} +{start_line},{new_count} @@"));
+        for op in &ops[s..e] {
+            match op {
+                Op::Eq(_, l) => out.push(format!(" {l}")),
+                Op::Del(l) => out.push(format!("-{l}")),
+                Op::Add(l) => out.push(format!("+{l}")),
+            }
+        }
+    }
+    out.join("\n")
+}
+
+/// Compute the next local epoch matching a standard 5-field cron expression (`m h dom mon dow`).
+pub fn next_cron_epoch(expr: &str, after_epoch: i64) -> anyhow::Result<i64> {
+    let fields: Vec<&str> = expr.split_whitespace().collect();
+    if fields.len() != 5 {
+        bail!("cron expression must have 5 fields (min hour dom month dow), got '{}'", expr);
+    }
+    let mins = parse_cron_field(fields[0], 0, 59)?;
+    let hours = parse_cron_field(fields[1], 0, 23)?;
+    let doms = parse_cron_field(fields[2], 1, 31)?;
+    let months = parse_cron_field(fields[3], 1, 12)?;
+    let dows = parse_cron_field(fields[4], 0, 6)?;
+
+    let mut candidate = after_epoch - (after_epoch % 60) + 60;
+    let limit = candidate + 366 * 86_400;
+    while candidate <= limit {
+        if let Some(dt) = Local.timestamp_opt(candidate, 0).single() {
+            let m = dt.minute() as u32;
+            let h = dt.hour() as u32;
+            let dom = dt.day();
+            let mon = dt.month();
+            let dow = dt.weekday().num_days_from_sunday();
+            if mins.contains(&m)
+                && hours.contains(&h)
+                && doms.contains(&dom)
+                && months.contains(&mon)
+                && dows.contains(&dow)
+            {
+                return Ok(candidate);
+            }
+        }
+        candidate += 60;
+    }
+    bail!("no cron match within 366 days for '{expr}'")
+}
+
+fn parse_cron_field(spec: &str, min: u32, max: u32) -> anyhow::Result<Vec<u32>> {
+    let mut vals = Vec::new();
+    for part in spec.split(',') {
+        let part = part.trim();
+        let (range_part, step) = if let Some((r, s)) = part.split_once('/') {
+            let st: u32 = s.parse().with_context(|| format!("invalid cron step '{s}'"))?;
+            if st == 0 {
+                bail!("cron step cannot be 0");
+            }
+            (r, st)
+        } else {
+            (part, 1)
+        };
+
+        let (start, end) = if range_part == "*" {
+            (min, max)
+        } else if let Some((a, b)) = range_part.split_once('-') {
+            let sa: u32 = a.parse().with_context(|| format!("invalid cron value '{a}'"))?;
+            let sb: u32 = b.parse().with_context(|| format!("invalid cron value '{b}'"))?;
+            if sa < min || sb > max || sa > sb {
+                bail!("cron range '{range_part}' out of bounds {min}-{max}");
+            }
+            (sa, sb)
+        } else {
+            let v: u32 = range_part
+                .parse()
+                .with_context(|| format!("invalid cron value '{range_part}'"))?;
+            let normalized = if max == 6 && v == 7 { 0 } else { v };
+            if normalized < min || normalized > max {
+                bail!("cron value '{normalized}' out of bounds {min}-{max}");
+            }
+            (normalized, normalized)
+        };
+
+        let mut cur = start;
+        while cur <= end {
+            if !vals.contains(&cur) {
+                vals.push(cur);
+            }
+            cur += step;
+        }
+    }
+    if vals.is_empty() {
+        bail!("empty cron field '{spec}'");
+    }
+    Ok(vals)
 }
 
 pub fn find_files_in_dir(root: &Path, pattern: Option<&str>, limit: usize) -> anyhow::Result<String> {
@@ -435,10 +875,42 @@ mod tests {
     #[test]
     fn edit_and_read_roundtrip() {
         let tmp = std::env::temp_dir().join(format!("kaede-edit-{}.txt", Uuid::new_v4()));
-        write_file_content(&tmp, "alpha\nbeta\ngamma\n", false).unwrap();
-        edit_file_exact(&tmp, "beta", "DELTA", false).unwrap();
-        let read = read_file_lines(&tmp, Some(1), Some(3)).unwrap();
-        assert!(read.contains("2: DELTA"));
+        write_file_content(&tmp, "alpha\nbeta\ngamma\ndelta\n", false).unwrap();
+        let single = edit_file_exact(&tmp, "beta", "BETA", false).unwrap();
+        assert!(single.diff.contains("-beta"));
+        assert!(single.diff.contains("+BETA"));
+
+        let multi = edit_file_multi(
+            &tmp,
+            &[
+                EditOp {
+                    target: "alpha".to_string(),
+                    replacement: "ALPHA".to_string(),
+                    replace_all: false,
+                },
+                EditOp {
+                    target: "delta".to_string(),
+                    replacement: "DELTA".to_string(),
+                    replace_all: false,
+                },
+            ],
+        )
+        .unwrap();
+        assert!(multi.diff.contains("-alpha"));
+        assert!(multi.diff.contains("+DELTA"));
+
+        let read = read_file_lines(&tmp, Some(1), Some(4)).unwrap();
+        assert!(read.contains("1: ALPHA"));
+        assert!(read.contains("2: BETA"));
+        assert!(read.contains("4: DELTA"));
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn cron_parser_computes_next_slot() {
+        let base = 1_700_000_000i64;
+        let next = next_cron_epoch("*/15 * * * *", base).unwrap();
+        assert!(next > base && next <= base + 900);
+        assert_eq!(Local.timestamp_opt(next, 0).single().unwrap().minute() % 15, 0);
     }
 }

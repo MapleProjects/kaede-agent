@@ -8,8 +8,9 @@ Fast, modular AI agent runtime written in Rust with **Kaede Memory** built direc
 - **Zero-Dependency Fallback or Production Qdrant**: Connect to Qdrant (`http://localhost:6333`) with an HTTP embedding daemon (e.g. `127.0.0.1:7451/embed`) or any OpenAI `/v1/embeddings` server, or run out of the box with the embedded SQLite vector backend (`backend = "embedded"`).
 - **Prefix-Cache Discipline**: Keeps the system prompt and deterministically sorted tool schemas byte-identical across turns to preserve provider KV prefix caching (tested against `deepseek-v4.1-flash-1017` and OpenAI-compatible endpoints), while bounding tool output bytes at the source.
 - **Multimodal Vision Support**: Normalizes, resizes, and base64-encodes inbound images from CLI, Telegram, or WhatsApp for vision-capable models.
-- **Native Rust Toolset + MCP Bridge**: Fast in-process `read_file`, `write_file`, `edit_file`, `find_files`, `grep_search`, foreground/background `bash`, `web_fetch` (with `obscura` integration), `send_media`, `spawn_task`, and `schedule_task`, plus eager and deferred (`tool_search` / `tool_call_mcp`) stdio MCP servers.
-- **Real-Time Shared Sessions**: A single central daemon (`kaede-agentd`) owns sessions in SQLite WAL and streams events live over Unix socket and WebSocket (`127.0.0.1:7460`). Messages from Telegram, WhatsApp, or terminal TUI share the same timeline and update simultaneously across every open interface, with hot commands (`/session`, `/route`, `/cwd`, `/model`, `/abort`).
+- **Native Rust Toolset + MCP Bridge**: Fast in-process `read_file`, `write_file`, atomic multi-edit `edit_file` (with unified diff output), `find_files`, `grep_search`, foreground/background `bash`, `manage_task`, `web_fetch` (`obscura` + fallback), `send_media`, live checklist (`update_steps`), interactive `ask_question`, reusable subagents (`invoke_subagent`, `define_subagent`, `send_message`, `manage_subagents`, `parallel_tasks`, git `worktree` isolation), and 5-field cron/interval `schedule`, plus eager and deferred (`tool_search` / `tool_call_mcp`) stdio MCP servers.
+- **Multi-Session & Clean Starts by Default**: Invoking `kaede` or interacting from Telegram/WhatsApp without binding an explicit session starts cleanly in a fresh session instead of inheriting stale history. Use `kaede -c` to resume the latest session, `kaede attach <id>` or `Ctrl+S` in the TUI to jump into or share any session in real time across CLI, Telegram, and WhatsApp.
+- **Antigravity-Style TUI**: Renders styled Markdown, tables, boxed code blocks, red/green inline diffs, animated reasoning spinners, interactive `ask_question` prompts, `@image` vision attachments, and a live graphical **Active Tasks & Progress** panel tracking checklists, subagents, and background jobs.
 
 ## Quick Install
 
@@ -61,10 +62,12 @@ kaede doctor
 
 ```bash
 systemctl --user enable --now kaede-agentd.service
-kaede
+kaede          # starts in a fresh clean session
+kaede -c       # continue most recent session
+kaede attach <id>
 ```
 
-Or run one-shot prompts from anywhere:
+Or run one-shot prompts from anywhere (fresh clean session unless `-s <id>` or `-c` is given):
 
 ```bash
 kaede ask "Summarize the repository structure"
@@ -84,14 +87,16 @@ Scan the terminal QR code from WhatsApp Linked Devices, then restart `kaede-agen
 
 Works identically in the TUI, Telegram, and WhatsApp:
 
-- `/session <id>` or `/attach <id>` — switch active session without restarting
-- `/new [id]` — start a fresh session
+- `/session <id>` or `/attach <id>` or `/bind <id>` — attach and pin the active session across channels
+- `/new [id]` or `/unbind` — start a brand-new clean session
+- `/mode plan|build` — toggle read-only exploration vs full editing mode (`Tab` in TUI)
 - `/route all|origin|telegram|whatsapp|tui` — change real-time delivery targets on the fly
 - `/cwd <path>` — change active workspace directory
 - `/model <id>` — switch model for the current session
+- `/rename <title>` — rename active session
 - `/compact` — summarize older turns to reclaim context
-- `/abort` — cancel the current in-flight run
-- `/status` / `/sessions` — inspect cache hit ratio, active model, and open sessions
+- `/abort` — cancel the current in-flight run (`Ctrl+X` in TUI)
+- `/status` / `/sessions` / `/tasks` — inspect cache hit ratio, switch sessions (`Ctrl+S`), or list tasks/subagents (`Ctrl+T`)
 
 ## Workspace Layout
 

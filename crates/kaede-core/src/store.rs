@@ -1,6 +1,6 @@
 use crate::protocol::{
-    ChannelKind, ImageAttachment, RouteTarget, SessionSummary, StoredMessage, ToolCallRecord,
-    UsageMetrics,
+    ChannelKind, ImageAttachment, RouteTarget, SessionMode, SessionSummary, StepItem,
+    StoredMessage, ToolCallRecord, UsageMetrics,
 };
 use anyhow::Context;
 use chrono::Utc;
@@ -8,6 +8,17 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use uuid::Uuid;
+
+/// Binding between an external messaging peer and an active session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelBinding {
+    pub channel: String,
+    pub peer_id: String,
+    pub session_id: String,
+    pub pinned: bool,
+    pub updated_at: String,
+}
 
 /// Scheduled cron or one-shot task stored in SQLite.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -16,10 +27,23 @@ pub struct ScheduledJob {
     pub session_id: String,
     pub prompt: String,
     pub interval_secs: Option<i64>,
+    #[serde(default)]
+    pub cron_expr: Option<String>,
     pub next_run_epoch: i64,
     pub last_run_epoch: Option<i64>,
     pub one_shot: bool,
     pub enabled: bool,
+}
+
+/// Generate a collision-free short session identifier (`<prefix>-MMDDHHMM-xxxx`).
+pub fn generate_session_id(prefix: &str) -> String {
+    let clean = prefix
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect::<String>();
+    let tag = if clean.is_empty() { "s" } else { clean.as_str() };
+    let short = Uuid::new_v4().simple().to_string();
+    format!("{}-{}-{}", tag, Utc::now().format("%m%d%H%M"), &short[..4])
 }
 
 /// Thread-safe SQLite WAL persistence store for shared sessions, messages, and schedules.
@@ -85,12 +109,23 @@ impl StateStore {
                 session_id TEXT NOT NULL,
                 prompt TEXT NOT NULL,
                 interval_secs INTEGER,
+                cron_expr TEXT,
                 next_run_epoch INTEGER NOT NULL,
                 last_run_epoch INTEGER,
                 one_shot INTEGER NOT NULL DEFAULT 0,
                 enabled INTEGER NOT NULL DEFAULT 1
             );",
         )?;
+
+        // Backwards-compatible SQLite schema migrations.
+        for stmt in [
+            "ALTER TABLE sessions ADD COLUMN steps_json TEXT NOT NULL DEFAULT '[]'",
+            "ALTER TABLE sessions ADD COLUMN mode TEXT NOT NULL DEFAULT 'build'",
+            "ALTER TABLE channel_bindings ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE schedules ADD COLUMN cron_expr TEXT",
+        ] {
+            let _ = conn.execute(stmt, []);
+        }
 
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -111,13 +146,66 @@ impl StateStore {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT OR IGNORE INTO sessions
-             (id, title, cwd, model, route_json, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             (id, title, cwd, model, route_json, steps_json, mode, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, '[]', 'build', ?6, ?7)",
             params![session_id, title, cwd, model, route_json, now, now],
         )?;
         drop(conn);
         self.get_session(session_id)?
             .context("session missing immediately after insert")
+    }
+
+    pub fn create_fresh_session(
+        &self,
+        prefix: &str,
+        title: Option<&str>,
+        cwd: &str,
+        model: &str,
+    ) -> anyhow::Result<SessionSummary> {
+        let id = generate_session_id(prefix);
+        let label = title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                let dir_name = Path::new(cwd)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("session");
+                format!("{} ({})", dir_name, &id)
+            });
+        self.ensure_session(&id, &label, cwd, model)
+    }
+
+    fn row_to_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
+        let route_raw: String = r.get(4)?;
+        let route: RouteTarget = serde_json::from_str(&route_raw).unwrap_or_default();
+        let steps_raw: String = r.get(10)?;
+        let steps: Vec<StepItem> = serde_json::from_str(&steps_raw).unwrap_or_default();
+        let mode_raw: String = r.get(11)?;
+        let mode = match mode_raw.as_str() {
+            "plan" => SessionMode::Plan,
+            _ => SessionMode::Build,
+        };
+        Ok(SessionSummary {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            cwd: r.get(2)?,
+            model: r.get(3)?,
+            route,
+            usage: UsageMetrics {
+                input_tokens: r.get::<_, i64>(5)? as u64,
+                output_tokens: r.get::<_, i64>(6)? as u64,
+                cache_read_tokens: r.get::<_, i64>(7)? as u64,
+                cache_write_tokens: r.get::<_, i64>(8)? as u64,
+                reasoning_tokens: r.get::<_, i64>(9)? as u64,
+            },
+            steps,
+            mode,
+            created_at: r.get(12)?,
+            updated_at: r.get(13)?,
+            message_count: r.get::<_, i64>(14)? as usize,
+        })
     }
 
     pub fn get_session(&self, session_id: &str) -> anyhow::Result<Option<SessionSummary>> {
@@ -126,31 +214,31 @@ impl StateStore {
             .query_row(
                 "SELECT s.id, s.title, s.cwd, s.model, s.route_json,
                         s.input_tokens, s.output_tokens, s.cache_read_tokens,
-                        s.cache_write_tokens, s.reasoning_tokens, s.updated_at,
+                        s.cache_write_tokens, s.reasoning_tokens,
+                        s.steps_json, s.mode, s.created_at, s.updated_at,
                         (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id)
                  FROM sessions s WHERE s.id = ?1",
                 params![session_id],
-                |r| {
-                    let route_raw: String = r.get(4)?;
-                    let route: RouteTarget =
-                        serde_json::from_str(&route_raw).unwrap_or_default();
-                    Ok(SessionSummary {
-                        id: r.get(0)?,
-                        title: r.get(1)?,
-                        cwd: r.get(2)?,
-                        model: r.get(3)?,
-                        route,
-                        usage: UsageMetrics {
-                            input_tokens: r.get::<_, i64>(5)? as u64,
-                            output_tokens: r.get::<_, i64>(6)? as u64,
-                            cache_read_tokens: r.get::<_, i64>(7)? as u64,
-                            cache_write_tokens: r.get::<_, i64>(8)? as u64,
-                            reasoning_tokens: r.get::<_, i64>(9)? as u64,
-                        },
-                        updated_at: r.get(10)?,
-                        message_count: r.get::<_, i64>(11)? as usize,
-                    })
-                },
+                Self::row_to_session,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn get_latest_session(&self) -> anyhow::Result<Option<SessionSummary>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT s.id, s.title, s.cwd, s.model, s.route_json,
+                        s.input_tokens, s.output_tokens, s.cache_read_tokens,
+                        s.cache_write_tokens, s.reasoning_tokens,
+                        s.steps_json, s.mode, s.created_at, s.updated_at,
+                        (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id) AS cnt
+                 FROM sessions s
+                 ORDER BY CASE WHEN cnt > 0 THEN 0 ELSE 1 END, s.updated_at DESC
+                 LIMIT 1",
+                [],
+                Self::row_to_session,
             )
             .optional()?;
         Ok(row)
@@ -161,31 +249,13 @@ impl StateStore {
         let mut stmt = conn.prepare(
             "SELECT s.id, s.title, s.cwd, s.model, s.route_json,
                     s.input_tokens, s.output_tokens, s.cache_read_tokens,
-                    s.cache_write_tokens, s.reasoning_tokens, s.updated_at,
+                    s.cache_write_tokens, s.reasoning_tokens,
+                    s.steps_json, s.mode, s.created_at, s.updated_at,
                     (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id)
              FROM sessions s ORDER BY s.updated_at DESC",
         )?;
         let rows = stmt
-            .query_map([], |r| {
-                let route_raw: String = r.get(4)?;
-                let route: RouteTarget = serde_json::from_str(&route_raw).unwrap_or_default();
-                Ok(SessionSummary {
-                    id: r.get(0)?,
-                    title: r.get(1)?,
-                    cwd: r.get(2)?,
-                    model: r.get(3)?,
-                    route,
-                    usage: UsageMetrics {
-                        input_tokens: r.get::<_, i64>(5)? as u64,
-                        output_tokens: r.get::<_, i64>(6)? as u64,
-                        cache_read_tokens: r.get::<_, i64>(7)? as u64,
-                        cache_write_tokens: r.get::<_, i64>(8)? as u64,
-                        reasoning_tokens: r.get::<_, i64>(9)? as u64,
-                    },
-                    updated_at: r.get(10)?,
-                    message_count: r.get::<_, i64>(11)? as usize,
-                })
-            })?
+            .query_map([], Self::row_to_session)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -217,6 +287,37 @@ impl StateStore {
         conn.execute(
             "UPDATE sessions SET route_json = ?1, updated_at = ?2 WHERE id = ?3",
             params![raw, now, session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_session_steps(&self, session_id: &str, steps: &[StepItem]) -> anyhow::Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let raw = serde_json::to_string(steps)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE sessions SET steps_json = ?1, updated_at = ?2 WHERE id = ?3",
+            params![raw, now, session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_session_mode(&self, session_id: &str, mode: SessionMode) -> anyhow::Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE sessions SET mode = ?1, updated_at = ?2 WHERE id = ?3",
+            params![mode.as_str(), now, session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_session_title(&self, session_id: &str, title: &str) -> anyhow::Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE sessions SET title = ?1, updated_at = ?2 WHERE id = ?3",
+            params![title, now, session_id],
         )?;
         Ok(())
     }
@@ -394,14 +495,23 @@ impl StateStore {
     }
 
     /// Bind an external peer (e.g. Telegram chat ID or WhatsApp JID) to a session ID.
-    pub fn set_channel_binding(&self, channel: ChannelKind, peer_id: &str, session_id: &str) -> anyhow::Result<()> {
+    pub fn set_channel_binding(
+        &self,
+        channel: ChannelKind,
+        peer_id: &str,
+        session_id: &str,
+        pinned: bool,
+    ) -> anyhow::Result<()> {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO channel_bindings (channel, peer_id, session_id, updated_at)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(channel, peer_id) DO UPDATE SET session_id = excluded.session_id, updated_at = excluded.updated_at",
-            params![channel.as_str(), peer_id, session_id, now],
+            "INSERT INTO channel_bindings (channel, peer_id, session_id, pinned, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(channel, peer_id) DO UPDATE SET
+                session_id = excluded.session_id,
+                pinned = excluded.pinned,
+                updated_at = excluded.updated_at",
+            params![channel.as_str(), peer_id, session_id, pinned as i32, now],
         )?;
         Ok(())
     }
@@ -416,6 +526,40 @@ impl StateStore {
             )
             .optional()?;
         Ok(val)
+    }
+
+    pub fn get_channel_binding_detail(
+        &self,
+        channel: ChannelKind,
+        peer_id: &str,
+    ) -> anyhow::Result<Option<ChannelBinding>> {
+        let conn = self.conn.lock().unwrap();
+        let val = conn
+            .query_row(
+                "SELECT channel, peer_id, session_id, pinned, updated_at
+                 FROM channel_bindings WHERE channel = ?1 AND peer_id = ?2",
+                params![channel.as_str(), peer_id],
+                |r| {
+                    Ok(ChannelBinding {
+                        channel: r.get(0)?,
+                        peer_id: r.get(1)?,
+                        session_id: r.get(2)?,
+                        pinned: r.get::<_, i32>(3)? != 0,
+                        updated_at: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn remove_channel_binding(&self, channel: ChannelKind, peer_id: &str) -> anyhow::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM channel_bindings WHERE channel = ?1 AND peer_id = ?2",
+            params![channel.as_str(), peer_id],
+        )?;
+        Ok(())
     }
 
     pub fn list_bindings_for_session(&self, session_id: &str) -> anyhow::Result<Vec<(String, String)>> {
@@ -433,13 +577,14 @@ impl StateStore {
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT OR REPLACE INTO schedules
-             (id, session_id, prompt, interval_secs, next_run_epoch, last_run_epoch, one_shot, enabled)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             (id, session_id, prompt, interval_secs, cron_expr, next_run_epoch, last_run_epoch, one_shot, enabled)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 job.id,
                 job.session_id,
                 job.prompt,
                 job.interval_secs,
+                job.cron_expr,
                 job.next_run_epoch,
                 job.last_run_epoch,
                 job.one_shot as i32,
@@ -452,7 +597,7 @@ impl StateStore {
     pub fn due_schedules(&self, now_epoch: i64) -> anyhow::Result<Vec<ScheduledJob>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, session_id, prompt, interval_secs, next_run_epoch, last_run_epoch, one_shot, enabled
+            "SELECT id, session_id, prompt, interval_secs, cron_expr, next_run_epoch, last_run_epoch, one_shot, enabled
              FROM schedules WHERE enabled = 1 AND next_run_epoch <= ?1",
         )?;
         let rows = stmt
@@ -462,17 +607,18 @@ impl StateStore {
                     session_id: r.get(1)?,
                     prompt: r.get(2)?,
                     interval_secs: r.get(3)?,
-                    next_run_epoch: r.get(4)?,
-                    last_run_epoch: r.get(5)?,
-                    one_shot: r.get::<_, i32>(6)? != 0,
-                    enabled: r.get::<_, i32>(7)? != 0,
+                    cron_expr: r.get(4)?,
+                    next_run_epoch: r.get(5)?,
+                    last_run_epoch: r.get(6)?,
+                    one_shot: r.get::<_, i32>(7)? != 0,
+                    enabled: r.get::<_, i32>(8)? != 0,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
 
-    pub fn mark_schedule_ran(&self, job: &ScheduledJob, now_epoch: i64) -> anyhow::Result<()> {
+    pub fn mark_schedule_ran(&self, job: &ScheduledJob, now_epoch: i64, next_run_epoch: Option<i64>) -> anyhow::Result<()> {
         let conn = self.conn.lock().unwrap();
         if job.one_shot {
             conn.execute(
@@ -480,10 +626,13 @@ impl StateStore {
                 params![now_epoch, job.id],
             )?;
         } else {
-            let interval = job.interval_secs.unwrap_or(3600).max(10);
+            let next = next_run_epoch.unwrap_or_else(|| {
+                let interval = job.interval_secs.unwrap_or(3600).max(10);
+                now_epoch + interval
+            });
             conn.execute(
                 "UPDATE schedules SET last_run_epoch = ?1, next_run_epoch = ?2 WHERE id = ?3",
-                params![now_epoch, now_epoch + interval, job.id],
+                params![now_epoch, next, job.id],
             )?;
         }
         Ok(())
@@ -492,7 +641,7 @@ impl StateStore {
     pub fn list_schedules(&self) -> anyhow::Result<Vec<ScheduledJob>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, session_id, prompt, interval_secs, next_run_epoch, last_run_epoch, one_shot, enabled
+            "SELECT id, session_id, prompt, interval_secs, cron_expr, next_run_epoch, last_run_epoch, one_shot, enabled
              FROM schedules ORDER BY next_run_epoch ASC",
         )?;
         let rows = stmt
@@ -502,14 +651,21 @@ impl StateStore {
                     session_id: r.get(1)?,
                     prompt: r.get(2)?,
                     interval_secs: r.get(3)?,
-                    next_run_epoch: r.get(4)?,
-                    last_run_epoch: r.get(5)?,
-                    one_shot: r.get::<_, i32>(6)? != 0,
-                    enabled: r.get::<_, i32>(7)? != 0,
+                    cron_expr: r.get(4)?,
+                    next_run_epoch: r.get(5)?,
+                    last_run_epoch: r.get(6)?,
+                    one_shot: r.get::<_, i32>(7)? != 0,
+                    enabled: r.get::<_, i32>(8)? != 0,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn cancel_schedule(&self, id: &str) -> anyhow::Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute("UPDATE schedules SET enabled = 0 WHERE id = ?1", params![id])?;
+        Ok(n > 0)
     }
 }
 
@@ -590,6 +746,58 @@ mod tests {
         let after = store.get_messages("main", None).unwrap();
         assert_eq!(after.len(), 3);
         assert!(after[0].content.contains("Earlier work"));
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn fresh_sessions_steps_mode_and_pinned_bindings() {
+        let tmp = std::env::temp_dir().join(format!("kaede-multi-{}.db", Uuid::new_v4()));
+        let store = StateStore::open(&tmp, "/tmp", "deepseek-v4.1-flash-1017").unwrap();
+        let s1 = store
+            .create_fresh_session("cli", Some("Feature A"), "/tmp/a", "deepseek-v4.1-flash-1017")
+            .unwrap();
+        let s2 = store
+            .create_fresh_session("tg", None, "/tmp/b", "deepseek-v4.1-flash-1017")
+            .unwrap();
+        assert_ne!(s1.id, s2.id);
+        assert!(s1.id.starts_with("cli-"));
+        assert!(s2.id.starts_with("tg-"));
+
+        let steps = vec![
+            StepItem {
+                title: "Map architecture".to_string(),
+                status: crate::protocol::StepStatus::Done,
+            },
+            StepItem {
+                title: "Edit daemon".to_string(),
+                status: crate::protocol::StepStatus::InProgress,
+            },
+        ];
+        store.update_session_steps(&s1.id, &steps).unwrap();
+        store.update_session_mode(&s1.id, SessionMode::Plan).unwrap();
+
+        let fetched = store.get_session(&s1.id).unwrap().unwrap();
+        assert_eq!(fetched.steps, steps);
+        assert_eq!(fetched.mode, SessionMode::Plan);
+
+        store
+            .set_channel_binding(ChannelKind::Telegram, "12345", &s1.id, true)
+            .unwrap();
+        let b = store
+            .get_channel_binding_detail(ChannelKind::Telegram, "12345")
+            .unwrap()
+            .unwrap();
+        assert!(b.pinned);
+        assert_eq!(b.session_id, s1.id);
+
+        store.remove_channel_binding(ChannelKind::Telegram, "12345").unwrap();
+        assert!(
+            store
+                .get_channel_binding_detail(ChannelKind::Telegram, "12345")
+                .unwrap()
+                .is_none()
+        );
 
         let _ = std::fs::remove_file(&tmp);
     }
