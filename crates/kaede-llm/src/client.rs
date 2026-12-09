@@ -9,11 +9,12 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-/// Streaming deltas emitted while an LLM completion is in flight.
+/// Streaming deltas and transient retry notices emitted while an LLM completion is in flight.
 #[derive(Debug, Clone)]
 pub enum StreamObserver {
     Reasoning(String),
     Text(String),
+    Retry { attempt: u32, max_attempts: u32, wait_secs: u64, reason: String },
 }
 
 #[derive(Clone)]
@@ -39,6 +40,8 @@ impl LlmClient {
     ) -> anyhow::Result<Self> {
         let timeout = Duration::from_secs(cfg.timeout_secs.max(15));
         let client = Client::builder()
+            .connect_timeout(Duration::from_secs(20))
+            .pool_idle_timeout(Duration::from_secs(45))
             .timeout(timeout)
             .build()
             .context("failed to initialize HTTP client for LLM")?;
@@ -74,13 +77,14 @@ impl LlmClient {
         &self.endpoints[0].default_model
     }
 
-    /// Stream chat completions, falling back cleanly on transient upstream failures.
+    /// Stream chat completions, retrying transient upstream 429/5xx errors with exponential backoff.
     pub async fn stream_chat(
         &self,
         req: &CompletionRequest,
         observer: Option<mpsc::UnboundedSender<StreamObserver>>,
     ) -> anyhow::Result<CompletionResult> {
         let mut last_err = None;
+        let max_attempts = 6u32;
         for (ep_idx, ep) in self.endpoints.iter().enumerate() {
             let model = if ep_idx == 0 && !req.model.trim().is_empty() {
                 req.model.as_str()
@@ -88,23 +92,51 @@ impl LlmClient {
                 ep.default_model.as_str()
             };
 
-            for attempt in 0..3u32 {
+            for attempt in 0..max_attempts {
                 match self
                     .stream_once(ep, model, req, observer.as_ref())
                     .await
                 {
                     Ok(res) => return Ok(res),
                     Err(err) => {
+                        let transient = is_transient_llm_error(&err);
                         tracing::warn!(
                             provider = %ep.name,
                             attempt = attempt + 1,
+                            max_attempts,
+                            transient,
                             error = %err,
                             "LLM request attempt failed"
                         );
                         last_err = Some(err);
-                        if attempt < 2 {
-                            tokio::time::sleep(Duration::from_millis(400 * (attempt as u64 + 1))).await;
+                        if !transient || attempt + 1 >= max_attempts {
+                            break;
                         }
+                        let backoff_secs = parse_retry_after_secs(last_err.as_ref().unwrap())
+                            .unwrap_or(match attempt {
+                                0 => 2,
+                                1 => 5,
+                                2 => 10,
+                                3 => 18,
+                                _ => 25,
+                            })
+                            .clamp(2, 60);
+                        if let Some(ref tx) = observer {
+                            let reason: String = last_err
+                                .as_ref()
+                                .map(|e| e.to_string())
+                                .unwrap_or_default()
+                                .chars()
+                                .take(90)
+                                .collect();
+                            let _ = tx.send(StreamObserver::Retry {
+                                attempt: attempt + 2,
+                                max_attempts,
+                                wait_secs: backoff_secs,
+                                reason,
+                            });
+                        }
+                        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
                     }
                 }
             }
@@ -154,7 +186,15 @@ impl LlmClient {
         let resp = builder.send().await.context("LLM HTTP send failed")?;
         if !resp.status().is_success() {
             let status = resp.status();
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok());
             let text = resp.text().await.unwrap_or_default();
+            if let Some(secs) = retry_after {
+                bail!("provider {} returned {status} (retry_after={secs}s): {text}", ep.name);
+            }
             bail!("provider {} returned {status}: {text}", ep.name);
         }
 
@@ -207,6 +247,39 @@ impl LlmClient {
 
         Ok(result)
     }
+}
+
+fn parse_retry_after_secs(err: &anyhow::Error) -> Option<u64> {
+    let s = err.to_string();
+    let idx = s.find("retry_after=")?;
+    let rest = &s[idx + "retry_after=".len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().ok()
+}
+
+fn is_transient_llm_error(err: &anyhow::Error) -> bool {
+    let s = err.to_string().to_lowercase();
+    s.contains("503")
+        || s.contains("502")
+        || s.contains("504")
+        || s.contains("500")
+        || s.contains("429")
+        || s.contains("425")
+        || s.contains("408")
+        || s.contains("service_unavailable")
+        || s.contains("rate_limit")
+        || s.contains("too many requests")
+        || s.contains("bad gateway")
+        || s.contains("gateway timeout")
+        || s.contains("overloaded")
+        || s.contains("timed out")
+        || s.contains("timeout")
+        || s.contains("connection reset")
+        || s.contains("connection closed")
+        || s.contains("broken pipe")
+        || s.contains("unexpected eof")
+        || s.contains("llm http send failed")
+        || s.contains("stream chunk error")
 }
 
 pub fn build_payload(
@@ -370,5 +443,21 @@ mod tests {
         assert_eq!(ds.usage.cache_read_tokens, 1800);
         assert_eq!(ds.usage.input_tokens, 200);
         assert!((ds.usage.cache_hit_ratio() - 0.9).abs() < 1e-6);
+    }
+
+    #[test]
+    fn transient_error_classification_and_retry_after_work() {
+        let e503 = anyhow::anyhow!(
+            "provider cheaperinference returned 503 Service Unavailable: {{\"code\":\"service_unavailable\"}}"
+        );
+        assert!(is_transient_llm_error(&e503));
+        assert_eq!(parse_retry_after_secs(&e503), None);
+
+        let e429 = anyhow::anyhow!("provider x returned 429 Too Many Requests (retry_after=12s): slow");
+        assert!(is_transient_llm_error(&e429));
+        assert_eq!(parse_retry_after_secs(&e429), Some(12));
+
+        let e400 = anyhow::anyhow!("provider x returned 400 Bad Request: invalid_request_error");
+        assert!(!is_transient_llm_error(&e400));
     }
 }

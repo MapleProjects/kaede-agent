@@ -698,6 +698,20 @@ impl DaemonApp {
                                 delta,
                             });
                         }
+                        StreamObserver::Retry {
+                            attempt,
+                            max_attempts,
+                            wait_secs,
+                            reason,
+                        } => {
+                            let _ = events_tx.send(ServerEvent::Notice {
+                                session_id: sid_clone.clone(),
+                                level: "warn".into(),
+                                message: format!(
+                                    "Reintentando proveedor ({attempt}/{max_attempts}) en {wait_secs}s: {reason}"
+                                ),
+                            });
+                        }
                     }
                 }
             });

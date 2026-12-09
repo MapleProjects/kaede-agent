@@ -13,11 +13,20 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, broadcast::error::RecvError, mpsc};
 use uuid::Uuid;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const THINKING_VERBS: [&str; 6] = [
+    "analizando",
+    "razonando",
+    "procesando",
+    "reflexionando",
+    "calculando",
+    "sintetizando",
+];
 
 #[derive(Clone, Debug)]
 enum Activity {
@@ -30,18 +39,75 @@ enum Activity {
     Writing,
 }
 
-impl Activity {
-    fn label(&self) -> String {
-        match self {
-            Activity::Thinking => "pensando".to_string(),
-            Activity::Tool { name, .. } => format!("usando {}", short_tool_name(name)),
-            Activity::Writing => "escribiendo".to_string(),
-        }
+fn short_tool_name(name: &str) -> String {
+    name.rsplit("__").next().unwrap_or(name).to_string()
+}
+
+fn tool_emoji(name: &str) -> &'static str {
+    let short = short_tool_name(name);
+    match short.as_str() {
+        "bash" | "shell" | "run_command" => "💻",
+        "read_file" | "get_code_snippet" => "📖",
+        "edit_file" | "write_file" => "✏️",
+        "grep_search" | "find_files" | "search_code" | "search_graph" | "get_architecture"
+        | "trace_path" | "query_graph" | "list_projects" | "index_repository" => "🔍",
+        s if s.starts_with("memory_") => "🧠",
+        "web_fetch" | "search_web" => "🌐",
+        "send_media" => "📸",
+        "update_steps" => "📋",
+        "rename_session" => "🏷️",
+        "invoke_subagent" | "parallel_tasks" => "🤖",
+        _ => "⚡",
     }
 }
 
-fn short_tool_name(name: &str) -> String {
-    name.rsplit("__").next().unwrap_or(name).to_string()
+fn tool_action_verb(name: &str) -> &'static str {
+    let short = short_tool_name(name);
+    match short.as_str() {
+        "bash" | "shell" | "run_command" => "Ejecutando",
+        "read_file" | "get_code_snippet" => "Leyendo",
+        "edit_file" | "write_file" => "Editando",
+        "grep_search" | "find_files" | "search_code" | "search_graph" | "get_architecture"
+        | "trace_path" | "query_graph" => "Buscando",
+        s if s.starts_with("memory_") => "Consultando memoria",
+        "web_fetch" | "search_web" => "Consultando web",
+        "send_media" => "Enviando archivo",
+        "update_steps" => "Actualizando plan",
+        "rename_session" => "Renombrando sesión",
+        "invoke_subagent" | "parallel_tasks" => "Delegando",
+        _ => "Usando",
+    }
+}
+
+fn format_channel_label(channel: ChannelKind) -> &'static str {
+    match channel {
+        ChannelKind::Tui | ChannelKind::Cli => "Consola",
+        ChannelKind::Telegram => "Telegram",
+        ChannelKind::WhatsApp => "WhatsApp",
+        ChannelKind::Cron => "Programado",
+        ChannelKind::Subagent => "Subagente",
+        ChannelKind::System => "Sistema",
+    }
+}
+
+fn format_step_dots(steps: &[StepItem]) -> String {
+    steps
+        .iter()
+        .take(8)
+        .map(|s| match s.status {
+            StepStatus::Done | StepStatus::Skipped => '●',
+            StepStatus::InProgress => '◐',
+            StepStatus::Pending | StepStatus::Failed => '○',
+        })
+        .collect()
+}
+
+fn next_seed_draft_id() -> i64 {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1);
+    ((secs % 1_000_000_000) as i64).max(1)
 }
 
 fn extract_tool_command_preview(name: &str, raw: &str) -> String {
@@ -98,7 +164,10 @@ fn format_elapsed(d: Duration) -> String {
 struct ActiveDraft {
     session_id: String,
     chat_id: i64,
+    draft_id: i64,
     message_id: Option<i64>,
+    allow_native_draft: bool,
+    has_pushed_once: bool,
     buf: String,
     last_edit: Instant,
     started: Instant,
@@ -106,6 +175,7 @@ struct ActiveDraft {
     steps: Vec<StepItem>,
     recent_actions: Vec<(String, usize)>,
     tool_count: usize,
+    retry_note: Option<String>,
     tick: usize,
     dirty: bool,
 }
@@ -124,6 +194,15 @@ impl ActiveDraft {
     }
 }
 
+struct DraftPushTarget {
+    run_id: String,
+    chat_id: i64,
+    message_id: Option<i64>,
+    draft_id: i64,
+    allow_native: bool,
+    preview: String,
+}
+
 enum TgWork {
     SendHtml {
         chat_id: i64,
@@ -139,6 +218,10 @@ enum TgWork {
     },
     FlushDraft {
         run_id: String,
+    },
+    FailSession {
+        session_id: String,
+        error: String,
     },
     FinishTurn {
         run_id: String,
@@ -161,12 +244,15 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
     register_bot_commands(&http, &base).await;
 
     let drafts: Arc<Mutex<HashMap<String, ActiveDraft>>> = Arc::new(Mutex::new(HashMap::new()));
+    let use_native_draft = Arc::new(AtomicBool::new(true));
+    let next_draft_id = Arc::new(AtomicI64::new(next_seed_draft_id()));
     let (work_tx, mut work_rx) = mpsc::unbounded_channel::<TgWork>();
 
     // Fast non-blocking event collector: NEVER awaits HTTP calls so broadcast never lags or drops.
     {
         let ev_app = Arc::clone(&app);
         let ev_drafts = Arc::clone(&drafts);
+        let ev_draft_seq = Arc::clone(&next_draft_id);
         let tx = work_tx.clone();
         let edit_interval =
             Duration::from_millis(app.cfg.channels.telegram.stream_edit_ms.max(400));
@@ -200,12 +286,12 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                             continue;
                         };
                         if channel != ChannelKind::Telegram {
-                            let preview: String = user_text.chars().take(300).collect();
+                            let preview = clip_inline_preview(&user_text, 240);
                             let _ = tx.send(TgWork::SendHtml {
                                 chat_id,
                                 html: format!(
-                                    "💬 <b>[{}]</b> {}",
-                                    escape_html_text(channel.as_str()),
+                                    "💬 <b>[{}]</b> <i>{}</i>",
+                                    escape_html_text(format_channel_label(channel)),
                                     escape_html_text(&preview)
                                 ),
                             });
@@ -214,12 +300,17 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                             chat_id,
                             action: "typing",
                         });
+                        let raw_id = ev_draft_seq.fetch_add(1, Ordering::Relaxed);
+                        let draft_id = ((raw_id.unsigned_abs() % (i32::MAX as u64 - 1)) as i64) + 1;
                         ev_drafts.lock().await.insert(
                             run_id.clone(),
                             ActiveDraft {
                                 session_id,
                                 chat_id,
+                                draft_id,
                                 message_id: None,
+                                allow_native_draft: chat_id > 0,
+                                has_pushed_once: false,
                                 buf: String::new(),
                                 last_edit: Instant::now() - edit_interval,
                                 started: Instant::now(),
@@ -227,6 +318,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                 steps: sess.steps,
                                 recent_actions: Vec::new(),
                                 tool_count: 0,
+                                retry_note: None,
                                 tick: 0,
                                 dirty: true,
                             },
@@ -256,6 +348,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                             if let Some(draft) = guard.get_mut(&run_id) {
                                 draft.buf.push_str(&delta);
                                 draft.activity = Activity::Writing;
+                                draft.retry_note = None;
                                 draft.dirty = true;
                                 if draft.buf.len() >= 24 && draft.last_edit.elapsed() >= edit_interval {
                                     should_flush = true;
@@ -282,6 +375,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                     command: cmd,
                                     started: Instant::now(),
                                 };
+                                draft.retry_note = None;
                                 draft.dirty = true;
                                 if draft.last_edit.elapsed() >= Duration::from_millis(900) {
                                     kick = true;
@@ -290,6 +384,28 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                         }
                         if kick {
                             let _ = tx.send(TgWork::FlushDraft { run_id });
+                        }
+                    }
+                    ServerEvent::Notice {
+                        session_id,
+                        level,
+                        message,
+                    } => {
+                        if level == "warn" {
+                            let mut kick_ids = Vec::new();
+                            {
+                                let mut guard = ev_drafts.lock().await;
+                                for (rid, draft) in guard.iter_mut() {
+                                    if draft.session_id == session_id {
+                                        draft.retry_note = Some(message.clone());
+                                        draft.dirty = true;
+                                        kick_ids.push(rid.clone());
+                                    }
+                                }
+                            }
+                            for run_id in kick_ids {
+                                let _ = tx.send(TgWork::FlushDraft { run_id });
+                            }
                         }
                     }
                     ServerEvent::ToolResult {
@@ -345,15 +461,10 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                         session_id,
                         message,
                     } => {
-                        if let Some(chat_id) = resolve_target_chat(&ev_app, &session_id) {
-                            let _ = tx.send(TgWork::SendHtml {
-                                chat_id,
-                                html: format!(
-                                    "⚠️ <b>Error:</b> {}",
-                                    escape_html_text(&message)
-                                ),
-                            });
-                        }
+                        let _ = tx.send(TgWork::FailSession {
+                            session_id,
+                            error: message,
+                        });
                     }
                     _ => {}
                 }
@@ -367,6 +478,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
         let out_http = http.clone();
         let out_base = base.clone();
         let out_drafts = Arc::clone(&drafts);
+        let out_use_native = Arc::clone(&use_native_draft);
         let edit_interval =
             Duration::from_millis(app.cfg.channels.telegram.stream_edit_ms.max(400));
 
@@ -375,7 +487,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
-                        let due: Vec<(String, i64, Option<i64>, String)> = {
+                        let due: Vec<DraftPushTarget> = {
                             let mut guard = out_drafts.lock().await;
                             let mut list = Vec::new();
                             for (rid, draft) in guard.iter_mut() {
@@ -383,7 +495,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                     if draft.dirty {
                                         Duration::from_millis(900)
                                     } else {
-                                        Duration::from_millis(2000)
+                                        Duration::from_millis(1600)
                                     }
                                 } else {
                                     edit_interval
@@ -394,23 +506,27 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                     draft.tick = draft.tick.wrapping_add(1);
                                     draft.dirty = false;
                                     draft.last_edit = Instant::now();
-                                    let preview = render_preview(draft);
-                                    list.push((rid.clone(), draft.chat_id, draft.message_id, preview));
+                                    list.push(DraftPushTarget {
+                                        run_id: rid.clone(),
+                                        chat_id: draft.chat_id,
+                                        message_id: draft.message_id,
+                                        draft_id: draft.draft_id,
+                                        allow_native: draft.allow_native_draft,
+                                        preview: render_preview(draft),
+                                    });
                                 }
                             }
                             list
                         };
-                        for (rid, chat_id, mid, preview) in due {
-                            if let Some(id) = mid {
-                                if let Err(err) = edit_html(&out_http, &out_base, chat_id, id, &preview).await {
-                                    tracing::debug!(error = %err, "Telegram draft tick edit skipped");
-                                }
-                            } else if let Ok(new_mid) = send_html(&out_http, &out_base, chat_id, &preview).await {
-                                let mut guard = out_drafts.lock().await;
-                                if let Some(d) = guard.get_mut(&rid) {
-                                    d.message_id = Some(new_mid);
-                                }
-                            }
+                        for target in due {
+                            push_draft_preview(
+                                &out_http,
+                                &out_base,
+                                &out_drafts,
+                                &out_use_native,
+                                target,
+                            )
+                            .await;
                         }
                     }
                     work = work_rx.recv() => {
@@ -426,7 +542,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                 send_question_prompt(&out_http, &out_base, chat_id, &question).await;
                             }
                             TgWork::FlushDraft { run_id } => {
-                                let item = {
+                                let target = {
                                     let mut guard = out_drafts.lock().await;
                                     guard.get_mut(&run_id).and_then(|draft| {
                                         let min_gap = if draft.buf.is_empty() {
@@ -434,25 +550,57 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                         } else {
                                             edit_interval
                                         };
-                                        if draft.message_id.is_some() && draft.last_edit.elapsed() < min_gap {
+                                        if draft.has_pushed_once && draft.last_edit.elapsed() < min_gap {
                                             return None;
                                         }
                                         draft.tick = draft.tick.wrapping_add(1);
                                         draft.dirty = false;
                                         draft.last_edit = Instant::now();
-                                        Some((draft.chat_id, draft.message_id, render_preview(draft)))
+                                        Some(DraftPushTarget {
+                                            run_id: run_id.clone(),
+                                            chat_id: draft.chat_id,
+                                            message_id: draft.message_id,
+                                            draft_id: draft.draft_id,
+                                            allow_native: draft.allow_native_draft,
+                                            preview: render_preview(draft),
+                                        })
                                     })
                                 };
-                                if let Some((chat_id, mid, preview)) = item {
-                                    if let Some(id) = mid {
-                                        let _ = edit_html(&out_http, &out_base, chat_id, id, &preview).await;
-                                    } else if let Ok(new_mid) = send_html(&out_http, &out_base, chat_id, &preview).await {
-                                        let mut guard = out_drafts.lock().await;
-                                        if let Some(d) = guard.get_mut(&run_id) {
-                                            d.message_id = Some(new_mid);
-                                        }
-                                    }
+                                if let Some(target) = target {
+                                    push_draft_preview(
+                                        &out_http,
+                                        &out_base,
+                                        &out_drafts,
+                                        &out_use_native,
+                                        target,
+                                    )
+                                    .await;
                                 }
+                            }
+                            TgWork::FailSession { session_id, error } => {
+                                let removed = {
+                                    let mut guard = out_drafts.lock().await;
+                                    let rids: Vec<String> = guard
+                                        .iter()
+                                        .filter(|(_, d)| d.session_id == session_id)
+                                        .map(|(rid, _)| rid.clone())
+                                        .collect();
+                                    rids.into_iter().filter_map(|rid| guard.remove(&rid)).collect::<Vec<_>>()
+                                };
+                                let chat_id = removed
+                                    .first()
+                                    .map(|d| d.chat_id)
+                                    .or_else(|| resolve_target_chat(&out_app, &session_id));
+                                let Some(chat_id) = chat_id else {
+                                    continue;
+                                };
+                                let html = format_error_card_html(removed.first(), &error);
+                                if let Some(mid) = removed.first().and_then(|d| d.message_id)
+                                    && edit_html(&out_http, &out_base, chat_id, mid, &html).await.is_ok()
+                                {
+                                    continue;
+                                }
+                                let _ = send_html(&out_http, &out_base, chat_id, &html).await;
                             }
                             TgWork::FinishTurn {
                                 run_id,
@@ -1382,13 +1530,7 @@ fn resolve_target_chat(app: &DaemonApp, session_id: &str) -> Option<i64> {
     app.cfg.channels.telegram.home_chat_id
 }
 
-/// Construye el frame de streaming que se muestra mientras el turno corre.
-///
-/// Formato: una linea de estado con spinner, actividad y tiempo transcurrido,
-/// y debajo el texto acumulado. El spinner se quita antes de cerrar el fence
-/// abierto: si se cierra primero, el cursor queda DENTRO del bloque de codigo
-/// y el siguiente frame deja de ser prefijo del anterior, lo que obliga a
-/// Telegram a reescribir el mensaje entero en cada tick.
+/// Construye el borrador animado de progreso estilo Hermes con secciones separadas en tarjetas blockquote.
 fn render_preview(draft: &ActiveDraft) -> String {
     let frame = SPINNER[draft.tick % SPINNER.len()];
     let badge = draft
@@ -1398,7 +1540,16 @@ fn render_preview(draft: &ActiveDraft) -> String {
     let elapsed = format_elapsed(draft.started.elapsed());
 
     if !draft.buf.trim().is_empty() {
-        let status = format!("{frame} {}{badge} · {elapsed}", draft.activity.label());
+        let status = match &draft.activity {
+            Activity::Tool { name, .. } => {
+                format!(
+                    "{frame} {} usando {}{badge} · {elapsed}",
+                    tool_emoji(name),
+                    short_tool_name(name)
+                )
+            }
+            _ => format!("{frame} ✍️ escribiendo{badge} · {elapsed}"),
+        };
         let body = tail_chars(&draft.buf, 3300);
         let body = ensure_closed_code_fences(&body);
         let body = to_telegram_html(&body);
@@ -1411,19 +1562,39 @@ fn render_preview(draft: &ActiveDraft) -> String {
             command,
             started,
         } => {
+            let emoji = tool_emoji(name);
+            let verb = tool_action_verb(name);
+            let short = short_tool_name(name);
             let cmd_sec = format_elapsed(started.elapsed());
             let mut s = format!(
-                "{frame} <b>Ejecutando</b> <code>{}</code> · {cmd_sec} <i>(total {elapsed})</i>",
-                escape_html_text(&short_tool_name(name))
+                "{frame} {emoji} <b>{verb}</b> <code>{}</code> · {cmd_sec} <i>({elapsed})</i>",
+                escape_html_text(&short)
             );
-            if !command.is_empty() {
-                let _ = write!(s, "\n<pre>{}</pre>", escape_html_text(command));
+            let preview = clip_inline_preview(command, 88);
+            if !preview.is_empty() {
+                let _ = write!(s, "\n<blockquote><code>{}</code></blockquote>", escape_html_text(&preview));
             }
             s
         }
-        Activity::Thinking => format!("{frame} <b>Pensando</b>{badge} · <i>{elapsed}</i>"),
-        Activity::Writing => format!("{frame} <b>Escribiendo</b>{badge} · <i>{elapsed}</i>"),
+        Activity::Thinking => {
+            let raw_verb = THINKING_VERBS[(draft.tick / 2) % THINKING_VERBS.len()];
+            let mut chars = raw_verb.chars();
+            let title = match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => "Analizando".to_string(),
+            };
+            format!("{frame} 🧠 <b>{title}</b>{badge} · <i>{elapsed}</i>")
+        }
+        Activity::Writing => format!("{frame} ✍️ <b>Redactando</b>{badge} · <i>{elapsed}</i>"),
     };
+
+    if let Some(ref note) = draft.retry_note {
+        let _ = write!(
+            html,
+            "\n\n⚠️ <b>Reconexión</b>\n<blockquote><i>{}</i></blockquote>",
+            escape_html_text(&clip_inline_preview(note, 160))
+        );
+    }
 
     if !draft.steps.is_empty() {
         let total = draft.steps.len();
@@ -1433,19 +1604,26 @@ fn render_preview(draft: &ActiveDraft) -> String {
             .filter(|st| matches!(st.status, StepStatus::Done | StepStatus::Skipped))
             .count();
         let pct = (done * 100) / total.max(1);
-        let filled = (done * 8) / total.max(1);
-        let bar = format!("{}{}", "█".repeat(filled), "░".repeat(8 - filled));
-        let _ = write!(html, "\n\n<b>Progreso:</b> <code>[{bar}]</code> {done}/{total} ({pct}%)");
-        for st in draft.steps.iter().take(6) {
-            let line = match st.status {
-                StepStatus::InProgress => format!("◐ <b>{}</b>", escape_html_text(&st.title)),
-                _ => format!("{} {}", st.status.symbol(), escape_html_text(&st.title)),
-            };
-            let _ = write!(html, "\n{line}");
-        }
-        if draft.steps.len() > 6 {
-            let _ = write!(html, "\n<i>… +{} pasos más</i>", draft.steps.len() - 6);
-        }
+        let dots = format_step_dots(&draft.steps);
+        let active_title = draft
+            .steps
+            .iter()
+            .find(|st| matches!(st.status, StepStatus::InProgress))
+            .or_else(|| draft.steps.iter().find(|st| matches!(st.status, StepStatus::Pending)))
+            .or_else(|| draft.steps.last())
+            .map(|st| clip_inline_preview(&st.title, 76))
+            .unwrap_or_default();
+        let remaining = total.saturating_sub(done);
+        let meta = if remaining == 0 {
+            "Etapas completadas".to_string()
+        } else {
+            format!("✓ {done} listas · ○ {remaining} pendientes")
+        };
+        let _ = write!(
+            html,
+            "\n\n🎯 <b>Plan · {done}/{total}</b> <code>{dots}</code> ({pct}%)\n<blockquote><b>{}</b>\n<i>{meta}</i></blockquote>",
+            escape_html_text(&active_title)
+        );
     }
 
     if !draft.recent_actions.is_empty() {
@@ -1459,13 +1637,33 @@ fn render_preview(draft: &ActiveDraft) -> String {
             .collect();
         let _ = write!(
             html,
-            "\n\n<i>Actividad ({}): {}</i>",
+            "\n\n📊 <b>Actividad</b> · <i>{} llamadas</i>\n<blockquote>{}</blockquote>",
             draft.tool_count,
             escape_html_text(&recent.join(" · "))
         );
     }
 
     html
+}
+
+fn format_error_card_html(draft: Option<&ActiveDraft>, error: &str) -> String {
+    let err_preview = clip_inline_preview(error, 380);
+    let mut header = "⚠️ <b>Error de proveedor</b>".to_string();
+    let mut footer = "<i>Envía <code>continúa</code> para reanudar.</i>".to_string();
+    if let Some(d) = draft {
+        let elapsed = format_elapsed(d.started.elapsed());
+        header = format!("⚠️ <b>Error de proveedor</b> · <i>{elapsed}</i>");
+        if d.tool_count > 0 {
+            footer = format!(
+                "<i>Progreso previo: {} acciones. Envía <code>continúa</code> para retomar.</i>",
+                d.tool_count
+            );
+        }
+    }
+    format!(
+        "{header}\n\n<blockquote><code>{}</code></blockquote>\n\n{footer}",
+        escape_html_text(&err_preview)
+    )
 }
 
 fn escape_html_text(s: &str) -> String {
@@ -1654,6 +1852,141 @@ async fn send_message(
     Ok(mid)
 }
 
+enum DraftError {
+    Unsupported { permanent_global: bool, reason: String },
+    Transient(anyhow::Error),
+}
+
+async fn push_draft_preview(
+    http: &Client,
+    base: &str,
+    drafts: &Arc<Mutex<HashMap<String, ActiveDraft>>>,
+    use_native_draft: &Arc<AtomicBool>,
+    target: DraftPushTarget,
+) {
+    if let Some(id) = target.message_id {
+        if let Err(err) = edit_html(http, base, target.chat_id, id, &target.preview).await {
+            tracing::debug!(error = %err, "Telegram draft edit skipped");
+        }
+        return;
+    }
+
+    if target.chat_id > 0 && target.allow_native && use_native_draft.load(Ordering::Relaxed) {
+        match send_message_draft(http, base, target.chat_id, target.draft_id, &target.preview).await {
+            Ok(()) => {
+                let mut guard = drafts.lock().await;
+                if let Some(d) = guard.get_mut(&target.run_id) {
+                    d.has_pushed_once = true;
+                }
+                return;
+            }
+            Err(DraftError::Unsupported {
+                permanent_global,
+                reason,
+            }) => {
+                tracing::info!(
+                    chat_id = target.chat_id,
+                    permanent_global,
+                    %reason,
+                    "Telegram sendMessageDraft unavailable, falling back to editMessageText"
+                );
+                if permanent_global {
+                    use_native_draft.store(false, Ordering::Relaxed);
+                }
+                let mut guard = drafts.lock().await;
+                if let Some(d) = guard.get_mut(&target.run_id) {
+                    d.allow_native_draft = false;
+                }
+            }
+            Err(DraftError::Transient(err)) => {
+                tracing::debug!(error = %err, "Telegram sendMessageDraft transient skip");
+                return;
+            }
+        }
+    }
+
+    if let Ok(new_mid) = send_html(http, base, target.chat_id, &target.preview).await {
+        let mut guard = drafts.lock().await;
+        if let Some(d) = guard.get_mut(&target.run_id) {
+            d.message_id = Some(new_mid);
+            d.has_pushed_once = true;
+        }
+    }
+}
+
+async fn post_draft_payload(
+    http: &Client,
+    base: &str,
+    chat_id: i64,
+    draft_id: i64,
+    text: &str,
+    parse_mode: Option<&str>,
+) -> Result<(), (reqwest::StatusCode, String)> {
+    let mut payload = json!({
+        "chat_id": chat_id,
+        "draft_id": draft_id,
+        "text": text,
+    });
+    if let Some(mode) = parse_mode {
+        payload["parse_mode"] = json!(mode);
+    }
+    let resp = http
+        .post(format!("{base}/sendMessageDraft"))
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| (reqwest::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let status = resp.status();
+    let val: Value = resp
+        .json()
+        .await
+        .map_err(|e| (status, e.to_string()))?;
+    if status.is_success() && val.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+        return Ok(());
+    }
+    Err((status, val.to_string()))
+}
+
+async fn send_message_draft(
+    http: &Client,
+    base: &str,
+    chat_id: i64,
+    draft_id: i64,
+    html: &str,
+) -> Result<(), DraftError> {
+    match post_draft_payload(http, base, chat_id, draft_id, html, Some("HTML")).await {
+        Ok(()) => Ok(()),
+        Err((status, desc)) => {
+            if desc.contains("can't parse")
+                || desc.contains("Unsupported start tag")
+                || desc.contains("can't find end tag")
+            {
+                return post_draft_payload(http, base, chat_id, draft_id, &strip_tags(html), None)
+                    .await
+                    .map_err(|(s, d)| DraftError::Transient(anyhow::anyhow!("sendMessageDraft ({s}): {d}")));
+            }
+            if status == reqwest::StatusCode::NOT_FOUND
+                || desc.contains("method not found")
+                || desc.contains("Unknown method")
+            {
+                return Err(DraftError::Unsupported {
+                    permanent_global: true,
+                    reason: desc,
+                });
+            }
+            if status == reqwest::StatusCode::BAD_REQUEST || status == reqwest::StatusCode::FORBIDDEN {
+                return Err(DraftError::Unsupported {
+                    permanent_global: false,
+                    reason: desc,
+                });
+            }
+            Err(DraftError::Transient(anyhow::anyhow!(
+                "Telegram sendMessageDraft failed ({status}): {desc}"
+            )))
+        }
+    }
+}
+
 async fn edit_message(
     http: &Client,
     base: &str,
@@ -1763,7 +2096,10 @@ mod tests {
         ActiveDraft {
             session_id: "tg-test".to_string(),
             chat_id: 1,
+            draft_id: 1,
             message_id: None,
+            allow_native_draft: true,
+            has_pushed_once: false,
             buf: buf.to_string(),
             last_edit: Instant::now(),
             started: Instant::now(),
@@ -1771,6 +2107,7 @@ mod tests {
             steps: Vec::new(),
             recent_actions: Vec::new(),
             tool_count: 0,
+            retry_note: None,
             tick: 0,
             dirty: false,
         }
@@ -1791,25 +2128,58 @@ mod tests {
     fn preview_shows_status_and_body() {
         let d = draft("**hola**", Activity::Writing);
         let out = render_preview(&d);
-        assert!(out.starts_with("<i>⠋ escribiendo · 0s</i>"), "got: {out}");
+        assert!(out.starts_with("<i>⠋ ✍️ escribiendo · 0s</i>"), "got: {out}");
         assert!(out.contains("<b>hola</b>"), "got: {out}");
     }
 
     #[test]
-    fn preview_without_body_is_status_only() {
+    fn preview_uses_hermes_cards_without_pre_shell() {
         let mut d = draft("", Activity::Tool {
             name: "bash".into(),
-            command: "git status -s".into(),
+            command: "git status -s\nline2".into(),
             started: Instant::now(),
         });
-        d.steps = vec![StepItem {
-            title: "Auditar código".into(),
-            status: StepStatus::InProgress,
-        }];
+        d.steps = vec![
+            StepItem {
+                title: "Paso uno".into(),
+                status: StepStatus::Done,
+            },
+            StepItem {
+                title: "Auditar código".into(),
+                status: StepStatus::InProgress,
+            },
+        ];
+        d.recent_actions.push(("✓ bash".into(), 3));
+        d.tool_count = 3;
         let out = render_preview(&d);
-        assert!(out.contains("Ejecutando"), "got: {out}");
-        assert!(out.contains("git status -s"), "got: {out}");
-        assert!(out.contains("Auditar código"), "got: {out}");
+        assert!(!out.contains("<pre>"), "no giant pre box expected: {out}");
+        assert!(out.contains("💻 <b>Ejecutando</b> <code>bash</code>"), "got: {out}");
+        assert!(out.contains("<blockquote><code>git status -s line2</code></blockquote>"), "got: {out}");
+        assert!(out.contains("🎯 <b>Plan · 1/2</b> <code>●◐</code> (50%)"), "got: {out}");
+        assert!(out.contains("<blockquote><b>Auditar código</b>"), "got: {out}");
+        assert!(out.contains("📊 <b>Actividad</b>"), "got: {out}");
+        assert!(!out.contains("Paso uno"), "completed step titles omitted for clarity: {out}");
+    }
+
+    #[test]
+    fn tool_emoji_and_channel_labels_match_hermes_style() {
+        assert_eq!(tool_emoji("bash"), "💻");
+        assert_eq!(tool_emoji("read_file"), "📖");
+        assert_eq!(tool_emoji("mcp__codebase_memory__search_graph"), "🔍");
+        assert_eq!(tool_emoji("memory_recall"), "🧠");
+        assert_eq!(tool_emoji("send_media"), "📸");
+        assert_eq!(format_channel_label(ChannelKind::Tui), "Consola");
+        assert_eq!(format_channel_label(ChannelKind::WhatsApp), "WhatsApp");
+    }
+
+    #[test]
+    fn error_card_includes_resume_hint() {
+        let mut d = draft("", Activity::Thinking);
+        d.tool_count = 5;
+        let card = format_error_card_html(Some(&d), "503 Service Unavailable");
+        assert!(card.contains("Error de proveedor"), "got: {card}");
+        assert!(card.contains("<blockquote><code>503 Service Unavailable</code></blockquote>"));
+        assert!(card.contains("5 acciones"));
     }
 
     #[test]
