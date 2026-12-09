@@ -161,12 +161,29 @@ impl McpClient {
     }
 
     async fn list_tools(&self) -> anyhow::Result<Vec<Value>> {
-        let res = self.request("tools/list", json!({})).await?;
-        Ok(res
-            .get("tools")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default())
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..20 {
+            let params = match cursor {
+                Some(ref c) => json!({ "cursor": c }),
+                None => json!({}),
+            };
+            let res = self.request("tools/list", params).await?;
+            if let Some(arr) = res.get("tools").and_then(|v| v.as_array()) {
+                all.extend(arr.iter().cloned());
+            }
+            let next = res
+                .get("nextCursor")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if next.is_none() || next == cursor {
+                break;
+            }
+            cursor = next;
+        }
+        Ok(all)
     }
 
     async fn call_tool(&self, tool: &str, args: Value) -> anyhow::Result<String> {
