@@ -46,7 +46,7 @@ const SLASH_HINTS: &[(&str, &str)] = &[
     ("/model", "Switch active model (/model <id>)"),
     ("/cwd", "Change workspace directory (/cwd <dir>)"),
     ("/rename", "Rename current session (/rename <title>)"),
-    ("/route", "all | origin | telegram | whatsapp | tui"),
+    ("/route", "all | origin | telegram | discord | whatsapp | tui"),
     ("/mcp", "MCP servers: list | add <name> <cmd> [args] | remove <name> | reload [name]"),
     ("/index", "Index the workspace into the codebase graph (/index [path])"),
     ("/compact", "Summarize older turns preserving cache tail"),
@@ -1535,10 +1535,13 @@ fn parse_tui_command(text: &str, current_session: &mut String) -> Option<Control
                 "all" => RouteTarget::All,
                 "origin" => RouteTarget::OriginPlusTui,
                 "tui" | "mute" => RouteTarget::TuiOnly,
-                "telegram" => RouteTarget::Channels {
+                "telegram" | "tg" => RouteTarget::Channels {
                     channels: vec![ChannelKind::Telegram, ChannelKind::Tui],
                 },
-                "whatsapp" => RouteTarget::Channels {
+                "discord" | "dc" => RouteTarget::Channels {
+                    channels: vec![ChannelKind::Discord, ChannelKind::Tui],
+                },
+                "whatsapp" | "wa" => RouteTarget::Channels {
                     channels: vec![ChannelKind::WhatsApp, ChannelKind::Tui],
                 },
                 _ => return None,
@@ -1794,6 +1797,7 @@ fn render_feed(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
                 };
                 let (pill_label, pill_bg, msg_fg) = match channel {
                     ChannelKind::Telegram => (" TG ", Color::Rgb(24, 118, 180), Color::LightCyan),
+                    ChannelKind::Discord => (" DC ", Color::Rgb(88, 101, 242), Color::LightBlue),
                     ChannelKind::WhatsApp => (" WA ", Color::Rgb(24, 138, 72), Color::LightGreen),
                     ChannelKind::Cron => (" CRON ", Color::Rgb(120, 72, 150), Color::LightMagenta),
                     ChannelKind::System | ChannelKind::Subagent => {

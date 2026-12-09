@@ -7,6 +7,7 @@ pub enum ChannelKind {
     Tui,
     Cli,
     Telegram,
+    Discord,
     WhatsApp,
     Cron,
     Subagent,
@@ -19,6 +20,7 @@ impl ChannelKind {
             Self::Tui => "tui",
             Self::Cli => "cli",
             Self::Telegram => "telegram",
+            Self::Discord => "discord",
             Self::WhatsApp => "whatsapp",
             Self::Cron => "cron",
             Self::Subagent => "subagent",
@@ -53,7 +55,7 @@ impl Default for RouteTarget {
     }
 }
 
-/// Image input attached by any channel (Telegram photo, WhatsApp media, or local CLI path).
+/// Image input attached by any channel (Telegram photo, Discord upload, WhatsApp media, or CLI path).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImageAttachment {
     /// Local file path or data URL (`data:image/...;base64,...`).

@@ -487,7 +487,7 @@ impl StateStore {
         Ok(role)
     }
 
-    /// Return the most recent user-facing originating channel for a session (Telegram, WhatsApp, TUI, CLI).
+    /// Return the most recent user-facing originating channel for a session (Telegram, Discord, WhatsApp, TUI, CLI).
     pub fn last_user_channel(&self, session_id: &str) -> anyhow::Result<Option<ChannelKind>> {
         let conn = self.conn.lock().unwrap();
         let raw = conn
@@ -504,6 +504,7 @@ impl StateStore {
             "tui" => ChannelKind::Tui,
             "cli" => ChannelKind::Cli,
             "telegram" => ChannelKind::Telegram,
+            "discord" => ChannelKind::Discord,
             "whatsapp" => ChannelKind::WhatsApp,
             "cron" => ChannelKind::Cron,
             "subagent" => ChannelKind::Subagent,
@@ -764,6 +765,7 @@ impl StateStore {
                     "tui" => ChannelKind::Tui,
                     "cli" => ChannelKind::Cli,
                     "telegram" => ChannelKind::Telegram,
+                    "discord" => ChannelKind::Discord,
                     "whatsapp" => ChannelKind::WhatsApp,
                     "cron" => ChannelKind::Cron,
                     "subagent" => ChannelKind::Subagent,
@@ -1369,6 +1371,16 @@ mod tests {
         assert_eq!(store.get_kv("tg_progress:s1:123").unwrap().as_deref(), Some("999"));
         store.delete_kv("tg_progress:s1:123").unwrap();
         assert!(store.get_kv("tg_progress:s1:123").unwrap().is_none());
+
+        store.ensure_session("s-dc", "Discord test", "/tmp", "m").unwrap();
+        store
+            .append_message("s-dc", "user", "hola discord", "", &[], None, None, &[], None, ChannelKind::Discord)
+            .unwrap();
+        assert_eq!(store.last_user_channel("s-dc").unwrap(), Some(ChannelKind::Discord));
+        assert_eq!(
+            store.get_messages("s-dc", None).unwrap().last().unwrap().source_channel,
+            ChannelKind::Discord
+        );
         let _ = std::fs::remove_file(&tmp);
     }
 }

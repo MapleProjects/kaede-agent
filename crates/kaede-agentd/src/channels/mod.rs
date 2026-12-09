@@ -1,8 +1,282 @@
+pub mod discord;
 pub mod telegram;
 pub mod telegram_markdown;
 pub mod whatsapp;
 
 use kaede_core::protocol::{ChannelKind, ControlCommand, RouteTarget, SessionMode};
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::path::Path;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Hard cap for a single inbound attachment across messaging channels.
+pub const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
+/// Files above this size are not auto-read into the prompt; the agent gets the path instead.
+pub const MAX_AUTO_READ_BYTES: u64 = 256 * 1024;
+/// Character budget for auto-read text attachments.
+pub const MAX_AUTO_READ_CHARS: usize = 20_000;
+
+pub const THINKING_VERBS: [&str; 6] = [
+    "analizando",
+    "razonando",
+    "procesando",
+    "reflexionando",
+    "calculando",
+    "sintetizando",
+];
+
+pub fn format_channel_label(channel: ChannelKind) -> &'static str {
+    match channel {
+        ChannelKind::Tui | ChannelKind::Cli => "Consola",
+        ChannelKind::Telegram => "Telegram",
+        ChannelKind::Discord => "Discord",
+        ChannelKind::WhatsApp => "WhatsApp",
+        ChannelKind::Cron => "Programado",
+        ChannelKind::Subagent => "Subagente",
+        ChannelKind::System => "Sistema",
+    }
+}
+
+pub fn short_tool_name(name: &str) -> String {
+    name.rsplit("__").next().unwrap_or(name).to_string()
+}
+
+pub fn tool_action_verb(name: &str) -> &'static str {
+    let short = short_tool_name(name);
+    match short.as_str() {
+        "bash" | "shell" | "run_command" => "Ejecutando",
+        "read_file" | "get_code_snippet" => "Leyendo",
+        "view_image" => "Inspeccionando imagen",
+        "edit_file" | "write_file" => "Editando",
+        "grep_search" | "find_files" | "search_code" | "search_graph" | "get_architecture"
+        | "trace_path" | "query_graph" => "Buscando",
+        s if s.starts_with("memory_") => "Consultando memoria",
+        "web_fetch" | "search_web" => "Consultando web",
+        "send_media" => "Enviando archivo",
+        "update_steps" => "Actualizando plan",
+        "rename_session" => "Renombrando sesión",
+        "invoke_subagent" | "parallel_tasks" => "Delegando",
+        _ => "Usando",
+    }
+}
+
+pub fn clip_inline_preview(text: &str, max_chars: usize) -> String {
+    let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for (idx, ch) in single_line.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub fn extract_tool_command_preview(name: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Some(obj) = val.as_object()
+    {
+        for key in [
+            "command",
+            "path",
+            "query",
+            "pattern",
+            "qualified_name",
+            "url",
+            "title",
+            "tool",
+            "server",
+        ] {
+            if let Some(v) = obj.get(key).and_then(|v| v.as_str()) {
+                let single: String = v.split_whitespace().collect::<Vec<_>>().join(" ");
+                let clipped: String = single.chars().take(180).collect();
+                if !clipped.is_empty() {
+                    return clipped;
+                }
+            }
+        }
+        if name == "update_steps"
+            && let Some(n) = obj.get("steps").and_then(|v| v.as_array()).map(|a| a.len())
+        {
+            return format!("{n} pasos");
+        }
+    }
+    trimmed
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(180)
+        .collect()
+}
+
+pub fn format_elapsed(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    }
+}
+
+/// Sanitize a user-supplied file name so it is safe to echo into prompts and logs.
+pub fn sanitize_file_name(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let cleaned: String = base
+        .chars()
+        .map(|c| if c.is_control() { '_' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "attachment".to_string()
+    } else {
+        trimmed.chars().take(120).collect()
+    }
+}
+
+/// Map a document MIME type to a file extension when the filename has none.
+pub fn ext_from_mime(mime: &str) -> Option<&'static str> {
+    let m = mime.split(';').next().unwrap_or(mime).trim().to_ascii_lowercase();
+    Some(match m.as_str() {
+        "application/x-bittorrent" => "torrent",
+        "application/zip" => "zip",
+        "application/x-7z-compressed" => "7z",
+        "application/x-rar-compressed" | "application/vnd.rar" => "rar",
+        "application/gzip" | "application/x-gzip" => "gz",
+        "application/x-tar" => "tar",
+        "application/pdf" => "pdf",
+        "application/json" => "json",
+        "application/xml" | "text/xml" => "xml",
+        "application/msword" => "doc",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+        "application/vnd.ms-excel" => "xls",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+        "application/vnd.ms-powerpoint" => "ppt",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx",
+        "text/plain" => "txt",
+        "text/csv" => "csv",
+        "text/markdown" => "md",
+        "text/html" => "html",
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "audio/mpeg" => "mp3",
+        "audio/ogg" => "ogg",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "audio/mp4" => "m4a",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "video/quicktime" => "mov",
+        _ => return None,
+    })
+}
+
+/// True when a MIME type is textual and safe to inline into the prompt.
+pub fn is_textual_mime(mime: &str) -> bool {
+    let m = mime.split(';').next().unwrap_or(mime).trim().to_ascii_lowercase();
+    m.starts_with("text/")
+        || matches!(
+            m.as_str(),
+            "application/json"
+                | "application/xml"
+                | "application/x-yaml"
+                | "application/yaml"
+                | "application/toml"
+                | "application/x-sh"
+                | "application/javascript"
+                | "application/x-python"
+                | "application/sql"
+        )
+}
+
+/// Read a small text attachment so the model sees the content without an extra tool call.
+pub async fn auto_read_text(path: &Path) -> Option<String> {
+    let meta = tokio::fs::metadata(path).await.ok()?;
+    if meta.len() > MAX_AUTO_READ_BYTES {
+        return None;
+    }
+    let raw = tokio::fs::read(path).await.ok()?;
+    if raw.contains(&0) {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let mut clipped: String = text.chars().take(MAX_AUTO_READ_CHARS).collect();
+    if text.chars().count() > MAX_AUTO_READ_CHARS {
+        clipped.push_str("\n[... truncated ...]");
+    }
+    Some(clipped)
+}
+
+/// Split Markdown into chunks <= `max_chars`, breaking single long lines cleanly too.
+pub fn split_markdown_strict(md: &str, max_chars: usize) -> Vec<String> {
+    let cap = max_chars.max(256);
+    let mut out = Vec::new();
+    for piece in telegram_markdown::split_markdown_chunks(md, cap) {
+        if piece.chars().count() <= cap {
+            out.push(piece);
+            continue;
+        }
+        let mut cur = String::new();
+        for ch in piece.chars() {
+            if cur.chars().count() >= cap {
+                out.push(std::mem::take(&mut cur));
+            }
+            cur.push(ch);
+        }
+        if !cur.trim().is_empty() {
+            out.push(cur);
+        }
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+pub fn load_persisted_cooldowns<K, F>(
+    store: &kaede_core::store::StateStore,
+    prefix: &str,
+    mut parse_key: F,
+) -> HashMap<K, Instant>
+where
+    K: Eq + Hash,
+    F: FnMut(&str) -> Option<K>,
+{
+    let mut map = HashMap::new();
+    let now_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(entries) = store.list_kv_prefix(prefix) {
+        for (k, v) in entries {
+            if let Some(raw_id) = k.strip_prefix(prefix)
+                && let (Some(parsed_key), Ok(until_epoch)) = (parse_key(raw_id), v.parse::<u64>())
+            {
+                if until_epoch > now_epoch {
+                    let rem = (until_epoch - now_epoch).min(3600);
+                    map.insert(parsed_key, Instant::now() + Duration::from_secs(rem));
+                } else {
+                    let _ = store.delete_kv(&k);
+                }
+            }
+        }
+    }
+    map
+}
+
+pub fn persist_cooldown(store: &kaede_core::store::StateStore, key: &str, wait_secs: u64) {
+    let now_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = store.set_kv(key, &(now_epoch + wait_secs).to_string());
+}
 
 /// Shared slash-command parser for Telegram, WhatsApp, and CLI/TUI hot session controls.
 pub fn parse_control_command(text: &str) -> Option<ControlCommand> {
@@ -54,10 +328,13 @@ pub fn parse_control_command(text: &str) -> Option<ControlCommand> {
                 "all" => RouteTarget::All,
                 "origin" | "origin_plus_tui" => RouteTarget::OriginPlusTui,
                 "tui" | "mute" => RouteTarget::TuiOnly,
-                "telegram" => RouteTarget::Channels {
+                "telegram" | "tg" => RouteTarget::Channels {
                     channels: vec![ChannelKind::Telegram, ChannelKind::Tui],
                 },
-                "whatsapp" => RouteTarget::Channels {
+                "discord" | "dc" => RouteTarget::Channels {
+                    channels: vec![ChannelKind::Discord, ChannelKind::Tui],
+                },
+                "whatsapp" | "wa" => RouteTarget::Channels {
                     channels: vec![ChannelKind::WhatsApp, ChannelKind::Tui],
                 },
                 _ => return None,

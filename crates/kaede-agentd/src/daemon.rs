@@ -1,4 +1,4 @@
-use crate::channels::{telegram, whatsapp};
+use crate::channels::{discord, telegram, whatsapp};
 use crate::ws;
 use anyhow::Context;
 use async_trait::async_trait;
@@ -363,6 +363,7 @@ impl DaemonApp {
     ) -> anyhow::Result<String> {
         let prefix = match channel {
             ChannelKind::Telegram => "tg",
+            ChannelKind::Discord => "dc",
             ChannelKind::WhatsApp => "wa",
             ChannelKind::Cli => "cli",
             _ => "s",
@@ -511,6 +512,7 @@ impl DaemonApp {
             ControlCommand::NewSession { session_id: new_id, cwd } => {
                 let prefix = match channel {
                     ChannelKind::Telegram => "tg",
+                    ChannelKind::Discord => "dc",
                     ChannelKind::WhatsApp => "wa",
                     ChannelKind::Cli => "cli",
                     _ => "s",
@@ -3019,6 +3021,23 @@ pub async fn run_daemon(cfg: AgentConfig, paths: KaedePaths) -> anyhow::Result<(
             let tg_app = Arc::clone(&app);
             tokio::spawn(async move {
                 telegram::run_telegram_adapter(tg_app, tg_token).await;
+            });
+        }
+    }
+
+    // Spawn Discord Gateway channel if enabled and configured.
+    if app.cfg.channels.discord.enabled {
+        let dc_token = app.cfg.resolve_secret(
+            &app.cfg.channels.discord.bot_token,
+            &app.cfg.channels.discord.bot_token_env,
+            &env_map,
+        );
+        if dc_token.is_empty() {
+            tracing::warn!("Discord enabled in config, but no bot token found");
+        } else {
+            let dc_app = Arc::clone(&app);
+            tokio::spawn(async move {
+                discord::run_discord_adapter(dc_app, dc_token).await;
             });
         }
     }

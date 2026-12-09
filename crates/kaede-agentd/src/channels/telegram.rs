@@ -1,7 +1,12 @@
 use crate::channels::telegram_markdown::{
     CHUNK_CHARS, ensure_closed_code_fences, split_markdown_chunks, to_telegram_html,
 };
-use crate::channels::{parse_control_command, parse_question_reply, route_includes};
+use crate::channels::{
+    MAX_ATTACHMENT_BYTES, THINKING_VERBS, auto_read_text, clip_inline_preview, ext_from_mime,
+    extract_tool_command_preview, format_channel_label, format_elapsed, is_textual_mime,
+    load_persisted_cooldowns, parse_control_command, parse_question_reply, persist_cooldown,
+    route_includes, sanitize_file_name, short_tool_name, tool_action_verb,
+};
 use crate::daemon::DaemonApp;
 use kaede_core::protocol::{
     ChannelKind, ControlCommand, ImageAttachment, MediaDelivery, PendingQuestion, RouteTarget,
@@ -31,24 +36,9 @@ fn tg_cooldown_key(chat_id: i64) -> String {
 }
 
 fn load_persisted_tg_cooldowns(store: &kaede_core::store::StateStore) {
-    let now_epoch = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    if let Ok(entries) = store.list_kv_prefix("tg_cooldown:") {
-        let mut map = TG_CHAT_COOLDOWN.lock().unwrap();
-        for (k, v) in entries {
-            if let Some(cid_str) = k.strip_prefix("tg_cooldown:")
-                && let (Ok(cid), Ok(until_epoch)) = (cid_str.parse::<i64>(), v.parse::<u64>())
-            {
-                if until_epoch > now_epoch {
-                    let rem = (until_epoch - now_epoch).min(3600);
-                    map.insert(cid, Instant::now() + Duration::from_secs(rem));
-                } else {
-                    let _ = store.delete_kv(&k);
-                }
-            }
-        }
+    let loaded = load_persisted_cooldowns(store, "tg_cooldown:", |cid| cid.parse::<i64>().ok());
+    if !loaded.is_empty() {
+        TG_CHAT_COOLDOWN.lock().unwrap().extend(loaded);
     }
 }
 
@@ -83,21 +73,8 @@ fn record_tg_rate_limit(chat_id: i64, val: &Value) -> Option<u64> {
 }
 
 fn persist_tg_rate_limit(store: &kaede_core::store::StateStore, chat_id: i64, wait_secs: u64) {
-    let now_epoch = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let _ = store.set_kv(&tg_cooldown_key(chat_id), &(now_epoch + wait_secs).to_string());
+    persist_cooldown(store, &tg_cooldown_key(chat_id), wait_secs);
 }
-
-const THINKING_VERBS: [&str; 6] = [
-    "analizando",
-    "razonando",
-    "procesando",
-    "reflexionando",
-    "calculando",
-    "sintetizando",
-];
 
 #[derive(Clone, Debug)]
 enum Activity {
@@ -107,40 +84,6 @@ enum Activity {
         started: Instant,
     },
     Writing,
-}
-
-fn short_tool_name(name: &str) -> String {
-    name.rsplit("__").next().unwrap_or(name).to_string()
-}
-
-fn tool_action_verb(name: &str) -> &'static str {
-    let short = short_tool_name(name);
-    match short.as_str() {
-        "bash" | "shell" | "run_command" => "Ejecutando",
-        "read_file" | "get_code_snippet" => "Leyendo",
-        "view_image" => "Inspeccionando imagen",
-        "edit_file" | "write_file" => "Editando",
-        "grep_search" | "find_files" | "search_code" | "search_graph" | "get_architecture"
-        | "trace_path" | "query_graph" => "Buscando",
-        s if s.starts_with("memory_") => "Consultando memoria",
-        "web_fetch" | "search_web" => "Consultando web",
-        "send_media" => "Enviando archivo",
-        "update_steps" => "Actualizando plan",
-        "rename_session" => "Renombrando sesión",
-        "invoke_subagent" | "parallel_tasks" => "Delegando",
-        _ => "Usando",
-    }
-}
-
-fn format_channel_label(channel: ChannelKind) -> &'static str {
-    match channel {
-        ChannelKind::Tui | ChannelKind::Cli => "Consola",
-        ChannelKind::Telegram => "Telegram",
-        ChannelKind::WhatsApp => "WhatsApp",
-        ChannelKind::Cron => "Programado",
-        ChannelKind::Subagent => "Subagente",
-        ChannelKind::System => "Sistema",
-    }
 }
 
 fn next_seed_draft_id() -> i64 {
@@ -154,57 +97,6 @@ fn next_seed_draft_id() -> i64 {
 fn allocate_draft_id(seq: &AtomicI64) -> i64 {
     let raw_id = seq.fetch_add(1, Ordering::Relaxed);
     ((raw_id.unsigned_abs() % (i32::MAX as u64 - 1)) as i64) + 1
-}
-
-fn extract_tool_command_preview(name: &str, raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
-        && let Some(obj) = val.as_object()
-    {
-        for key in [
-            "command",
-            "path",
-            "query",
-            "pattern",
-            "qualified_name",
-            "url",
-            "title",
-            "tool",
-            "server",
-        ] {
-            if let Some(v) = obj.get(key).and_then(|v| v.as_str()) {
-                let single: String = v.split_whitespace().collect::<Vec<_>>().join(" ");
-                let clipped: String = single.chars().take(180).collect();
-                if !clipped.is_empty() {
-                    return clipped;
-                }
-            }
-        }
-        if name == "update_steps"
-            && let Some(n) = obj.get("steps").and_then(|v| v.as_array()).map(|a| a.len())
-        {
-            return format!("{n} pasos");
-        }
-    }
-    trimmed
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(180)
-        .collect()
-}
-
-fn format_elapsed(d: Duration) -> String {
-    let secs = d.as_secs();
-    if secs < 60 {
-        format!("{secs}s")
-    } else {
-        format!("{}m{:02}s", secs / 60, secs % 60)
-    }
 }
 
 struct ActiveDraft {
@@ -1650,7 +1542,7 @@ fn format_help_html() -> String {
      • <code>/mode &lt;build|plan&gt;</code> — Alternar entre Build y Plan (solo lectura)\n\
      • <code>/model &lt;id&gt;</code> — Cambiar modelo activo\n\
      • <code>/cwd &lt;ruta&gt;</code> — Cambiar directorio de trabajo\n\
-     • <code>/route &lt;all|origin|tui|telegram|whatsapp&gt;</code> — Entrega en vivo\n\
+     • <code>/route &lt;all|origin|tui|telegram|discord|whatsapp&gt;</code> — Entrega en vivo\n\
      • <code>/btw &lt;pregunta&gt;</code> — Pregunta rápida aparte\n\
      • <code>/compact</code> — Resumir turnos antiguos\n\
      • <code>/abort</code> — Detener ejecución en curso\n\n\
@@ -1710,19 +1602,6 @@ fn format_command_reply_html(cmd: &ControlCommand, raw_reply: &str) -> String {
         ),
         _ => escape_html_text(raw_reply),
     }
-}
-
-fn clip_inline_preview(text: &str, max_chars: usize) -> String {
-    let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut out = String::new();
-    for (idx, ch) in single_line.chars().enumerate() {
-        if idx >= max_chars {
-            out.push('…');
-            break;
-        }
-        out.push(ch);
-    }
-    out
 }
 
 async fn build_resume_summary_html(app: &DaemonApp, sid: &str, switched: bool) -> String {
@@ -2612,13 +2491,6 @@ async fn send_media_file(
     Ok(())
 }
 
-/// Hard cap for a single inbound attachment (Bot API itself allows 20 MB per download).
-const MAX_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
-/// Files above this size are not auto-read into the prompt; the agent gets the path instead.
-const MAX_AUTO_READ_BYTES: u64 = 256 * 1024;
-/// Character budget for auto-read text attachments.
-const MAX_AUTO_READ_CHARS: usize = 20_000;
-
 /// Download a Telegram file into `blobs_dir`, keeping the original extension when known.
 async fn download_tg_file(
     http: &Client,
@@ -2658,95 +2530,6 @@ async fn download_tg_file(
     let out = blobs_dir.join(format!("tg-{}.{ext}", Uuid::new_v4()));
     tokio::fs::write(&out, &bytes).await?;
     Ok(out.display().to_string())
-}
-
-/// Sanitize a user-supplied file name so it is safe to echo into prompts and logs.
-fn sanitize_file_name(raw: &str) -> String {
-    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
-    let cleaned: String = base
-        .chars()
-        .map(|c| if c.is_control() { '_' } else { c })
-        .collect();
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        "attachment".to_string()
-    } else {
-        trimmed.chars().take(120).collect()
-    }
-}
-
-/// Map a Telegram document MIME type to a file extension when the name has none.
-fn ext_from_mime(mime: &str) -> Option<&'static str> {
-    let m = mime.split(';').next().unwrap_or(mime).trim().to_ascii_lowercase();
-    Some(match m.as_str() {
-        "application/x-bittorrent" => "torrent",
-        "application/zip" => "zip",
-        "application/x-7z-compressed" => "7z",
-        "application/x-rar-compressed" | "application/vnd.rar" => "rar",
-        "application/gzip" | "application/x-gzip" => "gz",
-        "application/x-tar" => "tar",
-        "application/pdf" => "pdf",
-        "application/json" => "json",
-        "application/xml" | "text/xml" => "xml",
-        "application/msword" => "doc",
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
-        "application/vnd.ms-excel" => "xls",
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
-        "application/vnd.ms-powerpoint" => "ppt",
-        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx",
-        "text/plain" => "txt",
-        "text/csv" => "csv",
-        "text/markdown" => "md",
-        "text/html" => "html",
-        "image/png" => "png",
-        "image/jpeg" => "jpg",
-        "image/webp" => "webp",
-        "image/gif" => "gif",
-        "audio/mpeg" => "mp3",
-        "audio/ogg" => "ogg",
-        "audio/wav" | "audio/x-wav" => "wav",
-        "audio/mp4" => "m4a",
-        "video/mp4" => "mp4",
-        "video/webm" => "webm",
-        "video/quicktime" => "mov",
-        _ => return None,
-    })
-}
-
-/// True when a MIME type is textual and safe to inline into the prompt.
-fn is_textual_mime(mime: &str) -> bool {
-    let m = mime.split(';').next().unwrap_or(mime).trim().to_ascii_lowercase();
-    m.starts_with("text/")
-        || matches!(
-            m.as_str(),
-            "application/json"
-                | "application/xml"
-                | "application/x-yaml"
-                | "application/yaml"
-                | "application/toml"
-                | "application/x-sh"
-                | "application/javascript"
-                | "application/x-python"
-                | "application/sql"
-        )
-}
-
-/// Read a small text attachment so the model sees the content without an extra tool call.
-async fn auto_read_text(path: &Path) -> Option<String> {
-    let meta = tokio::fs::metadata(path).await.ok()?;
-    if meta.len() > MAX_AUTO_READ_BYTES {
-        return None;
-    }
-    let raw = tokio::fs::read(path).await.ok()?;
-    if raw.contains(&0) {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&raw).to_string();
-    let mut clipped: String = text.chars().take(MAX_AUTO_READ_CHARS).collect();
-    if text.chars().count() > MAX_AUTO_READ_CHARS {
-        clipped.push_str("\n[... truncated ...]");
-    }
-    Some(clipped)
 }
 
 /// Extract every attachment kind Telegram can deliver (photo, document, audio, video, voice,

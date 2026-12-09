@@ -95,6 +95,11 @@ enum Commands {
         #[command(subcommand)]
         action: MemoryCmd,
     },
+    /// Discord bot check, intent verification, and invite URL helper
+    Discord {
+        #[command(subcommand)]
+        action: DiscordCmd,
+    },
     /// WhatsApp Multi-Device pairing helper
     Whatsapp {
         #[command(subcommand)]
@@ -161,6 +166,16 @@ enum MemoryCmd {
         dry_run: bool,
     },
     Stats,
+}
+
+#[derive(Subcommand)]
+enum DiscordCmd {
+    /// Verify bot token, Message Content Intent, owner user ID, and print invite link
+    Check {
+        /// Optional bot token override (defaults to config / DISCORD_BOT_TOKEN env)
+        #[arg(long)]
+        token: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -307,6 +322,7 @@ async fn main() -> anyhow::Result<()> {
             standalone,
         }) => cmd_ask(cfg, paths, session, continue_latest, prompt, image, standalone).await,
         Some(Commands::Memory { action }) => cmd_memory(&cfg, &paths, action).await,
+        Some(Commands::Discord { action }) => cmd_discord(&cfg, &paths, action).await,
         Some(Commands::Whatsapp { action }) => cmd_whatsapp(&cfg, &paths, action),
         Some(Commands::Doctor) => cmd_doctor(&cfg, &paths).await,
         Some(Commands::Mcp { action }) => cmd_mcp(&cfg, &paths, action).await,
@@ -528,6 +544,7 @@ async fn cmd_init(paths: &KaedePaths, force: bool) -> anyhow::Result<()> {
         let env_template = "# Kaede Agent secrets\n\
             KAEDE_LLM_API_KEY=\n\
             TELEGRAM_BOT_TOKEN=\n\
+            DISCORD_BOT_TOKEN=\n\
             KAEDE_BACKEND_API_KEY=\n";
         std::fs::write(&paths.env_file, env_template)?;
         #[cfg(unix)]
@@ -847,6 +864,50 @@ async fn cmd_memory(
     Ok(())
 }
 
+async fn cmd_discord(cfg: &AgentConfig, paths: &KaedePaths, action: DiscordCmd) -> anyhow::Result<()> {
+    match action {
+        DiscordCmd::Check { token } => {
+            let env_map = cfg.load_env_map(paths);
+            let resolved = token
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| {
+                    cfg.resolve_secret(
+                        &cfg.channels.discord.bot_token,
+                        &cfg.channels.discord.bot_token_env,
+                        &env_map,
+                    )
+                });
+            if resolved.is_empty() {
+                bail!(
+                    "Missing Discord bot token. Set DISCORD_BOT_TOKEN in {} or pass --token",
+                    paths.env_file.display()
+                );
+            }
+            let http = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(10))
+                .build()?;
+            let info = kaede_agentd::channels::discord::inspect_bot_application(&http, &resolved).await?;
+            println!("Discord Bot: {} (app_id={})", info.bot_name, info.app_id);
+            println!("Message Content Intent: {}", if info.message_content_intent { "ON" } else { "OFF (REQUIRED in Developer Portal -> Bot)" });
+            println!("Server Members Intent: {}", if info.server_members_intent { "ON" } else { "OFF (optional when using numeric allowed_users)" });
+            if let Some(cnt) = info.guild_count {
+                println!("Servers joined: {cnt}");
+            }
+            if let Some(ref oid) = info.owner_id {
+                let oname = info.owner_name.as_deref().unwrap_or(oid.as_str());
+                println!("Application owner: @{oname} (user_id={oid}) -> put [\"{oid}\"] in [channels.discord].allowed_users");
+            }
+            println!("Invite URL: {}", info.invite_url());
+            println!("Bot settings: https://discord.com/developers/applications/{}/bot", info.app_id);
+            if cfg.channels.discord.allowed_users.is_empty() {
+                println!("WARNING: [channels.discord].allowed_users is empty -> fail-closed mode rejects all Discord messages");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn cmd_whatsapp(cfg: &AgentConfig, paths: &KaedePaths, action: WhatsappCmd) -> anyhow::Result<()> {
     match action {
         WhatsappCmd::Pair => {
@@ -998,6 +1059,32 @@ async fn cmd_doctor(cfg: &AgentConfig, paths: &KaedePaths) -> anyhow::Result<()>
         cfg.channels.telegram.enabled,
         !tg_key.is_empty()
     );
+    let dc_key = cfg.resolve_secret(
+        &cfg.channels.discord.bot_token,
+        &cfg.channels.discord.bot_token_env,
+        &env_map,
+    );
+    let dc_users = cfg.channels.discord.allowed_users.len();
+    println!(
+        "Discord: enabled={}, token_present={}, allowed_users={}",
+        cfg.channels.discord.enabled,
+        !dc_key.is_empty(),
+        dc_users
+    );
+    if !dc_key.is_empty() {
+        match kaede_agentd::channels::discord::inspect_bot_application(&http, &dc_key).await {
+            Ok(info) => {
+                println!(
+                    "  bot='{}' app_id={} message_content_intent={} owner_id={}",
+                    info.bot_name,
+                    info.app_id,
+                    info.message_content_intent,
+                    info.owner_id.as_deref().unwrap_or("-")
+                );
+            }
+            Err(err) => println!("  Discord API check error: {err:#}"),
+        }
+    }
     println!(
         "WhatsApp: enabled={}, bridge_bin={}",
         cfg.channels.whatsapp.enabled, cfg.channels.whatsapp.bridge_bin

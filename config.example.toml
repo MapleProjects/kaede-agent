@@ -74,6 +74,20 @@ home_chat_id = ""
 default_session = "fresh"
 stream_edit_ms = 800
 
+[channels.discord]
+enabled = false
+bot_token_env = "DISCORD_BOT_TOKEN"
+# Fail-closed security: ONLY Discord user IDs listed here may talk to the bot.
+# Leave empty -> refuses ALL messages from everyone.
+allowed_users = []
+allowed_channels = []
+free_response_channels = []
+allow_dms = true
+require_mention_in_guilds = true
+home_channel_id = ""
+default_session = "fresh"
+stream_edit_ms = 900
+
 [channels.whatsapp]
 enabled = false
 # Path to Go whatsmeow bridge binary (kaede-wa-bridge)

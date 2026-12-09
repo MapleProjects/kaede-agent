@@ -237,6 +237,7 @@ impl Default for MemoryConfig {
 #[serde(default)]
 pub struct ChannelsConfig {
     pub telegram: TelegramConfig,
+    pub discord: DiscordConfig,
     pub whatsapp: WhatsAppConfig,
 }
 
@@ -267,6 +268,116 @@ impl Default for TelegramConfig {
             default_session: "fresh".to_string(),
             stream_edit_ms: 800,
             native_draft: false,
+        }
+    }
+}
+
+fn de_snowflake_str<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StrOrInt {
+        Str(String),
+        U64(u64),
+        I64(i64),
+    }
+    match Option::<StrOrInt>::deserialize(deserializer)? {
+        Some(StrOrInt::Str(s)) => Ok(s.trim().to_string()),
+        Some(StrOrInt::U64(n)) => Ok(n.to_string()),
+        Some(StrOrInt::I64(n)) => Ok(n.to_string()),
+        None => Ok(String::new()),
+    }
+}
+
+fn de_snowflake_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Elem {
+        Str(String),
+        U64(u64),
+        I64(i64),
+    }
+    let items = Vec::<Elem>::deserialize(deserializer)?;
+    Ok(items
+        .into_iter()
+        .map(|e| match e {
+            Elem::Str(s) => s.trim().to_string(),
+            Elem::U64(n) => n.to_string(),
+            Elem::I64(n) => n.to_string(),
+        })
+        .filter(|s| !s.is_empty())
+        .collect())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiscordConfig {
+    pub enabled: bool,
+    pub bot_token: String,
+    pub bot_token_env: String,
+    /// Numeric Discord user IDs allowed to interact (fail-closed: empty refuses everyone).
+    #[serde(deserialize_with = "de_snowflake_vec")]
+    pub allowed_users: Vec<String>,
+    /// Optional server channel IDs allowlist (still requires `allowed_users`).
+    #[serde(deserialize_with = "de_snowflake_vec")]
+    pub allowed_channels: Vec<String>,
+    /// Guild channels where `@mention` is not required.
+    #[serde(deserialize_with = "de_snowflake_vec")]
+    pub free_response_channels: Vec<String>,
+    /// Allow DMs from `allowed_users` without requiring `@mention`.
+    pub allow_dms: bool,
+    /// Require `@mention` (or reply to bot) in server channels outside `free_response_channels`.
+    pub require_mention_in_guilds: bool,
+    /// Optional Discord channel ID for proactive/cron/cross-channel delivery (`/sethome`).
+    #[serde(deserialize_with = "de_snowflake_str")]
+    pub home_channel_id: String,
+    pub default_session: String,
+    pub stream_edit_ms: u64,
+}
+
+impl DiscordConfig {
+    /// Normalize a Discord snowflake or `<@!123>` / `<#123>` / Discord channel URL into its numeric ID.
+    pub fn normalize_id(raw: &str) -> String {
+        let mut s = raw.trim();
+        if let Some(rest) = s
+            .strip_prefix("https://discord.com/channels/")
+            .or_else(|| s.strip_prefix("https://discordapp.com/channels/"))
+            .or_else(|| s.strip_prefix("https://ptb.discord.com/channels/"))
+            .or_else(|| s.strip_prefix("https://canary.discord.com/channels/"))
+        {
+            if let Some(chan) = rest.trim_end_matches('/').split('/').nth(1) {
+                s = chan;
+            }
+        }
+        if let Some(inner) = s.strip_prefix('<').and_then(|v| v.strip_suffix('>')) {
+            s = inner.trim_start_matches(['@', '!', '#']);
+        }
+        if let Some(rest) = s.strip_prefix("user:") {
+            s = rest;
+        }
+        s.trim().to_string()
+    }
+}
+
+impl Default for DiscordConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bot_token: String::new(),
+            bot_token_env: "DISCORD_BOT_TOKEN".to_string(),
+            allowed_users: Vec::new(),
+            allowed_channels: Vec::new(),
+            free_response_channels: Vec::new(),
+            allow_dms: true,
+            require_mention_in_guilds: true,
+            home_channel_id: String::new(),
+            default_session: "fresh".to_string(),
+            stream_edit_ms: 900,
         }
     }
 }
@@ -433,5 +544,27 @@ impl AgentConfig {
     /// Load `.env` map from the config directory.
     pub fn load_env_map(&self, paths: &KaedePaths) -> HashMap<String, String> {
         parse_env_file(&paths.env_file)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discord_config_parses_numeric_and_string_snowflakes() {
+        let raw = r#"
+[channels.discord]
+enabled = true
+allowed_users = [111222333444555666, "999888777666555444"]
+home_channel_id = 123456789012345678
+"#;
+        let cfg: AgentConfig = toml::from_str(raw).unwrap();
+        assert!(cfg.channels.discord.enabled);
+        assert_eq!(
+            cfg.channels.discord.allowed_users,
+            vec!["111222333444555666", "999888777666555444"]
+        );
+        assert_eq!(cfg.channels.discord.home_channel_id, "123456789012345678");
     }
 }
