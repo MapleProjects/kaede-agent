@@ -18,7 +18,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, broadcast::error::RecvError, mpsc};
 use uuid::Uuid;
 
-const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const THINKING_VERBS: [&str; 6] = [
     "analizando",
     "razonando",
@@ -33,7 +32,6 @@ enum Activity {
     Thinking,
     Tool {
         name: String,
-        command: String,
         started: Instant,
     },
     Writing,
@@ -41,24 +39,6 @@ enum Activity {
 
 fn short_tool_name(name: &str) -> String {
     name.rsplit("__").next().unwrap_or(name).to_string()
-}
-
-fn tool_emoji(name: &str) -> &'static str {
-    let short = short_tool_name(name);
-    match short.as_str() {
-        "bash" | "shell" | "run_command" => "💻",
-        "read_file" | "get_code_snippet" => "📖",
-        "edit_file" | "write_file" => "✏️",
-        "grep_search" | "find_files" | "search_code" | "search_graph" | "get_architecture"
-        | "trace_path" | "query_graph" | "list_projects" | "index_repository" => "🔍",
-        s if s.starts_with("memory_") => "🧠",
-        "web_fetch" | "search_web" => "🌐",
-        "send_media" => "📸",
-        "update_steps" => "📋",
-        "rename_session" => "🏷️",
-        "invoke_subagent" | "parallel_tasks" => "🤖",
-        _ => "⚡",
-    }
 }
 
 fn tool_action_verb(name: &str) -> &'static str {
@@ -88,18 +68,6 @@ fn format_channel_label(channel: ChannelKind) -> &'static str {
         ChannelKind::Subagent => "Subagente",
         ChannelKind::System => "Sistema",
     }
-}
-
-fn format_step_dots(steps: &[StepItem]) -> String {
-    steps
-        .iter()
-        .take(8)
-        .map(|s| match s.status {
-            StepStatus::Done | StepStatus::Skipped => '●',
-            StepStatus::InProgress => '◐',
-            StepStatus::Pending | StepStatus::Failed => '○',
-        })
-        .collect()
 }
 
 fn next_seed_draft_id() -> i64 {
@@ -172,6 +140,9 @@ struct ActiveDraft {
     last_edit: Instant,
     started: Instant,
     activity: Activity,
+    last_tool_name: Option<String>,
+    last_tool_command: Option<String>,
+    last_tool_running: bool,
     steps: Vec<StepItem>,
     recent_actions: Vec<(String, usize)>,
     tool_count: usize,
@@ -290,7 +261,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                             let _ = tx.send(TgWork::SendHtml {
                                 chat_id,
                                 html: format!(
-                                    "💬 <b>[{}]</b> <i>{}</i>",
+                                    "<b>[{}]</b> <i>{}</i>",
                                     escape_html_text(format_channel_label(channel)),
                                     escape_html_text(&preview)
                                 ),
@@ -315,6 +286,9 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                 last_edit: Instant::now() - edit_interval,
                                 started: Instant::now(),
                                 activity: Activity::Thinking,
+                                last_tool_name: None,
+                                last_tool_command: None,
+                                last_tool_running: false,
                                 steps: sess.steps,
                                 recent_actions: Vec::new(),
                                 tool_count: 0,
@@ -370,9 +344,11 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                         {
                             let mut guard = ev_drafts.lock().await;
                             if let Some(draft) = guard.get_mut(&run_id) {
+                                draft.last_tool_name = Some(name.clone());
+                                draft.last_tool_command = (!cmd.is_empty()).then_some(cmd);
+                                draft.last_tool_running = true;
                                 draft.activity = Activity::Tool {
                                     name,
-                                    command: cmd,
                                     started: Instant::now(),
                                 };
                                 draft.retry_note = None;
@@ -428,6 +404,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                 draft.recent_actions.push((label, 1));
                             }
                             draft.activity = Activity::Thinking;
+                            draft.last_tool_running = false;
                             draft.dirty = true;
                         }
                     }
@@ -1276,7 +1253,7 @@ async fn handle_telegram_slash_command(
 }
 
 fn format_help_html() -> String {
-    "📖 <b>Comandos de Kaede</b>\n\n\
+    "<b>Comandos de Kaede</b>\n\n\
      <b>Sesiones</b>\n\
      • <code>/new [id]</code> — Iniciar sesión limpia\n\
      • <code>/resume [id|n]</code> — Ver mensajes/tareas o reanudar sesión\n\
@@ -1299,26 +1276,26 @@ fn format_help_html() -> String {
 fn format_command_reply_html(cmd: &ControlCommand, raw_reply: &str) -> String {
     match cmd {
         ControlCommand::NewSession { .. } => {
-            format!("✨ <b>Nueva sesión iniciada</b>\n<code>{}</code>", escape_html_text(raw_reply))
+            format!("<b>Nueva sesión iniciada</b>\n<code>{}</code>", escape_html_text(raw_reply))
         }
         ControlCommand::Rewind { .. } => {
-            format!("↩️ <b>Turno revertido</b>\n{}", escape_html_text(raw_reply))
+            format!("<b>Turno revertido</b>\n{}", escape_html_text(raw_reply))
         }
         ControlCommand::SetModel { model } => {
-            format!("✓ Modelo cambiado a <code>{}</code>", escape_html_text(model))
+            format!("Modelo cambiado a <code>{}</code>", escape_html_text(model))
         }
         ControlCommand::SetMode { mode } => {
-            format!("✓ Modo cambiado a <code>{}</code>", escape_html_text(mode.as_str()))
+            format!("Modo cambiado a <code>{}</code>", escape_html_text(mode.as_str()))
         }
         ControlCommand::SetCwd { cwd } => {
-            format!("📂 Directorio cambiado a <code>{}</code>", escape_html_text(cwd))
+            format!("Directorio cambiado a <code>{}</code>", escape_html_text(cwd))
         }
         ControlCommand::RenameSession { title } => {
-            format!("✏️ Título actualizado: <b>{}</b>", escape_html_text(title))
+            format!("Título actualizado: <b>{}</b>", escape_html_text(title))
         }
-        ControlCommand::Abort => "⚡ <b>Detención solicitada.</b> Puedes continuar esta sesión.".to_string(),
-        ControlCommand::Compact => format!("🗜️ {}", escape_html_text(raw_reply)),
-        _ => format!("✓ {}", escape_html_text(raw_reply)),
+        ControlCommand::Abort => "<b>Detención solicitada.</b> Puedes continuar esta sesión.".to_string(),
+        ControlCommand::Compact => escape_html_text(raw_reply),
+        _ => escape_html_text(raw_reply),
     }
 }
 
@@ -1530,9 +1507,8 @@ fn resolve_target_chat(app: &DaemonApp, session_id: &str) -> Option<i64> {
     app.cfg.channels.telegram.home_chat_id
 }
 
-/// Construye el borrador animado de progreso estilo Hermes con secciones separadas en tarjetas blockquote.
+/// Construye el borrador animado de progreso sin emojis ni spinner, manteniendo el comando al final hasta el siguiente.
 fn render_preview(draft: &ActiveDraft) -> String {
-    let frame = SPINNER[draft.tick % SPINNER.len()];
     let badge = draft
         .step_badge()
         .map(|b| format!(" · {b}"))
@@ -1542,13 +1518,9 @@ fn render_preview(draft: &ActiveDraft) -> String {
     if !draft.buf.trim().is_empty() {
         let status = match &draft.activity {
             Activity::Tool { name, .. } => {
-                format!(
-                    "{frame} {} usando {}{badge} · {elapsed}",
-                    tool_emoji(name),
-                    short_tool_name(name)
-                )
+                format!("usando {}{badge} · {elapsed}", short_tool_name(name))
             }
-            _ => format!("{frame} ✍️ escribiendo{badge} · {elapsed}"),
+            _ => format!("Escribiendo{badge} · {elapsed}"),
         };
         let body = tail_chars(&draft.buf, 3300);
         let body = ensure_closed_code_fences(&body);
@@ -1557,24 +1529,13 @@ fn render_preview(draft: &ActiveDraft) -> String {
     }
 
     let mut html = match &draft.activity {
-        Activity::Tool {
-            name,
-            command,
-            started,
-        } => {
-            let emoji = tool_emoji(name);
+        Activity::Tool { name, .. } => {
             let verb = tool_action_verb(name);
             let short = short_tool_name(name);
-            let cmd_sec = format_elapsed(started.elapsed());
-            let mut s = format!(
-                "{frame} {emoji} <b>{verb}</b> <code>{}</code> · {cmd_sec} <i>({elapsed})</i>",
+            format!(
+                "<b>{verb}</b> <code>{}</code>{badge} · <i>{elapsed}</i>",
                 escape_html_text(&short)
-            );
-            let preview = clip_inline_preview(command, 88);
-            if !preview.is_empty() {
-                let _ = write!(s, "\n<blockquote><code>{}</code></blockquote>", escape_html_text(&preview));
-            }
-            s
+            )
         }
         Activity::Thinking => {
             let raw_verb = THINKING_VERBS[(draft.tick / 2) % THINKING_VERBS.len()];
@@ -1583,15 +1544,15 @@ fn render_preview(draft: &ActiveDraft) -> String {
                 Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
                 None => "Analizando".to_string(),
             };
-            format!("{frame} 🧠 <b>{title}</b>{badge} · <i>{elapsed}</i>")
+            format!("<b>{title}</b>{badge} · <i>{elapsed}</i>")
         }
-        Activity::Writing => format!("{frame} ✍️ <b>Redactando</b>{badge} · <i>{elapsed}</i>"),
+        Activity::Writing => format!("<b>Redactando</b>{badge} · <i>{elapsed}</i>"),
     };
 
     if let Some(ref note) = draft.retry_note {
         let _ = write!(
             html,
-            "\n\n⚠️ <b>Reconexión</b>\n<blockquote><i>{}</i></blockquote>",
+            "\n\n<b>Reconexión</b>\n<blockquote><i>{}</i></blockquote>",
             escape_html_text(&clip_inline_preview(note, 160))
         );
     }
@@ -1604,7 +1565,6 @@ fn render_preview(draft: &ActiveDraft) -> String {
             .filter(|st| matches!(st.status, StepStatus::Done | StepStatus::Skipped))
             .count();
         let pct = (done * 100) / total.max(1);
-        let dots = format_step_dots(&draft.steps);
         let active_title = draft
             .steps
             .iter()
@@ -1617,11 +1577,11 @@ fn render_preview(draft: &ActiveDraft) -> String {
         let meta = if remaining == 0 {
             "Etapas completadas".to_string()
         } else {
-            format!("✓ {done} listas · ○ {remaining} pendientes")
+            format!("{done} completadas · {remaining} pendientes")
         };
         let _ = write!(
             html,
-            "\n\n🎯 <b>Plan · {done}/{total}</b> <code>{dots}</code> ({pct}%)\n<blockquote><b>{}</b>\n<i>{meta}</i></blockquote>",
+            "\n\n<b>Plan · {done}/{total} ({pct}%)</b>\n<blockquote><b>{}</b>\n<i>{meta}</i></blockquote>",
             escape_html_text(&active_title)
         );
     }
@@ -1637,9 +1597,35 @@ fn render_preview(draft: &ActiveDraft) -> String {
             .collect();
         let _ = write!(
             html,
-            "\n\n📊 <b>Actividad</b> · <i>{} llamadas</i>\n<blockquote>{}</blockquote>",
+            "\n\n<b>Actividad · {} llamadas</b>\n<blockquote>{}</blockquote>",
             draft.tool_count,
             escape_html_text(&recent.join(" · "))
+        );
+    }
+
+    if let Some(ref tool_name) = draft.last_tool_name {
+        let short = short_tool_name(tool_name);
+        let timing = match &draft.activity {
+            Activity::Tool { started, .. } if draft.last_tool_running => {
+                format!(" ({})", format_elapsed(started.elapsed()))
+            }
+            _ => String::new(),
+        };
+        let label = if draft.last_tool_running {
+            format!("En ejecución · <code>{}</code>{timing}", escape_html_text(&short))
+        } else {
+            format!("Último comando · <code>{}</code>", escape_html_text(&short))
+        };
+        let body = draft
+            .last_tool_command
+            .as_deref()
+            .map(|c| clip_inline_preview(c, 88))
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| short.clone());
+        let _ = write!(
+            html,
+            "\n\n<b>{label}</b>\n<blockquote><code>{}</code></blockquote>",
+            escape_html_text(&body)
         );
     }
 
@@ -1648,11 +1634,11 @@ fn render_preview(draft: &ActiveDraft) -> String {
 
 fn format_error_card_html(draft: Option<&ActiveDraft>, error: &str) -> String {
     let err_preview = clip_inline_preview(error, 380);
-    let mut header = "⚠️ <b>Error de proveedor</b>".to_string();
+    let mut header = "<b>Error de proveedor</b>".to_string();
     let mut footer = "<i>Envía <code>continúa</code> para reanudar.</i>".to_string();
     if let Some(d) = draft {
         let elapsed = format_elapsed(d.started.elapsed());
-        header = format!("⚠️ <b>Error de proveedor</b> · <i>{elapsed}</i>");
+        header = format!("<b>Error de proveedor</b> · <i>{elapsed}</i>");
         if d.tool_count > 0 {
             footer = format!(
                 "<i>Progreso previo: {} acciones. Envía <code>continúa</code> para retomar.</i>",
@@ -2093,6 +2079,10 @@ mod tests {
     use super::*;
 
     fn draft(buf: &str, activity: Activity) -> ActiveDraft {
+        let (last_tool_name, last_tool_running) = match &activity {
+            Activity::Tool { name, .. } => (Some(name.clone()), true),
+            _ => (None, false),
+        };
         ActiveDraft {
             session_id: "tg-test".to_string(),
             chat_id: 1,
@@ -2104,6 +2094,9 @@ mod tests {
             last_edit: Instant::now(),
             started: Instant::now(),
             activity,
+            last_tool_name,
+            last_tool_command: None,
+            last_tool_running,
             steps: Vec::new(),
             recent_actions: Vec::new(),
             tool_count: 0,
@@ -2128,17 +2121,17 @@ mod tests {
     fn preview_shows_status_and_body() {
         let d = draft("**hola**", Activity::Writing);
         let out = render_preview(&d);
-        assert!(out.starts_with("<i>⠋ ✍️ escribiendo · 0s</i>"), "got: {out}");
+        assert!(out.starts_with("<i>Escribiendo · 0s</i>"), "got: {out}");
         assert!(out.contains("<b>hola</b>"), "got: {out}");
     }
 
     #[test]
-    fn preview_uses_hermes_cards_without_pre_shell() {
+    fn preview_places_sticky_command_below_activity_without_emojis_or_spinner() {
         let mut d = draft("", Activity::Tool {
             name: "bash".into(),
-            command: "git status -s\nline2".into(),
             started: Instant::now(),
         });
+        d.last_tool_command = Some("git status -s\nline2".into());
         d.steps = vec![
             StepItem {
                 title: "Paso uno".into(),
@@ -2152,22 +2145,26 @@ mod tests {
         d.recent_actions.push(("✓ bash".into(), 3));
         d.tool_count = 3;
         let out = render_preview(&d);
-        assert!(!out.contains("<pre>"), "no giant pre box expected: {out}");
-        assert!(out.contains("💻 <b>Ejecutando</b> <code>bash</code>"), "got: {out}");
+        assert!(!out.contains("<pre>"), "no pre box expected: {out}");
+        assert!(!out.contains("⠋"), "no spinner expected: {out}");
+        assert!(!out.contains("💻"), "no emoji expected: {out}");
+        assert!(!out.contains("●"), "no progress circle expected: {out}");
+        let idx_plan = out.find("<b>Plan · 1/2 (50%)</b>").expect("plan section");
+        let idx_act = out.find("<b>Actividad · 3 llamadas</b>").expect("activity section");
+        let idx_cmd = out.find("<b>En ejecución · <code>bash</code>").expect("command section");
+        assert!(idx_plan < idx_act && idx_act < idx_cmd, "wrong section order: {out}");
         assert!(out.contains("<blockquote><code>git status -s line2</code></blockquote>"), "got: {out}");
-        assert!(out.contains("🎯 <b>Plan · 1/2</b> <code>●◐</code> (50%)"), "got: {out}");
-        assert!(out.contains("<blockquote><b>Auditar código</b>"), "got: {out}");
-        assert!(out.contains("📊 <b>Actividad</b>"), "got: {out}");
-        assert!(!out.contains("Paso uno"), "completed step titles omitted for clarity: {out}");
+
+        // Transition to Thinking: command remains smoothly visible until next tool arrives.
+        d.activity = Activity::Thinking;
+        d.last_tool_running = false;
+        let out_thinking = render_preview(&d);
+        assert!(out_thinking.contains("<b>Último comando · <code>bash</code></b>"), "got: {out_thinking}");
+        assert!(out_thinking.contains("git status -s line2"), "sticky command disappeared: {out_thinking}");
     }
 
     #[test]
-    fn tool_emoji_and_channel_labels_match_hermes_style() {
-        assert_eq!(tool_emoji("bash"), "💻");
-        assert_eq!(tool_emoji("read_file"), "📖");
-        assert_eq!(tool_emoji("mcp__codebase_memory__search_graph"), "🔍");
-        assert_eq!(tool_emoji("memory_recall"), "🧠");
-        assert_eq!(tool_emoji("send_media"), "📸");
+    fn channel_labels_map_to_clean_spanish() {
         assert_eq!(format_channel_label(ChannelKind::Tui), "Consola");
         assert_eq!(format_channel_label(ChannelKind::WhatsApp), "WhatsApp");
     }
@@ -2177,7 +2174,8 @@ mod tests {
         let mut d = draft("", Activity::Thinking);
         d.tool_count = 5;
         let card = format_error_card_html(Some(&d), "503 Service Unavailable");
-        assert!(card.contains("Error de proveedor"), "got: {card}");
+        assert!(card.contains("<b>Error de proveedor</b>"), "got: {card}");
+        assert!(!card.contains("⚠️"), "no warning emoji expected: {card}");
         assert!(card.contains("<blockquote><code>503 Service Unavailable</code></blockquote>"));
         assert!(card.contains("5 acciones"));
     }
@@ -2199,10 +2197,10 @@ mod tests {
     }
 
     #[test]
-    fn spinner_advances_with_tick() {
-        let mut d = draft("x", Activity::Writing);
+    fn thinking_verb_advances_with_tick() {
+        let mut d = draft("", Activity::Thinking);
         let a = render_preview(&d);
-        d.tick = 1;
+        d.tick = 2;
         let b = render_preview(&d);
         assert_ne!(a, b);
     }
