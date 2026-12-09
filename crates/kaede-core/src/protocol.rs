@@ -273,12 +273,13 @@ pub struct StoredMessage {
     pub created_at: String,
 }
 
-/// Hot control commands accepted from any channel (`/session`, `/route`, `/cwd`, etc.).
+/// Hot control commands accepted from any channel (`/resume`, `/route`, `/cwd`, etc.).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ControlCommand {
     SwitchSession { session_id: String },
     NewSession { session_id: Option<String>, cwd: Option<String> },
+    Rewind { turns: usize },
     SetRoute { route: RouteTarget },
     SetCwd { cwd: String },
     SetModel { model: String },
@@ -320,6 +321,15 @@ pub enum ClientFrame {
         channel: ChannelKind,
         #[serde(default)]
         cwd: Option<String>,
+    },
+    Btw {
+        session_id: String,
+        prompt: String,
+    },
+    KillTask {
+        session_id: String,
+        kind: String,
+        id: String,
     },
     Command {
         session_id: String,
@@ -437,6 +447,11 @@ pub enum ServerEvent {
         steps: Vec<StepItem>,
         subagents: Vec<SubagentInfo>,
         background_tasks: Vec<BackgroundTaskInfo>,
+    },
+    BtwReply {
+        session_id: String,
+        question: String,
+        answer: String,
     },
     Notice {
         session_id: String,

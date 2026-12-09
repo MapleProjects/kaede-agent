@@ -313,6 +313,45 @@ async fn handle_client_frame(
                 }
             }
         }
+        ClientFrame::Btw { session_id, prompt } => {
+            let run_app = Arc::clone(app);
+            let err_tx = out_tx.clone();
+            tokio::spawn(async move {
+                if let Err(err) = run_app.run_btw(&session_id, &prompt).await {
+                    let _ = err_tx.send(ServerEvent::Error {
+                        session_id,
+                        message: format!("{err:#}"),
+                    });
+                }
+            });
+        }
+        ClientFrame::KillTask {
+            session_id,
+            kind,
+            id,
+        } => {
+            let res = if kind == "subagent" {
+                use kaede_tools::AgentCallbacks;
+                app.manage_subagents(&session_id, "kill", vec![id]).await
+            } else {
+                app.kill_background_job(&session_id, &id).await
+            };
+            match res {
+                Ok(msg) => {
+                    let _ = out_tx.send(ServerEvent::Notice {
+                        session_id,
+                        level: "info".into(),
+                        message: msg,
+                    });
+                }
+                Err(err) => {
+                    let _ = out_tx.send(ServerEvent::Error {
+                        session_id,
+                        message: format!("{err:#}"),
+                    });
+                }
+            }
+        }
         ClientFrame::AnswerQuestion {
             session_id,
             question_id,
@@ -432,6 +471,7 @@ fn event_matches_session(event: &ServerEvent, session_id: &str) -> bool {
         | ServerEvent::QuestionPrompt { session_id: s, .. }
         | ServerEvent::QuestionResolved { session_id: s, .. }
         | ServerEvent::TasksReport { session_id: s, .. }
+        | ServerEvent::BtwReply { session_id: s, .. }
         | ServerEvent::Notice { session_id: s, .. }
         | ServerEvent::Error { session_id: s, .. } => s == session_id,
         ServerEvent::SessionUpdated { session } => session.id == session_id,

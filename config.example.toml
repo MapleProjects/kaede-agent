@@ -87,8 +87,9 @@ default_session = "fresh"
 shell_timeout_secs = 300
 obscura_bin = "obscura"
 
-# Optional external MCP servers (stdio JSON-RPC 2.0)
-# Set deferred = true for heavy schemas so they load on demand via tool_search/tool_call
+# Global external MCP servers (stdio JSON-RPC 2.0, shared across CLI, Telegram, and WhatsApp)
+# Note: Kaede Memory lives natively inside `[memory]` (`kaede-memory`) — never configure a memory MCP here.
+# Set deferred = true for heavy schemas so they load on demand via `tool_search` / `tool_call_mcp`.
 # [mcp.servers.codebase-memory-mcp]
 # command = "codebase-memory-mcp"
 # args = ["serve"]
@@ -97,6 +98,12 @@ obscura_bin = "obscura"
 #
 # [mcp.servers.chrome-devtools-mcp]
 # command = "npx"
-# args = ["-y", "chrome-devtools-mcp@latest", "--browserUrl", "http://127.0.0.1:9222"]
+# args = ["-y", "chrome-devtools-mcp@latest", "--browserUrl", "http://127.0.0.1:9222", "--allow-unrestricted-paths", "--no-usage-statistics"]
+# deferred = true
+# timeout_secs = 120
+#
+# [mcp.servers.kaede-android]
+# command = "kaede-android-tools"
+# args = []
 # deferred = true
 # timeout_secs = 120

@@ -19,10 +19,10 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Wrap};
-use std::io;
+use std::io::{self, Write as _};
 use std::path::Path;
-use std::process::Stdio;
-use std::time::Duration;
+use std::process::{Command as StdCommand, Stdio};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
@@ -31,19 +31,26 @@ use tokio_tungstenite::{connect_async, tungstenite::Message as WsMsg};
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 const SLASH_HINTS: &[(&str, &str)] = &[
-    ("/new", "Start a brand-new clean session"),
-    ("/sessions", "Open interactive session picker (Ctrl+S)"),
-    ("/session <id>", "Switch to and share an existing session"),
-    ("/mode plan|build", "Switch between read-only Plan and Build mode (Tab)"),
-    ("/tasks", "Refresh active checklist, subagents, and background jobs"),
-    ("/route <target>", "all | origin | telegram | whatsapp | tui"),
-    ("/cwd <dir>", "Change active workspace directory"),
-    ("/model <id>", "Hot-switch LLM model"),
-    ("/rename <title>", "Rename current session"),
-    ("/compact", "Summarize older turns while keeping cache tail"),
-    ("/abort", "Stop current generation immediately (Ctrl+X)"),
-    ("/help", "Show keybindings and slash commands"),
-    ("/quit", "Exit terminal UI (daemon stays running)"),
+    ("/resume", "View session messages & tasks or resume another (/resume <id>)"),
+    ("/new", "Start a fresh clean session (/clear)"),
+    ("/clear", "Reset conversation view into a clean session"),
+    ("/rewind", "Roll back the last N turns (/rewind [n])"),
+    ("/plan", "Switch to Plan mode or submit a planning task"),
+    ("/mode", "Toggle execution mode (build | plan)"),
+    ("/diff", "Open interactive workspace git diff viewer"),
+    ("/tasks", "Open Task & Subagent Manager overlay"),
+    ("/agents", "Inspect active and waiting subagents"),
+    ("/context", "Show context window and prefix-cache telemetry"),
+    ("/btw", "Ask a quick side question without mutating session"),
+    ("/copy", "Copy the latest Kaede response to clipboard"),
+    ("/model", "Switch active model (/model <id>)"),
+    ("/cwd", "Change workspace directory (/cwd <dir>)"),
+    ("/rename", "Rename current session (/rename <title>)"),
+    ("/route", "all | origin | telegram | whatsapp | tui"),
+    ("/compact", "Summarize older turns preserving cache tail"),
+    ("/abort", "Stop current generation immediately (Esc / Ctrl+X)"),
+    ("/help", "Show all commands and keybindings"),
+    ("/exit", "Exit terminal UI (/quit)"),
 ];
 
 /// How `kaede` CLI launches its initial session.
@@ -53,8 +60,19 @@ pub enum TuiStartup {
     Fresh,
     /// Attach to the most recently updated non-empty session (`kaede -c`).
     Latest,
-    /// Attach explicitly to a named session (`kaede attach <id>` / `-s <id>`).
+    /// Attach explicitly to a named session (`kaede -r <id>` / `kaede attach <id>`).
     Attach(String),
+}
+
+/// Startup overrides passed from Agy-compatible CLI flags (`-i`, `--mode`, `--model`).
+#[derive(Debug, Clone)]
+pub struct TuiOptions {
+    pub startup: TuiStartup,
+    pub ws_url: Option<String>,
+    pub autostart: bool,
+    pub initial_prompt: Option<String>,
+    pub initial_mode: Option<SessionMode>,
+    pub initial_model: Option<String>,
 }
 
 enum EntryKind {
@@ -64,6 +82,7 @@ enum EntryKind {
     ToolResult { name: String, ok: bool, diff: Option<String> },
     Reasoning,
     Assistant,
+    Btw { question: String },
     Notice { level: String },
     Usage,
 }
@@ -75,7 +94,32 @@ struct UiEntry {
 
 struct SessionPickerState {
     sessions: Vec<SessionSummary>,
+    filter: String,
     selected: usize,
+}
+
+impl SessionPickerState {
+    fn filtered(&self) -> Vec<&SessionSummary> {
+        let q = self.filter.trim().to_lowercase();
+        self.sessions
+            .iter()
+            .filter(|s| {
+                q.is_empty()
+                    || s.id.to_lowercase().contains(&q)
+                    || s.title.to_lowercase().contains(&q)
+                    || s.cwd.to_lowercase().contains(&q)
+            })
+            .collect()
+    }
+}
+
+struct DiffModalState {
+    diff_text: String,
+    scroll: u16,
+}
+
+struct TasksModalState {
+    cursor: usize,
 }
 
 struct QuestionModalState {
@@ -101,8 +145,16 @@ struct TuiState {
     subagents: Vec<SubagentInfo>,
     background_tasks: Vec<BackgroundTaskInfo>,
     input: String,
+    cursor: usize,
+    slash_idx: usize,
+    history: Vec<String>,
+    history_idx: Option<usize>,
     scroll_from_bottom: u16,
+    last_ctrl_c: Option<Instant>,
+    last_esc: Option<Instant>,
     picker: Option<SessionPickerState>,
+    diff_modal: Option<DiffModalState>,
+    tasks_modal: Option<TasksModalState>,
     question_modal: Option<QuestionModalState>,
 }
 
@@ -122,10 +174,78 @@ impl TuiState {
             subagents: Vec::new(),
             background_tasks: Vec::new(),
             input: String::new(),
+            cursor: 0,
+            slash_idx: 0,
+            history: Vec::new(),
+            history_idx: None,
             scroll_from_bottom: 0,
+            last_ctrl_c: None,
+            last_esc: None,
             picker: None,
+            diff_modal: None,
+            tasks_modal: None,
             question_modal: None,
         }
+    }
+
+    fn insert_char(&mut self, c: char) {
+        let byte_idx = char_to_byte_idx(&self.input, self.cursor);
+        self.input.insert(byte_idx, c);
+        self.cursor += 1;
+        self.slash_idx = 0;
+    }
+
+    fn backspace_char(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let prev = self.cursor - 1;
+        let start = char_to_byte_idx(&self.input, prev);
+        let end = char_to_byte_idx(&self.input, self.cursor);
+        self.input.replace_range(start..end, "");
+        self.cursor = prev;
+        self.slash_idx = 0;
+    }
+
+    fn delete_char_at_cursor(&mut self) {
+        let len_chars = self.input.chars().count();
+        if self.cursor >= len_chars {
+            return;
+        }
+        let start = char_to_byte_idx(&self.input, self.cursor);
+        let end = char_to_byte_idx(&self.input, self.cursor + 1);
+        self.input.replace_range(start..end, "");
+    }
+
+    fn delete_prev_word(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let chars: Vec<char> = self.input.chars().collect();
+        let mut p = self.cursor;
+        while p > 0 && chars[p - 1].is_whitespace() {
+            p -= 1;
+        }
+        while p > 0 && !chars[p - 1].is_whitespace() {
+            p -= 1;
+        }
+        let start = char_to_byte_idx(&self.input, p);
+        let end = char_to_byte_idx(&self.input, self.cursor);
+        self.input.replace_range(start..end, "");
+        self.cursor = p;
+    }
+
+    fn set_input(&mut self, val: String) {
+        self.cursor = val.chars().count();
+        self.input = val;
+        self.slash_idx = 0;
+    }
+
+    fn clear_input(&mut self) {
+        self.input.clear();
+        self.cursor = 0;
+        self.slash_idx = 0;
+        self.history_idx = None;
     }
 
     fn push(&mut self, kind: EntryKind, body: impl Into<String>) {
@@ -137,6 +257,13 @@ impl TuiState {
             let drain = self.entries.len() - 600;
             self.entries.drain(..drain);
         }
+    }
+
+    fn last_assistant_text(&self) -> Option<&str> {
+        self.entries.iter().rev().find_map(|e| match e.kind {
+            EntryKind::Assistant => Some(e.body.as_str()),
+            _ => None,
+        })
     }
 
     fn apply_event(&mut self, ev: ServerEvent, current_session: &mut String, open_picker: &mut bool) {
@@ -244,7 +371,16 @@ impl TuiState {
                     self.steps = steps;
                     self.subagents = subagents;
                     self.background_tasks = background_tasks;
-                    self.show_tasks_panel = true;
+                    self.tasks_modal = Some(TasksModalState { cursor: 0 });
+                }
+            }
+            ServerEvent::BtwReply {
+                session_id,
+                question,
+                answer,
+            } => {
+                if session_id == *current_session {
+                    self.push(EntryKind::Btw { question }, answer);
                 }
             }
             ServerEvent::QuestionPrompt {
@@ -267,10 +403,7 @@ impl TuiState {
                 self.active_tool = None;
                 self.live_reasoning.clear();
                 self.live_text.clear();
-                self.push(
-                    EntryKind::User { channel, images: 0 },
-                    user_text,
-                );
+                self.push(EntryKind::User { channel, images: 0 }, user_text);
             }
             ServerEvent::MemoryPreflight {
                 top_score,
@@ -294,10 +427,7 @@ impl TuiState {
             }
             ServerEvent::ToolStart { name, preview, .. } => {
                 self.active_tool = Some(name.clone());
-                self.push(
-                    EntryKind::ToolStart { name },
-                    preview.replace('\n', " "),
-                );
+                self.push(EntryKind::ToolStart { name }, preview.replace('\n', " "));
             }
             ServerEvent::ToolResult {
                 name,
@@ -325,7 +455,7 @@ impl TuiState {
                 } else if !r.trim().is_empty() {
                     self.push(
                         EntryKind::Reasoning,
-                        format!("{} chars (press Ctrl+R to toggle reasoning view)", r.len()),
+                        format!("{} chars (Ctrl+O to inspect reasoning)", r.len()),
                     );
                 }
                 if !final_text.trim().is_empty() {
@@ -363,7 +493,11 @@ impl TuiState {
                         .iter()
                         .position(|s| s.id == *current_session)
                         .unwrap_or(0);
-                    self.picker = Some(SessionPickerState { sessions, selected });
+                    self.picker = Some(SessionPickerState {
+                        sessions,
+                        filter: String::new(),
+                        selected,
+                    });
                 } else {
                     let lines: Vec<String> = sessions
                         .into_iter()
@@ -427,7 +561,7 @@ pub async fn connect_or_autostart(
     }
 
     let exe = std::env::current_exe().context("cannot resolve current kaede binary")?;
-    std::process::Command::new(exe)
+    StdCommand::new(exe)
         .arg("daemon")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -444,25 +578,19 @@ pub async fn connect_or_autostart(
     bail!("timed out waiting for kaede daemon socket at {}", sock.display())
 }
 
-pub async fn run_tui(
-    cfg: &AgentConfig,
-    paths: &KaedePaths,
-    startup: TuiStartup,
-    ws_url: Option<String>,
-    autostart: bool,
-) -> anyhow::Result<()> {
+pub async fn run_tui(cfg: &AgentConfig, paths: &KaedePaths, opts: TuiOptions) -> anyhow::Result<()> {
     let (tx_out, mut rx_out) = mpsc::unbounded_channel::<ClientFrame>();
     let (tx_in, mut rx_in) = mpsc::unbounded_channel::<ServerEvent>();
     let cwd = std::env::current_dir()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| ".".to_string());
 
-    let (init_frame, initial_session) = match startup {
+    let (init_frame, initial_session) = match opts.startup {
         TuiStartup::Fresh => (
             ClientFrame::CreateSession {
                 title: None,
                 cwd: Some(cwd.clone()),
-                model: None,
+                model: opts.initial_model.clone(),
                 channel: Some(ChannelKind::Tui),
             },
             String::new(),
@@ -481,7 +609,7 @@ pub async fn run_tui(
         ),
     };
 
-    if let Some(url) = ws_url {
+    if let Some(url) = opts.ws_url {
         let env_map = cfg.load_env_map(paths);
         let token = cfg.resolve_secret(&cfg.daemon.auth_token, &cfg.daemon.auth_token_env, &env_map);
         let (ws_stream, _) = connect_async(&url)
@@ -512,7 +640,7 @@ pub async fn run_tui(
             }
         });
     } else {
-        let stream = connect_or_autostart(cfg, paths, autostart).await?;
+        let stream = connect_or_autostart(cfg, paths, opts.autostart).await?;
         let (reader, mut writer) = stream.into_split();
         let sub = serde_json::to_string(&init_frame)?;
         writer.write_all(format!("{sub}\n").as_bytes()).await?;
@@ -543,7 +671,17 @@ pub async fn run_tui(
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let res = tui_loop(&mut terminal, &tx_out, &mut rx_in, initial_session, cwd).await;
+    let res = tui_loop(
+        &mut terminal,
+        &tx_out,
+        &mut rx_in,
+        initial_session,
+        cwd,
+        opts.initial_prompt,
+        opts.initial_mode,
+        opts.initial_model,
+    )
+    .await;
 
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
@@ -551,12 +689,16 @@ pub async fn run_tui(
     res
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn tui_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     tx_out: &mpsc::UnboundedSender<ClientFrame>,
     rx_in: &mut mpsc::UnboundedReceiver<ServerEvent>,
     mut current_session: String,
     cwd: String,
+    mut pending_initial_prompt: Option<String>,
+    mut pending_mode: Option<SessionMode>,
+    mut pending_model: Option<String>,
 ) -> anyhow::Result<()> {
     let mut state = TuiState::new();
     let mut term_events = EventStream::new();
@@ -578,6 +720,32 @@ async fn tui_loop(
             }
             Some(ev) = rx_in.recv() => {
                 state.apply_event(ev, &mut current_session, &mut open_picker_next);
+                if !current_session.is_empty() {
+                    if let Some(m) = pending_mode.take() {
+                        let _ = tx_out.send(ClientFrame::Command {
+                            session_id: current_session.clone(),
+                            command: ControlCommand::SetMode { mode: m },
+                            channel: ChannelKind::Tui,
+                        });
+                    }
+                    if let Some(mdl) = pending_model.take() {
+                        let _ = tx_out.send(ClientFrame::Command {
+                            session_id: current_session.clone(),
+                            command: ControlCommand::SetModel { model: mdl },
+                            channel: ChannelKind::Tui,
+                        });
+                    }
+                    if let Some(p) = pending_initial_prompt.take() {
+                        let (clean, images) = extract_at_images(&p, Path::new(&cwd));
+                        let _ = tx_out.send(ClientFrame::SendMessage {
+                            session_id: current_session.clone(),
+                            text: clean,
+                            images,
+                            channel: ChannelKind::Tui,
+                            cwd: Some(cwd.clone()),
+                        });
+                    }
+                }
             }
             maybe_term = term_events.next() => {
                 let Some(Ok(term_ev)) = maybe_term else {
@@ -588,31 +756,48 @@ async fn tui_loop(
                         continue;
                     }
 
-                    // 1. Global quit shortcut
+                    // Global Ctrl+C: interrupt active generation or double-press to exit.
                     if (key.code, key.modifiers) == (KeyCode::Char('c'), KeyModifiers::CONTROL) {
-                        break;
+                        if state.running {
+                            let _ = tx_out.send(ClientFrame::Command {
+                                session_id: current_session.clone(),
+                                command: ControlCommand::Abort,
+                                channel: ChannelKind::Tui,
+                            });
+                            state.last_ctrl_c = Some(Instant::now());
+                            continue;
+                        }
+                        if state
+                            .last_ctrl_c
+                            .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+                        {
+                            break;
+                        }
+                        state.last_ctrl_c = Some(Instant::now());
+                        state.push(
+                            EntryKind::Notice {
+                                level: "info".into(),
+                            },
+                            "Press Ctrl+C again to exit (or Ctrl+D / /exit).",
+                        );
+                        continue;
                     }
 
-                    // 2. Question Modal key handling
+                    // Question modal takes highest priority.
                     if let Some(ref mut qm) = state.question_modal {
                         let cur_opts_len = qm.question.questions[qm.q_idx].options.len();
                         let multi = qm.question.questions[qm.q_idx].is_multi_select;
                         if qm.custom_mode {
                             match key.code {
-                                KeyCode::Esc | KeyCode::Tab => {
-                                    qm.custom_mode = false;
-                                }
+                                KeyCode::Esc | KeyCode::Tab => qm.custom_mode = false,
                                 KeyCode::Backspace => {
                                     qm.custom_text.pop();
                                 }
                                 KeyCode::Enter => {
                                     let qid = qm.question.id.clone();
                                     let answers = qm.selected.clone();
-                                    let custom = if qm.custom_text.trim().is_empty() {
-                                        None
-                                    } else {
-                                        Some(qm.custom_text.clone())
-                                    };
+                                    let custom = (!qm.custom_text.trim().is_empty())
+                                        .then(|| qm.custom_text.clone());
                                     state.question_modal = None;
                                     let _ = tx_out.send(ClientFrame::AnswerQuestion {
                                         session_id: current_session.clone(),
@@ -627,9 +812,7 @@ async fn tui_loop(
                             continue;
                         }
                         match key.code {
-                            KeyCode::Up => {
-                                qm.cursor = qm.cursor.saturating_sub(1);
-                            }
+                            KeyCode::Up => qm.cursor = qm.cursor.saturating_sub(1),
                             KeyCode::Down => {
                                 if qm.cursor + 1 < cur_opts_len {
                                     qm.cursor += 1;
@@ -663,9 +846,7 @@ async fn tui_loop(
                                     }
                                 }
                             }
-                            KeyCode::Tab => {
-                                qm.custom_mode = true;
-                            }
+                            KeyCode::Tab => qm.custom_mode = true,
                             KeyCode::Enter => {
                                 if qm.selected[qm.q_idx].is_empty() && cur_opts_len > 0 {
                                     qm.selected[qm.q_idx] = vec![qm.cursor];
@@ -690,21 +871,73 @@ async fn tui_loop(
                         continue;
                     }
 
-                    // 3. Session Picker Modal handling
-                    if let Some(ref mut picker) = state.picker {
+                    // Diff modal handling
+                    if let Some(ref mut dm) = state.diff_modal {
                         match key.code {
-                            KeyCode::Esc => {
-                                state.picker = None;
-                            }
-                            KeyCode::Up => {
-                                picker.selected = picker.selected.saturating_sub(1);
-                            }
+                            KeyCode::Esc | KeyCode::Char('q') => state.diff_modal = None,
+                            KeyCode::Up => dm.scroll = dm.scroll.saturating_sub(2),
+                            KeyCode::Down => dm.scroll = dm.scroll.saturating_add(2),
+                            KeyCode::PageUp => dm.scroll = dm.scroll.saturating_sub(15),
+                            KeyCode::PageDown => dm.scroll = dm.scroll.saturating_add(15),
+                            _ => {}
+                        }
+                        continue;
+                    }
+
+                    // Tasks & Agents Manager modal handling
+                    if let Some(ref mut tm) = state.tasks_modal {
+                        let total_items = state.subagents.len() + state.background_tasks.len();
+                        match key.code {
+                            KeyCode::Esc | KeyCode::Char('q') => state.tasks_modal = None,
+                            KeyCode::Up => tm.cursor = tm.cursor.saturating_sub(1),
                             KeyCode::Down => {
-                                if picker.selected + 1 < picker.sessions.len() {
+                                if tm.cursor + 1 < total_items {
+                                    tm.cursor += 1;
+                                }
+                            }
+                            KeyCode::Char('k') | KeyCode::Char('K') => {
+                                let idx = tm.cursor;
+                                if idx < state.subagents.len() {
+                                    let sub_id = state.subagents[idx].id.clone();
+                                    let _ = tx_out.send(ClientFrame::KillTask {
+                                        session_id: current_session.clone(),
+                                        kind: "subagent".to_string(),
+                                        id: sub_id,
+                                    });
+                                } else if idx - state.subagents.len() < state.background_tasks.len() {
+                                    let job_id = state.background_tasks[idx - state.subagents.len()].id.clone();
+                                    let _ = tx_out.send(ClientFrame::KillTask {
+                                        session_id: current_session.clone(),
+                                        kind: "job".to_string(),
+                                        id: job_id,
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+
+                    // `/resume` Session Picker modal handling
+                    if let Some(ref mut picker) = state.picker {
+                        let filtered_ids: Vec<String> = picker
+                            .filtered()
+                            .into_iter()
+                            .map(|s| s.id.clone())
+                            .collect();
+                        match key.code {
+                            KeyCode::Esc => state.picker = None,
+                            KeyCode::Up => picker.selected = picker.selected.saturating_sub(1),
+                            KeyCode::Down => {
+                                if picker.selected + 1 < filtered_ids.len() {
                                     picker.selected += 1;
                                 }
                             }
-                            KeyCode::Char('n') | KeyCode::Char('N') => {
+                            KeyCode::Backspace => {
+                                picker.filter.pop();
+                                picker.selected = 0;
+                            }
+                            KeyCode::Char('n') | KeyCode::Char('N') if picker.filter.is_empty() => {
                                 state.picker = None;
                                 let _ = tx_out.send(ClientFrame::CreateSession {
                                     title: None,
@@ -714,22 +947,58 @@ async fn tui_loop(
                                 });
                             }
                             KeyCode::Enter => {
-                                if let Some(sel) = picker.sessions.get(picker.selected).cloned() {
-                                    current_session = sel.id.clone();
+                                if let Some(target_id) = filtered_ids.get(picker.selected).cloned() {
+                                    current_session = target_id.clone();
                                     state.picker = None;
                                     let _ = tx_out.send(ClientFrame::Subscribe {
-                                        session_id: sel.id,
+                                        session_id: target_id,
                                     });
                                 }
+                            }
+                            KeyCode::Char(c) => {
+                                picker.filter.push(c);
+                                picker.selected = 0;
                             }
                             _ => {}
                         }
                         continue;
                     }
 
-                    // 4. Main Composer & Shortcuts
+                    // Main composer & Agy global/prompt shortcuts
+                    let slash_matches = matching_slash_hints(&state.input);
                     match (key.code, key.modifiers) {
-                        (KeyCode::Char('r'), KeyModifiers::CONTROL) => {
+                        (KeyCode::Esc, _) => {
+                            if state.running {
+                                let _ = tx_out.send(ClientFrame::Command {
+                                    session_id: current_session.clone(),
+                                    command: ControlCommand::Abort,
+                                    channel: ChannelKind::Tui,
+                                });
+                            } else if !state.input.is_empty() {
+                                state.clear_input();
+                            } else if state
+                                .last_esc
+                                .is_some_and(|t| t.elapsed() < Duration::from_millis(600))
+                            {
+                                state.last_esc = None;
+                                open_picker_next = true;
+                                let _ = tx_out.send(ClientFrame::ListSessions);
+                            } else {
+                                state.last_esc = Some(Instant::now());
+                            }
+                        }
+                        (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
+                            if state.input.is_empty() {
+                                break;
+                            } else {
+                                state.delete_char_at_cursor();
+                            }
+                        }
+                        (KeyCode::Char('l'), KeyModifiers::CONTROL) => {
+                            let _ = terminal.clear();
+                        }
+                        (KeyCode::Char('r'), KeyModifiers::CONTROL)
+                        | (KeyCode::Char('o'), KeyModifiers::CONTROL) => {
                             state.show_reasoning = !state.show_reasoning;
                         }
                         (KeyCode::Char('t'), KeyModifiers::CONTROL) => {
@@ -754,14 +1023,54 @@ async fn tui_loop(
                                 channel: ChannelKind::Tui,
                             });
                         }
+                        (KeyCode::Char('a'), KeyModifiers::CONTROL) | (KeyCode::Home, _) => {
+                            state.cursor = 0;
+                        }
+                        (KeyCode::Char('e'), KeyModifiers::CONTROL) | (KeyCode::End, _) => {
+                            state.cursor = state.input.chars().count();
+                        }
+                        (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
+                            let byte_idx = char_to_byte_idx(&state.input, state.cursor);
+                            state.input.replace_range(..byte_idx, "");
+                            state.cursor = 0;
+                        }
+                        (KeyCode::Char('w'), KeyModifiers::CONTROL) => {
+                            state.delete_prev_word();
+                        }
+                        (KeyCode::Left, _) => {
+                            state.cursor = state.cursor.saturating_sub(1);
+                        }
+                        (KeyCode::Right, _) => {
+                            let max_c = state.input.chars().count();
+                            if state.cursor < max_c {
+                                state.cursor += 1;
+                            }
+                        }
+                        (KeyCode::BackTab, _) => {
+                            if !current_session.is_empty() {
+                                let next_mode = match state.session.as_ref().map(|s| s.mode) {
+                                    Some(SessionMode::Plan) => SessionMode::Build,
+                                    _ => SessionMode::Plan,
+                                };
+                                let _ = tx_out.send(ClientFrame::Command {
+                                    session_id: current_session.clone(),
+                                    command: ControlCommand::SetMode { mode: next_mode },
+                                    channel: ChannelKind::Tui,
+                                });
+                            }
+                        }
                         (KeyCode::Tab, KeyModifiers::NONE) => {
-                            if state.input.starts_with('/') && !state.input.contains(' ') {
-                                if let Some((cmd, _)) = SLASH_HINTS
-                                    .iter()
-                                    .find(|(c, _)| c.starts_with(state.input.as_str()))
-                                {
-                                    let base_cmd = cmd.split_whitespace().next().unwrap_or(cmd);
-                                    state.input = format!("{base_cmd} ");
+                            if !slash_matches.is_empty() {
+                                if let Some((cmd, _)) = slash_matches.get(state.slash_idx) {
+                                    let needs_arg = matches!(
+                                        *cmd,
+                                        "/resume" | "/plan" | "/mode" | "/cwd" | "/model" | "/rename" | "/route" | "/btw" | "/rewind"
+                                    );
+                                    state.set_input(if needs_arg {
+                                        format!("{cmd} ")
+                                    } else {
+                                        (*cmd).to_string()
+                                    });
                                 }
                             } else if !current_session.is_empty() {
                                 let next_mode = match state.session.as_ref().map(|s| s.mode) {
@@ -775,6 +1084,33 @@ async fn tui_loop(
                                 });
                             }
                         }
+                        (KeyCode::Up, _) => {
+                            if !slash_matches.is_empty() {
+                                state.slash_idx = state.slash_idx.saturating_sub(1);
+                            } else if !state.history.is_empty() {
+                                let next_idx = match state.history_idx {
+                                    None => state.history.len() - 1,
+                                    Some(i) => i.saturating_sub(1),
+                                };
+                                state.history_idx = Some(next_idx);
+                                state.set_input(state.history[next_idx].clone());
+                            }
+                        }
+                        (KeyCode::Down, _) => {
+                            if !slash_matches.is_empty() {
+                                if state.slash_idx + 1 < slash_matches.len() {
+                                    state.slash_idx += 1;
+                                }
+                            } else if let Some(idx) = state.history_idx {
+                                if idx + 1 < state.history.len() {
+                                    let next_idx = idx + 1;
+                                    state.history_idx = Some(next_idx);
+                                    state.set_input(state.history[next_idx].clone());
+                                } else {
+                                    state.clear_input();
+                                }
+                            }
+                        }
                         (KeyCode::PageUp, _) => {
                             state.scroll_from_bottom = state.scroll_from_bottom.saturating_add(6);
                         }
@@ -782,13 +1118,23 @@ async fn tui_loop(
                             state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(6);
                         }
                         (KeyCode::Backspace, _) => {
-                            state.input.pop();
+                            state.backspace_char();
+                        }
+                        (KeyCode::Delete, _) => {
+                            state.delete_char_at_cursor();
+                        }
+                        (KeyCode::Enter, KeyModifiers::SHIFT)
+                        | (KeyCode::Char('j'), KeyModifiers::CONTROL) => {
+                            state.insert_char('\n');
                         }
                         (KeyCode::Enter, _) => {
                             let msg = state.input.trim().to_string();
-                            state.input.clear();
+                            state.clear_input();
                             if msg.is_empty() {
                                 continue;
+                            }
+                            if state.history.last().is_none_or(|h| h != &msg) {
+                                state.history.push(msg.clone());
                             }
                             if msg == "/quit" || msg == "/exit" {
                                 break;
@@ -796,23 +1142,25 @@ async fn tui_loop(
                             if msg == "/help" {
                                 let help_text = SLASH_HINTS
                                     .iter()
-                                    .map(|(k, v)| format!("{k:20} {v}"))
+                                    .map(|(k, v)| format!("{k:16} {v}"))
                                     .collect::<Vec<_>>()
                                     .join("\n");
                                 state.push(
                                     EntryKind::Notice {
                                         level: "info".into(),
                                     },
-                                    format!("{help_text}\n\nTips: prefix @path/to/image.png in any message to attach vision inputs."),
+                                    format!(
+                                        "{help_text}\n\nShortcuts: Shift+Tab mode • Ctrl+S /resume picker • Ctrl+N clean session • Ctrl+O reasoning • Ctrl+T tasks • Ctrl+L clear view • Esc/Ctrl+X abort • Double Ctrl+C / Ctrl+D exit"
+                                    ),
                                 );
                                 continue;
                             }
-                            if msg == "/sessions" {
+                            if msg == "/resume" || msg == "/sessions" {
                                 open_picker_next = true;
                                 let _ = tx_out.send(ClientFrame::ListSessions);
                                 continue;
                             }
-                            if msg == "/tasks" {
+                            if msg == "/tasks" || msg == "/agents" {
                                 if !current_session.is_empty() {
                                     let _ = tx_out.send(ClientFrame::ListTasks {
                                         session_id: current_session.clone(),
@@ -820,8 +1168,109 @@ async fn tui_loop(
                                 }
                                 continue;
                             }
-                            if msg == "/status" {
+                            if msg == "/diff" {
+                                let active_cwd = state
+                                    .session
+                                    .as_ref()
+                                    .map(|s| s.cwd.as_str())
+                                    .unwrap_or(cwd.as_str());
+                                let diff_txt = collect_workspace_diff(active_cwd);
+                                state.diff_modal = Some(DiffModalState {
+                                    diff_text: diff_txt,
+                                    scroll: 0,
+                                });
+                                continue;
+                            }
+                            if msg == "/context" || msg == "/status" {
+                                if let Some(ref s) = state.session {
+                                    let total_ctx = s.usage.input_tokens + s.usage.cache_read_tokens;
+                                    let done = s
+                                        .steps
+                                        .iter()
+                                        .filter(|st| matches!(st.status, StepStatus::Done))
+                                        .count();
+                                    state.push(
+                                        EntryKind::Notice {
+                                            level: "info".into(),
+                                        },
+                                        format!(
+                                            "Session {} ({}) | mode={} | model={} | cwd={}\nMessages: {} | Checklist: {}/{} | Cache hit: {:.1}% (in={} cached={} out={} reason={})",
+                                            s.id,
+                                            s.title,
+                                            s.mode.as_str(),
+                                            s.model,
+                                            s.cwd,
+                                            s.message_count,
+                                            done,
+                                            s.steps.len(),
+                                            s.usage.cache_hit_ratio() * 100.0,
+                                            total_ctx,
+                                            s.usage.cache_read_tokens,
+                                            s.usage.output_tokens,
+                                            s.usage.reasoning_tokens
+                                        ),
+                                    );
+                                }
                                 let _ = tx_out.send(ClientFrame::Status);
+                                continue;
+                            }
+                            if msg == "/copy" {
+                                if let Some(last) = state.last_assistant_text() {
+                                    let msg_out = match copy_to_clipboard(last) {
+                                        Ok(tool) => format!("Copied latest response ({} chars) via {tool}", last.len()),
+                                        Err(err) => format!("Clipboard unavailable: {err:#}"),
+                                    };
+                                    state.push(
+                                        EntryKind::Notice {
+                                            level: "info".into(),
+                                        },
+                                        msg_out,
+                                    );
+                                } else {
+                                    state.push(
+                                        EntryKind::Notice {
+                                            level: "warn".into(),
+                                        },
+                                        "No assistant response yet to copy.",
+                                    );
+                                }
+                                continue;
+                            }
+                            if let Some(btw_q) = msg.strip_prefix("/btw ") {
+                                let q = btw_q.trim();
+                                if !q.is_empty() && !current_session.is_empty() {
+                                    let _ = tx_out.send(ClientFrame::Btw {
+                                        session_id: current_session.clone(),
+                                        prompt: q.to_string(),
+                                    });
+                                }
+                                continue;
+                            }
+                            if let Some(plan_rest) = msg.strip_prefix("/plan") {
+                                let trimmed_task = plan_rest.trim();
+                                let _ = tx_out.send(ClientFrame::Command {
+                                    session_id: current_session.clone(),
+                                    command: ControlCommand::SetMode {
+                                        mode: SessionMode::Plan,
+                                    },
+                                    channel: ChannelKind::Tui,
+                                });
+                                if !trimmed_task.is_empty() && !current_session.is_empty() {
+                                    let active_cwd = state
+                                        .session
+                                        .as_ref()
+                                        .map(|s| s.cwd.clone())
+                                        .unwrap_or_else(|| cwd.clone());
+                                    let (clean_msg, images) =
+                                        extract_at_images(trimmed_task, Path::new(&active_cwd));
+                                    let _ = tx_out.send(ClientFrame::SendMessage {
+                                        session_id: current_session.clone(),
+                                        text: clean_msg,
+                                        images,
+                                        channel: ChannelKind::Tui,
+                                        cwd: Some(active_cwd),
+                                    });
+                                }
                                 continue;
                             }
                             if let Some(cmd) = parse_tui_command(&msg, &mut current_session) {
@@ -842,17 +1291,23 @@ async fn tui_loop(
                                 continue;
                             }
                             state.scroll_from_bottom = 0;
-                            let (clean_msg, images) = extract_at_images(&msg, Path::new(&cwd));
+                            let active_cwd = state
+                                .session
+                                .as_ref()
+                                .map(|s| s.cwd.clone())
+                                .unwrap_or_else(|| cwd.clone());
+                            let (clean_msg, images) =
+                                extract_at_images(&msg, Path::new(&active_cwd));
                             let _ = tx_out.send(ClientFrame::SendMessage {
                                 session_id: current_session.clone(),
                                 text: clean_msg,
                                 images,
                                 channel: ChannelKind::Tui,
-                                cwd: Some(cwd.clone()),
+                                cwd: Some(active_cwd),
                             });
                         }
-                        (KeyCode::Char(c), _) => {
-                            state.input.push(c);
+                        (KeyCode::Char(c), mods) if !mods.contains(KeyModifiers::CONTROL) => {
+                            state.insert_char(c);
                         }
                         _ => {}
                     }
@@ -861,6 +1316,80 @@ async fn tui_loop(
         }
     }
     Ok(())
+}
+
+fn matching_slash_hints(input: &str) -> Vec<(&'static str, &'static str)> {
+    if !input.starts_with('/') || input.contains(' ') || input.contains('\n') {
+        return Vec::new();
+    }
+    SLASH_HINTS
+        .iter()
+        .copied()
+        .filter(|(c, _)| c.starts_with(input))
+        .take(7)
+        .collect()
+}
+
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(s.len())
+}
+
+fn collect_workspace_diff(cwd: &str) -> String {
+    let status = StdCommand::new("git")
+        .args(["status", "--short"])
+        .current_dir(cwd)
+        .output();
+    let diff = StdCommand::new("git")
+        .args(["diff", "--no-color"])
+        .current_dir(cwd)
+        .output();
+    let mut out = String::new();
+    if let Ok(s) = status {
+        let txt = String::from_utf8_lossy(&s.stdout).trim().to_string();
+        if !txt.is_empty() {
+            out.push_str("=== git status ===\n");
+            out.push_str(&txt);
+            out.push_str("\n\n");
+        }
+    }
+    if let Ok(d) = diff {
+        let txt = String::from_utf8_lossy(&d.stdout).trim().to_string();
+        if !txt.is_empty() {
+            out.push_str(&txt);
+        }
+    }
+    if out.trim().is_empty() {
+        "No modified tracked or untracked changes in workspace.".to_string()
+    } else {
+        out
+    }
+}
+
+fn copy_to_clipboard(text: &str) -> anyhow::Result<&'static str> {
+    for (bin, args) in [
+        ("wl-copy", &[][..]),
+        ("xclip", &["-selection", "clipboard"][..]),
+        ("xsel", &["-b"][..]),
+    ] {
+        if let Ok(mut child) = StdCommand::new(bin)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            if child.wait().is_ok_and(|st| st.success()) {
+                return Ok(bin);
+            }
+        }
+    }
+    bail!("neither wl-copy, xclip, nor xsel succeeded")
 }
 
 fn extract_at_images(input: &str, cwd: &Path) -> (String, Vec<ImageAttachment>) {
@@ -917,13 +1446,13 @@ fn parse_tui_command(text: &str, current_session: &mut String) -> Option<Control
     let cmd = parts.next()?.to_lowercase();
     let arg = parts.next().map(str::trim).unwrap_or("");
     match cmd.as_str() {
-        "/session" | "/attach" | "/bind" if !arg.is_empty() => {
+        "/resume" | "/switch" | "/session" | "/attach" | "/bind" if !arg.is_empty() => {
             *current_session = arg.to_string();
             Some(ControlCommand::SwitchSession {
                 session_id: arg.to_string(),
             })
         }
-        "/new" => {
+        "/new" | "/clear" => {
             let sid = if arg.is_empty() {
                 None
             } else {
@@ -937,6 +1466,10 @@ fn parse_tui_command(text: &str, current_session: &mut String) -> Option<Control
                 cwd: None,
             })
         }
+        "/rewind" | "/undo" => {
+            let turns = arg.parse::<usize>().unwrap_or(1).max(1);
+            Some(ControlCommand::Rewind { turns })
+        }
         "/cwd" if !arg.is_empty() => Some(ControlCommand::SetCwd {
             cwd: arg.to_string(),
         }),
@@ -946,7 +1479,7 @@ fn parse_tui_command(text: &str, current_session: &mut String) -> Option<Control
         "/mode" => {
             let mode = match arg.to_lowercase().as_str() {
                 "plan" | "readonly" | "ro" => SessionMode::Plan,
-                "build" | "rw" | "edit" => SessionMode::Build,
+                "build" | "auto" | "rw" | "edit" => SessionMode::Build,
                 _ => return None,
             };
             Some(ControlCommand::SetMode { mode })
@@ -977,23 +1510,30 @@ fn parse_tui_command(text: &str, current_session: &mut String) -> Option<Control
 
 fn render_ui(f: &mut ratatui::Frame, state: &TuiState, active_session: &str) {
     let area = f.area();
-    let slash_active = state.input.starts_with('/') && !state.input.contains(' ') && state.picker.is_none() && state.question_modal.is_none();
-    let slash_matches: Vec<(&str, &str)> = if slash_active {
-        SLASH_HINTS
-            .iter()
-            .copied()
-            .filter(|(c, _)| c.starts_with(state.input.as_str()))
-            .take(6)
-            .collect()
+    let slash_matches = if state.picker.is_none()
+        && state.question_modal.is_none()
+        && state.diff_modal.is_none()
+        && state.tasks_modal.is_none()
+    {
+        matching_slash_hints(&state.input)
     } else {
         Vec::new()
     };
+
+    let input_lines = state.input.lines().count().clamp(1, 5) as u16;
+    let composer_h = input_lines + 2;
+    let show_active_strip = !state.steps.is_empty()
+        || !state.subagents.is_empty()
+        || !state.background_tasks.is_empty();
 
     let mut root_constraints = vec![Constraint::Length(3), Constraint::Min(6)];
     if !slash_matches.is_empty() {
         root_constraints.push(Constraint::Length((slash_matches.len() + 2) as u16));
     }
-    root_constraints.push(Constraint::Length(3));
+    root_constraints.push(Constraint::Length(composer_h));
+    if show_active_strip {
+        root_constraints.push(Constraint::Length(1));
+    }
 
     let root = Layout::default()
         .direction(Direction::Vertical)
@@ -1003,19 +1543,16 @@ fn render_ui(f: &mut ratatui::Frame, state: &TuiState, active_session: &str) {
     render_header(f, root[0], state, active_session);
 
     let body_area = root[1];
-    let has_tasks = !state.steps.is_empty()
-        || !state.subagents.is_empty()
-        || !state.background_tasks.is_empty();
-    let show_panel = state.show_tasks_panel && (has_tasks || body_area.width >= 108);
+    let show_side_panel = state.show_tasks_panel && (show_active_strip || body_area.width >= 104);
 
-    if show_panel && body_area.width >= 96 {
+    if show_side_panel && body_area.width >= 96 {
         let cols = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Min(54), Constraint::Length(38)])
             .split(body_area);
         render_feed(f, cols[0], state);
         render_tasks_panel(f, cols[1], state);
-    } else if show_panel {
+    } else if show_side_panel && show_active_strip {
         let rows = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(8), Constraint::Min(5)])
@@ -1030,13 +1567,22 @@ fn render_ui(f: &mut ratatui::Frame, state: &TuiState, active_session: &str) {
     if !slash_matches.is_empty() {
         let items: Vec<ListItem> = slash_matches
             .iter()
-            .map(|(cmd, desc)| {
+            .enumerate()
+            .map(|(idx, (cmd, desc))| {
+                let is_sel = idx == state.slash_idx;
+                let cmd_style = if is_sel {
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                };
                 ListItem::new(Line::from(vec![
-                    Span::styled(
-                        format!("{cmd:<20} "),
-                        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled((*desc).to_string(), Style::default().fg(Color::Gray)),
+                    Span::styled(format!(" {cmd:<14} "), cmd_style),
+                    Span::styled(format!(" {desc}"), Style::default().fg(Color::Gray)),
                 ]))
             })
             .collect();
@@ -1045,28 +1591,34 @@ fn render_ui(f: &mut ratatui::Frame, state: &TuiState, active_session: &str) {
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(Color::DarkGray))
-                .title(" Commands (Tab to complete) "),
+                .title(" Commands (↑/↓ select • Tab complete) "),
         );
         f.render_widget(popup, root[next_slot]);
         next_slot += 1;
     }
 
     render_composer(f, root[next_slot], state);
+    next_slot += 1;
+
+    if show_active_strip {
+        render_bottom_active_strip(f, root[next_slot], state);
+    }
 
     if let Some(ref picker) = state.picker {
         render_session_picker(f, area, picker, active_session);
+    }
+    if let Some(ref dm) = state.diff_modal {
+        render_diff_modal(f, area, dm);
+    }
+    if let Some(ref tm) = state.tasks_modal {
+        render_tasks_modal(f, area, state, tm);
     }
     if let Some(ref qm) = state.question_modal {
         render_question_modal(f, area, qm);
     }
 }
 
-fn render_header(
-    f: &mut ratatui::Frame,
-    area: Rect,
-    state: &TuiState,
-    active_session: &str,
-) {
+fn render_header(f: &mut ratatui::Frame, area: Rect, state: &TuiState, active_session: &str) {
     let spin = SPINNER[state.spinner_tick % SPINNER.len()];
     let (mode_label, mode_color, cwd, model, cache_pct, in_tok, out_tok) =
         if let Some(ref s) = state.session {
@@ -1125,7 +1677,12 @@ fn render_header(
             Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
         ),
         Span::styled(" │ ", Style::default().fg(Color::DarkGray)),
-        Span::styled(sid_display, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            sid_display,
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
         Span::styled(" │ ", Style::default().fg(Color::DarkGray)),
         Span::styled(model, Style::default().fg(Color::Gray)),
         Span::styled(" │ ", Style::default().fg(Color::DarkGray)),
@@ -1156,10 +1713,12 @@ fn render_feed(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
             Span::styled("  ◆ ", Style::default().fg(Color::Cyan)),
             Span::styled(
                 "Clean session ready.",
-                Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                "  Ctrl+S switch sessions • Ctrl+N new clean session • /help commands",
+                "  /resume sessions & tasks • /diff review • /tasks manager • /help",
                 Style::default().fg(Color::DarkGray),
             ),
         ]));
@@ -1175,16 +1734,25 @@ fn render_feed(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
                     String::new()
                 };
                 lines.push(Line::from(vec![
-                    Span::styled("┃ ", Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        "┃ ",
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
                     Span::styled(
                         format!("[{channel}]"),
-                        Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(img_badge, Style::default().fg(Color::Magenta)),
                     Span::raw(" "),
                     Span::styled(
                         entry.body.clone(),
-                        Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
                     ),
                 ]));
             }
@@ -1248,6 +1816,19 @@ fn render_feed(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
                 )));
                 lines.extend(render_markdown(&entry.body));
             }
+            EntryKind::Btw { question } => {
+                lines.push(Line::from(""));
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        "  💬 /btw ",
+                        Style::default()
+                            .fg(Color::LightCyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(question.clone(), Style::default().fg(Color::Gray)),
+                ]));
+                lines.extend(render_markdown(&entry.body));
+            }
             EntryKind::Notice { level } => {
                 let col = match level.as_str() {
                     "error" => Color::Red,
@@ -1285,7 +1866,7 @@ fn render_feed(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
             }
         } else {
             lines.push(Line::from(Span::styled(
-                format!("  {spin} Thinking ({} chars) [Ctrl+R]", state.live_reasoning.len()),
+                format!("  {spin} Thinking ({} chars) [Ctrl+O]", state.live_reasoning.len()),
                 Style::default().fg(Color::DarkGray),
             )));
         }
@@ -1311,10 +1892,7 @@ fn render_feed(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
     let inner_width = area.width.saturating_sub(2).max(1) as usize;
     let wrapped_lines: usize = lines
         .iter()
-        .map(|l| {
-            let w = l.width();
-            w.div_ceil(inner_width).max(1)
-        })
+        .map(|l| l.width().div_ceil(inner_width).max(1))
         .sum();
     let scroll_y = (wrapped_lines as u16)
         .saturating_sub(inner_height)
@@ -1470,7 +2048,7 @@ fn render_tasks_panel(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
         )));
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            "Multi-step plans and subagents appear here live.",
+            "/tasks manager • /diff changes • /resume switch",
             Style::default().fg(Color::DarkGray),
         )));
     }
@@ -1493,26 +2071,107 @@ fn render_composer(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
     } else {
         Color::Cyan
     };
-    let line = Line::from(vec![
-        Span::styled(
-            " › ",
-            Style::default()
-                .fg(border_col)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(state.input.as_str()),
-        Span::styled("▏", Style::default().fg(border_col)),
-    ]);
-    let composer = Paragraph::new(line)
+
+    let chars: Vec<char> = state.input.chars().collect();
+    let cur = state.cursor.min(chars.len());
+    let before: String = chars[..cur].iter().collect();
+    let after: String = chars[cur..].iter().collect();
+
+    let raw_lines: Vec<Line<'static>> = if state.input.is_empty() {
+        vec![Line::from(vec![
+            Span::styled(
+                " › ",
+                Style::default()
+                    .fg(border_col)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("▏", Style::default().fg(border_col)),
+            Span::styled(
+                " Ask anything, /resume sessions, @file or @image.png...",
+                Style::default().fg(Color::DarkGray),
+            ),
+        ])]
+    } else {
+        let joined = format!("{before}▏{after}");
+        joined
+            .split('\n')
+            .enumerate()
+            .map(|(i, segment)| {
+                let prefix = if i == 0 { " › " } else { "   " };
+                Line::from(vec![
+                    Span::styled(
+                        prefix,
+                        Style::default()
+                            .fg(border_col)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(segment.to_string()),
+                ])
+            })
+            .collect()
+    };
+
+    let composer = Paragraph::new(raw_lines)
         .wrap(Wrap { trim: false })
         .block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(border_col))
-                .title(" Prompt (Ctrl+S sessions • Tab mode • Ctrl+T tasks • /help) "),
+                .title(" Prompt (Shift+Tab mode • /resume • Ctrl+O reasoning • Ctrl+T tasks • /help) "),
         );
     f.render_widget(composer, area);
+}
+
+fn render_bottom_active_strip(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
+    let spin = SPINNER[state.spinner_tick % SPINNER.len()];
+    let mut parts: Vec<Span<'static>> = vec![Span::styled(" ", Style::default())];
+
+    if !state.steps.is_empty() {
+        let done = state
+            .steps
+            .iter()
+            .filter(|s| matches!(s.status, StepStatus::Done | StepStatus::Skipped))
+            .count();
+        let active_title = state
+            .steps
+            .iter()
+            .find(|s| s.status == StepStatus::InProgress)
+            .map(|s| format!(" · {}", s.title))
+            .unwrap_or_default();
+        parts.push(Span::styled(
+            format!("{spin} Steps {done}/{}{active_title}", state.steps.len()),
+            Style::default().fg(Color::Cyan),
+        ));
+    }
+    let running_subs = state
+        .subagents
+        .iter()
+        .filter(|s| s.status == SubagentStatus::Running)
+        .count();
+    if running_subs > 0 {
+        parts.push(Span::styled(
+            format!("  │  {running_subs} subagent(s)"),
+            Style::default().fg(Color::Yellow),
+        ));
+    }
+    let running_jobs = state
+        .background_tasks
+        .iter()
+        .filter(|j| j.running)
+        .count();
+    if running_jobs > 0 {
+        parts.push(Span::styled(
+            format!("  │  {running_jobs} bg job(s)"),
+            Style::default().fg(Color::Green),
+        ));
+    }
+    parts.push(Span::styled(
+        "  │  [/tasks manager • Ctrl+T panel]",
+        Style::default().fg(Color::DarkGray),
+    ));
+
+    f.render_widget(Paragraph::new(Line::from(parts)), area);
 }
 
 fn render_session_picker(
@@ -1521,16 +2180,49 @@ fn render_session_picker(
     picker: &SessionPickerState,
     active_session: &str,
 ) {
-    let popup_area = centered_rect(76, 62, area);
+    let popup_area = centered_rect(80, 68, area);
     f.render_widget(Clear, popup_area);
 
-    let items: Vec<ListItem> = picker
-        .sessions
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(5),
+            Constraint::Length(4),
+        ])
+        .split(popup_area);
+
+    let filter_box = Paragraph::new(Line::from(vec![
+        Span::styled(" /resume filter › ", Style::default().fg(Color::Cyan)),
+        Span::raw(picker.filter.as_str()),
+        Span::styled("▏", Style::default().fg(Color::Cyan)),
+    ]))
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(Color::Cyan))
+            .title(" Resume Session — view messages & continue tasks (Enter resume • N new • Esc close) "),
+    );
+    f.render_widget(filter_box, rows[0]);
+
+    let filtered = picker.filtered();
+    let items: Vec<ListItem> = filtered
         .iter()
         .enumerate()
         .map(|(idx, s)| {
             let is_sel = idx == picker.selected;
             let active_mark = if s.id == active_session { "* " } else { "  " };
+            let task_tag = if s.steps.is_empty() {
+                "-".to_string()
+            } else {
+                let done = s
+                    .steps
+                    .iter()
+                    .filter(|st| matches!(st.status, StepStatus::Done | StepStatus::Skipped))
+                    .count();
+                format!("{done}/{}", s.steps.len())
+            };
             let style = if is_sel {
                 Style::default()
                     .bg(Color::Rgb(35, 58, 74))
@@ -1541,9 +2233,10 @@ fn render_session_picker(
             };
             ListItem::new(Line::from(Span::styled(
                 format!(
-                    "{active_mark}{:<18} | msgs={:<3} | [{}] | {}",
+                    "{active_mark}{:<20} │ msgs={:<3} │ tasks={:<5} │ [{}] │ {}",
                     s.id,
                     s.message_count,
+                    task_tag,
                     s.mode.as_str(),
                     s.title
                 ),
@@ -1556,9 +2249,150 @@ fn render_session_picker(
         Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::Cyan))
-            .title(" Sessions (Enter attach • N new clean • Esc close) "),
+            .border_style(Style::default().fg(Color::DarkGray)),
     );
+    f.render_widget(modal, rows[1]);
+
+    let preview_lines = if let Some(sel) = filtered.get(picker.selected) {
+        let task_line = if sel.steps.is_empty() {
+            "Tasks: none — Enter loads current messages into this view.".to_string()
+        } else {
+            let summary: Vec<String> = sel
+                .steps
+                .iter()
+                .take(4)
+                .map(|st| format!("{} {}", st.status.symbol(), st.title))
+                .collect();
+            format!("Tasks: {}", summary.join(" · "))
+        };
+        vec![
+            Line::from(Span::styled(
+                format!("cwd: {}  (title: {})", sel.cwd, sel.title),
+                Style::default().fg(Color::Gray),
+            )),
+            Line::from(Span::styled(task_line, Style::default().fg(Color::Yellow))),
+        ]
+    } else {
+        vec![Line::from(Span::styled(
+            "No matching sessions.",
+            Style::default().fg(Color::DarkGray),
+        ))]
+    };
+    let preview = Paragraph::new(preview_lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(Color::DarkGray))
+            .title(" Selected Session "),
+    );
+    f.render_widget(preview, rows[2]);
+}
+
+fn render_diff_modal(f: &mut ratatui::Frame, area: Rect, dm: &DiffModalState) {
+    let popup_area = centered_rect(86, 80, area);
+    f.render_widget(Clear, popup_area);
+    let lines = render_diff(&dm.diff_text);
+    let view = Paragraph::new(lines)
+        .scroll((dm.scroll, 0))
+        .wrap(Wrap { trim: false })
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(Color::Cyan))
+                .title(" Workspace Diff (/diff • ↑/↓ scroll • q/Esc close) "),
+        );
+    f.render_widget(view, popup_area);
+}
+
+fn render_tasks_modal(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    state: &TuiState,
+    tm: &TasksModalState,
+) {
+    let popup_area = centered_rect(78, 66, area);
+    f.render_widget(Clear, popup_area);
+    let mut lines = Vec::new();
+    lines.push(Line::from(Span::styled(
+        "Checklist Steps",
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )));
+    if state.steps.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  (no active checklist)",
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else {
+        for st in &state.steps {
+            lines.push(Line::from(format!("  {} {}", st.status.symbol(), st.title)));
+        }
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Subagents & Background Jobs (select & press K to kill)",
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )));
+    let mut idx = 0usize;
+    for sub in &state.subagents {
+        let sel = idx == tm.cursor;
+        let style = if sel {
+            Style::default()
+                .bg(Color::Rgb(35, 58, 74))
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  [subagent] {} ({}) • {:?} • {} [{}]",
+                sub.id, sub.role, sub.status, sub.workdir, sub.workspace
+            ),
+            style,
+        )));
+        idx += 1;
+    }
+    for job in &state.background_tasks {
+        let sel = idx == tm.cursor;
+        let style = if sel {
+            Style::default()
+                .bg(Color::Rgb(35, 58, 74))
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Gray)
+        };
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  [job] {} • running={} ({}s) • {}",
+                job.id, job.running, job.elapsed_secs, job.command
+            ),
+            style,
+        )));
+        idx += 1;
+    }
+    if idx == 0 {
+        lines.push(Line::from(Span::styled(
+            "  (none)",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+
+    let modal = Paragraph::new(lines)
+        .wrap(Wrap { trim: false })
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(Color::Cyan))
+                .title(" Tasks & Subagents Manager (K kill • q/Esc close) "),
+        );
     f.render_widget(modal, popup_area);
 }
 
@@ -1569,7 +2403,12 @@ fn render_question_modal(f: &mut ratatui::Frame, area: Rect, qm: &QuestionModalS
     let q = &qm.question.questions[qm.q_idx];
     let mut lines = vec![
         Line::from(Span::styled(
-            format!("{} ({}/{})", q.question, qm.q_idx + 1, qm.question.questions.len()),
+            format!(
+                "{} ({}/{})",
+                q.question,
+                qm.q_idx + 1,
+                qm.question.questions.len()
+            ),
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),

@@ -2,7 +2,7 @@ use crate::channels::{
     format_question_text, parse_control_command, parse_question_reply, route_includes,
 };
 use crate::daemon::DaemonApp;
-use kaede_core::protocol::{ChannelKind, ControlCommand, ImageAttachment, ServerEvent};
+use kaede_core::protocol::{ChannelKind, ControlCommand, ImageAttachment, ServerEvent, StepStatus};
 use serde_json::{Value, json};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -216,21 +216,107 @@ pub async fn run_whatsapp_adapter(app: Arc<DaemonApp>) {
                         text = "Inspect the attached image.".to_string();
                     }
 
-                    if text.starts_with("/sessions") {
+                    if text == "/sessions" || text == "/resume" {
+                        let mut sections = vec![format_whatsapp_resume_view(&app, &active_session, "Sesión actual:").await];
                         if let Ok(list) = app.store.list_sessions() {
-                            let lines: Vec<String> = list
-                                .into_iter()
-                                .take(12)
-                                .map(|s| {
-                                    let mark = if s.id == active_session { "* " } else { "  " };
-                                    format!("{mark}{} ({} msgs, {})", s.id, s.message_count, s.cwd)
-                                })
-                                .collect();
-                            let _ = out_tx.send(json!({
-                                "type": "send_text",
-                                "jid": jid,
-                                "text": lines.join("\n")
-                            }));
+                            let mut lines = vec!["Sesiones disponibles (usa /resume <id|número>):".to_string()];
+                            for (idx, s) in list.into_iter().take(12).enumerate() {
+                                let mark = if s.id == active_session { "* " } else { "" };
+                                let tasks = if s.steps.is_empty() {
+                                    String::new()
+                                } else {
+                                    let done = s
+                                        .steps
+                                        .iter()
+                                        .filter(|st| matches!(st.status, StepStatus::Done | StepStatus::Skipped))
+                                        .count();
+                                    format!(", tareas {done}/{}", s.steps.len())
+                                };
+                                lines.push(format!(
+                                    "{}. {mark}{} ({} msgs{tasks}, {})",
+                                    idx + 1,
+                                    s.id,
+                                    s.message_count,
+                                    s.cwd
+                                ));
+                            }
+                            sections.push(lines.join("\n"));
+                        }
+                        let _ = out_tx.send(json!({
+                            "type": "send_text",
+                            "jid": jid,
+                            "text": sections.join("\n\n")
+                        }));
+                        continue;
+                    }
+                    if let Some(arg) = text.strip_prefix("/resume ") {
+                        let arg = arg.trim();
+                        if !arg.is_empty() {
+                            let target_id = if let Ok(idx) = arg.parse::<usize>()
+                                && idx >= 1
+                                && let Ok(list) = app.store.list_sessions()
+                                && let Some(chosen) = list.get(idx - 1)
+                            {
+                                chosen.id.clone()
+                            } else {
+                                arg.to_string()
+                            };
+                            match app
+                                .handle_command(
+                                    &active_session,
+                                    ControlCommand::SwitchSession {
+                                        session_id: target_id.clone(),
+                                    },
+                                    ChannelKind::WhatsApp,
+                                )
+                                .await
+                            {
+                                Ok(_) => {
+                                    let _ = app.store.set_channel_binding(
+                                        ChannelKind::WhatsApp,
+                                        &jid,
+                                        &target_id,
+                                        true,
+                                    );
+                                    let summary =
+                                        format_whatsapp_resume_view(&app, &target_id, "Sesión reanudada:")
+                                            .await;
+                                    let _ = out_tx.send(json!({
+                                        "type": "send_text",
+                                        "jid": jid,
+                                        "text": summary
+                                    }));
+                                }
+                                Err(err) => {
+                                    let _ = out_tx.send(json!({
+                                        "type": "send_text",
+                                        "jid": jid,
+                                        "text": format!("Error: {err:#}")
+                                    }));
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    if let Some(q) = text.strip_prefix("/btw ") {
+                        let q = q.trim();
+                        if !q.is_empty() {
+                            let btw_app = Arc::clone(&app);
+                            let btw_sid = active_session.clone();
+                            let btw_tx = out_tx.clone();
+                            let btw_jid = jid.clone();
+                            let btw_q = q.to_string();
+                            tokio::spawn(async move {
+                                let msg = match btw_app.run_btw(&btw_sid, &btw_q).await {
+                                    Ok(ans) => format!("/btw ({btw_q}):\n{ans}"),
+                                    Err(err) => format!("Error /btw: {err:#}"),
+                                };
+                                let _ = btw_tx.send(json!({
+                                    "type": "send_text",
+                                    "jid": btw_jid,
+                                    "text": msg
+                                }));
+                            });
                         }
                         continue;
                     }
@@ -239,7 +325,7 @@ pub async fn run_whatsapp_adapter(app: Arc<DaemonApp>) {
                         let _ = out_tx.send(json!({
                             "type": "send_text",
                             "jid": jid,
-                            "text": "Session unbound. Next message will start in a clean session."
+                            "text": "Sesión desvinculada. El próximo mensaje iniciará una sesión limpia."
                         }));
                         continue;
                     }
@@ -351,4 +437,52 @@ fn resolve_target_jid(app: &DaemonApp, session_id: &str) -> Option<String> {
     } else {
         Some(home.to_string())
     }
+}
+
+async fn format_whatsapp_resume_view(app: &DaemonApp, sid: &str, header: &str) -> String {
+    let Ok(Some(s)) = app.store.get_session(sid) else {
+        return format!("{header} {sid}");
+    };
+    let subs = app.list_subagents_for_session(sid).await;
+    let jobs = app.list_background_tasks_for_session(sid).await;
+    let mut lines = vec![format!(
+        "{header}\n{} ({}) · {} msgs · {}",
+        s.title, s.id, s.message_count, s.cwd
+    )];
+    if !subs.is_empty() || !jobs.is_empty() {
+        lines.push(format!("Activos: {} subagentes, {} procesos", subs.len(), jobs.len()));
+    }
+    if !s.steps.is_empty() {
+        let done = s
+            .steps
+            .iter()
+            .filter(|st| matches!(st.status, StepStatus::Done | StepStatus::Skipped))
+            .count();
+        lines.push(format!("Tareas ({done}/{}):", s.steps.len()));
+        for st in s.steps.iter().take(6) {
+            lines.push(format!("  {} {}", st.status.symbol(), st.title));
+        }
+    }
+    let msgs = app.store.get_messages(sid, Some(12)).unwrap_or_default();
+    let recent: Vec<_> = msgs
+        .into_iter()
+        .filter(|m| matches!(m.role.as_str(), "user" | "assistant") && !m.content.trim().is_empty())
+        .collect();
+    if !recent.is_empty() {
+        lines.push("Mensajes recientes:".to_string());
+        let start = recent.len().saturating_sub(4);
+        for m in &recent[start..] {
+            let who = if m.role == "user" { "Tú" } else { "Kaede" };
+            let snippet: String = m
+                .content
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(150)
+                .collect();
+            lines.push(format!("  {who}: {snippet}"));
+        }
+    }
+    lines.join("\n")
 }

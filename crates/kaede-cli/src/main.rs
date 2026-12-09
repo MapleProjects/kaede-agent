@@ -6,23 +6,39 @@ use clap::{Parser, Subcommand};
 use kaede_agentd::{DaemonApp, run_daemon};
 use kaede_core::config::AgentConfig;
 use kaede_core::paths::KaedePaths;
-use kaede_core::protocol::{ChannelKind, ClientFrame, ImageAttachment, ServerEvent};
+use kaede_core::protocol::{ChannelKind, ClientFrame, ImageAttachment, ServerEvent, SessionMode};
+use kaede_core::store::StateStore;
 use kaede_memory::{DeleteRequest, KaedeMemory, RecallRequest, WriteRequest};
 use std::path::PathBuf;
 use std::process::Command;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tracing_subscriber::EnvFilter;
-use tui::TuiStartup;
+use tui::{TuiOptions, TuiStartup};
 
 #[derive(Parser)]
 #[command(name = "kaede", version, about = "Kaede Agent CLI, TUI, and daemon")]
 struct Cli {
-    /// Continue the most recent session instead of starting a clean session
+    /// Continue the most recent conversation instead of starting a clean session
     #[arg(short = 'c', long = "continue")]
     continue_latest: bool,
-    /// Attach to a specific session ID
-    #[arg(short = 's', long = "session")]
-    session: Option<String>,
+    /// Resume a previous session by ID
+    #[arg(short = 'r', long = "resume", visible_alias = "conversation", short_alias = 's', alias = "session")]
+    resume: Option<String>,
+    /// Start an interactive TUI session and immediately send an initial prompt
+    #[arg(short = 'i', long = "prompt-interactive")]
+    prompt_interactive: Option<String>,
+    /// Run a single prompt non-interactively and print the response
+    #[arg(short = 'p', long = "print", alias = "prompt")]
+    print_prompt: Option<String>,
+    /// Initial execution mode (build | auto | plan)
+    #[arg(long)]
+    mode: Option<String>,
+    /// Override model for the current session
+    #[arg(long)]
+    model: Option<String>,
+    /// Add workspace directory hints (repeatable)
+    #[arg(long = "add-dir")]
+    add_dir: Vec<String>,
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -40,10 +56,15 @@ enum Commands {
         #[arg(long)]
         no_autostart: bool,
     },
-    /// Send a one-shot prompt and print the response (starts clean unless --session or -c is passed)
+    /// Manage saved sessions (list or compact)
+    Conversations {
+        #[command(subcommand)]
+        action: ConversationsCmd,
+    },
+    /// Send a one-shot prompt and print the response (starts clean unless --resume or -c is passed)
     Ask {
         prompt: String,
-        #[arg(short, long)]
+        #[arg(short = 'r', long = "resume", short_alias = 's', alias = "session")]
         session: Option<String>,
         #[arg(short = 'c', long = "continue")]
         continue_latest: bool,
@@ -105,6 +126,12 @@ enum WhatsappCmd {
     Pair,
 }
 
+#[derive(Subcommand)]
+enum ConversationsCmd {
+    /// List stored sessions
+    List,
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -122,16 +149,63 @@ async fn main() -> anyhow::Result<()> {
     let paths = KaedePaths::resolve()?;
     let cfg = AgentConfig::load(&paths)?;
 
+    let parsed_mode = cli.mode.as_deref().map(|m| match m.to_lowercase().as_str() {
+        "plan" => SessionMode::Plan,
+        _ => SessionMode::Build,
+    });
+    let add_dir_note = if cli.add_dir.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "[Additional workspace directories: {}]",
+            cli.add_dir.join(", ")
+        ))
+    };
+
+    if let Some(prompt) = cli.print_prompt {
+        let full_prompt = match add_dir_note {
+            Some(ref note) => format!("{note}\n{prompt}"),
+            None => prompt,
+        };
+        return cmd_ask(
+            cfg,
+            paths,
+            cli.resume,
+            cli.continue_latest,
+            full_prompt,
+            Vec::new(),
+            false,
+        )
+        .await;
+    }
+
     match cli.command {
         None => {
-            let startup = if let Some(s) = cli.session {
+            let startup = if let Some(s) = cli.resume {
                 TuiStartup::Attach(s)
             } else if cli.continue_latest {
                 TuiStartup::Latest
             } else {
                 TuiStartup::Fresh
             };
-            tui::run_tui(&cfg, &paths, startup, None, true).await
+            let initial_prompt = match (cli.prompt_interactive, add_dir_note) {
+                (Some(p), Some(note)) => Some(format!("{note}\n{p}")),
+                (Some(p), None) => Some(p),
+                (None, _) => None,
+            };
+            tui::run_tui(
+                &cfg,
+                &paths,
+                TuiOptions {
+                    startup,
+                    ws_url: None,
+                    autostart: true,
+                    initial_prompt,
+                    initial_mode: parsed_mode,
+                    initial_model: cli.model,
+                },
+            )
+            .await
         }
         Some(Commands::Attach {
             session,
@@ -144,8 +218,39 @@ async fn main() -> anyhow::Result<()> {
             } else {
                 TuiStartup::Attach(session)
             };
-            tui::run_tui(&cfg, &paths, startup, ws, !no_autostart).await
+            tui::run_tui(
+                &cfg,
+                &paths,
+                TuiOptions {
+                    startup,
+                    ws_url: ws,
+                    autostart: !no_autostart,
+                    initial_prompt: cli.prompt_interactive,
+                    initial_mode: parsed_mode,
+                    initial_model: cli.model,
+                },
+            )
+            .await
         }
+        Some(Commands::Conversations { action }) => match action {
+            ConversationsCmd::List => {
+                let cwd = std::env::current_dir()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| ".".to_string());
+                let store = StateStore::open(&paths.state_db, &cwd, &cfg.provider.model)?;
+                for s in store.list_sessions()? {
+                    println!(
+                        "{:<22} | msgs={:<3} | mode={:<5} | {} ({})",
+                        s.id,
+                        s.message_count,
+                        s.mode.as_str(),
+                        s.title,
+                        s.cwd
+                    );
+                }
+                Ok(())
+            }
+        },
         Some(Commands::Daemon) => run_daemon(cfg, paths).await,
         Some(Commands::Init { force }) => cmd_init(&paths, force).await,
         Some(Commands::Ask {
@@ -526,6 +631,17 @@ async fn cmd_doctor(cfg: &AgentConfig, paths: &KaedePaths) -> anyhow::Result<()>
     println!("Daemon socket exists: {} ({})", daemon_sock.exists(), daemon_sock.display());
     if let Ok(r) = http.get(format!("http://{}/health", cfg.daemon.bind)).send().await {
         println!("Daemon HTTP health: {}", r.status());
+    }
+    if cfg.mcp.servers.is_empty() {
+        println!("Global MCP servers: none");
+    } else {
+        let names: Vec<String> = cfg
+            .mcp
+            .servers
+            .iter()
+            .map(|(k, v)| format!("{k}({})", if v.deferred { "deferred" } else { "eager" }))
+            .collect();
+        println!("Global MCP servers ({}): {}", names.len(), names.join(", "));
     }
 
     let tg_key = cfg.resolve_secret(

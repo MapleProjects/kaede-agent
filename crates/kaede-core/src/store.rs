@@ -494,6 +494,41 @@ impl StateStore {
         Ok(deleted)
     }
 
+    /// Delete the last `turns` user turns (each from its user message onward).
+    pub fn rewind_session(
+        &self,
+        session_id: &str,
+        turns: usize,
+    ) -> anyhow::Result<(usize, Option<String>)> {
+        let keep_turns = turns.max(1);
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let user_rows: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, content FROM messages WHERE session_id = ?1 AND role = 'user' ORDER BY id DESC LIMIT ?2",
+            )?;
+            stmt.query_map(params![session_id, keep_turns as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        let Some((cutoff_id, preview)) = user_rows.last().cloned() else {
+            return Ok((0, None));
+        };
+        let deleted = tx.execute(
+            "DELETE FROM messages WHERE session_id = ?1 AND id >= ?2",
+            params![session_id, cutoff_id],
+        )?;
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
+            params![now, session_id],
+        )?;
+        tx.commit()?;
+        let short_preview: String = preview.chars().take(120).collect();
+        Ok((deleted, Some(short_preview)))
+    }
+
     /// Bind an external peer (e.g. Telegram chat ID or WhatsApp JID) to a session ID.
     pub fn set_channel_binding(
         &self,
@@ -798,6 +833,31 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn rewind_session_works() {
+        let tmp = std::env::temp_dir().join(format!("kaede-rewind-{}.db", Uuid::new_v4()));
+        let store = StateStore::open(&tmp, "/tmp", "deepseek-v4.1-flash-1017").unwrap();
+        let s1 = store
+            .create_fresh_session("cli", Some("Base"), "/tmp", "deepseek-v4.1-flash-1017")
+            .unwrap();
+        store
+            .append_message(&s1.id, "user", "first q", "", &[], None, None, &[], None, ChannelKind::Cli)
+            .unwrap();
+        store
+            .append_message(&s1.id, "assistant", "first a", "", &[], None, None, &[], None, ChannelKind::Cli)
+            .unwrap();
+        store
+            .append_message(&s1.id, "user", "second q", "", &[], None, None, &[], None, ChannelKind::Cli)
+            .unwrap();
+
+        let (removed, prev) = store.rewind_session(&s1.id, 1).unwrap();
+        assert_eq!(removed, 1);
+        assert_eq!(prev.as_deref(), Some("second q"));
+        assert_eq!(store.get_messages(&s1.id, None).unwrap().len(), 2);
 
         let _ = std::fs::remove_file(&tmp);
     }

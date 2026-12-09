@@ -1,26 +1,24 @@
 use crate::channels::telegram_markdown::{
     CHUNK_CHARS, ensure_closed_code_fences, split_markdown_chunks, to_telegram_html,
 };
-use crate::channels::{
-    format_question_text, parse_control_command, parse_question_reply, route_includes,
-};
+use crate::channels::{parse_control_command, parse_question_reply, route_includes};
 use crate::daemon::DaemonApp;
-use kaede_core::protocol::{ChannelKind, ControlCommand, ImageAttachment, MediaDelivery, ServerEvent};
+use kaede_core::protocol::{
+    ChannelKind, ControlCommand, ImageAttachment, MediaDelivery, PendingQuestion, ServerEvent,
+    StepStatus, SubagentStatus,
+};
 use reqwest::{Client, multipart};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-/// Frames del indicador de progreso. Braille porque ocupa una sola celda y no
-/// cambia el ancho de la linea al animar, asi que el mensaje no "baila" en cada
-/// edicion.
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-/// Actividad actual del turno, para la linea de estado del borrador.
 #[derive(Clone, Debug)]
 enum Activity {
     Thinking,
@@ -38,7 +36,6 @@ impl Activity {
     }
 }
 
-/// `mcp__codebase_memory__search_graph` -> `search_graph`.
 fn short_tool_name(name: &str) -> String {
     name.rsplit("__").next().unwrap_or(name).to_string()
 }
@@ -53,12 +50,14 @@ fn format_elapsed(d: Duration) -> String {
 }
 
 struct ActiveDraft {
+    session_id: String,
     chat_id: i64,
     message_id: Option<i64>,
     buf: String,
     last_edit: Instant,
     started: Instant,
     activity: Activity,
+    step_badge: Option<String>,
     tick: usize,
 }
 
@@ -69,6 +68,8 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
         .expect("reqwest telegram client");
     let base = format!("https://api.telegram.org/bot{token}");
     tracing::info!("Telegram Bot API adapter started (long polling)");
+
+    register_bot_commands(&http, &base).await;
 
     let drafts: Arc<Mutex<HashMap<String, ActiveDraft>>> = Arc::new(Mutex::new(HashMap::new()));
 
@@ -102,27 +103,60 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                         };
                         if channel != ChannelKind::Telegram {
                             let preview: String = user_text.chars().take(300).collect();
-                            let _ = send_plain(
+                            let _ = send_html(
                                 &out_http,
                                 &out_base,
                                 chat_id,
-                                &format!("[{channel}] {preview}"),
+                                &format!(
+                                    "💬 <b>[{}]</b> {}",
+                                    escape_html_text(channel.as_str()),
+                                    escape_html_text(&preview)
+                                ),
                             )
                             .await;
                         }
                         let _ = send_chat_action(&out_http, &out_base, chat_id, "typing").await;
+                        let step_badge = if sess.steps.is_empty() {
+                            None
+                        } else {
+                            let done = sess
+                                .steps
+                                .iter()
+                                .filter(|s| matches!(s.status, StepStatus::Done))
+                                .count();
+                            Some(format!("paso {done}/{}", sess.steps.len()))
+                        };
                         out_drafts.lock().await.insert(
                             run_id,
                             ActiveDraft {
+                                session_id,
                                 chat_id,
                                 message_id: None,
                                 buf: String::new(),
                                 last_edit: Instant::now() - edit_interval,
                                 started: Instant::now(),
                                 activity: Activity::Thinking,
+                                step_badge,
                                 tick: 0,
                             },
                         );
+                    }
+                    ServerEvent::StepsUpdated { session_id, steps } => {
+                        let done = steps
+                            .iter()
+                            .filter(|s| matches!(s.status, StepStatus::Done))
+                            .count();
+                        let badge = if steps.is_empty() {
+                            None
+                        } else {
+                            Some(format!("paso {done}/{}", steps.len()))
+                        };
+                        let mut guard = out_drafts.lock().await;
+                        for draft in guard.values_mut() {
+                            if draft.session_id == session_id {
+                                draft.step_badge = badge.clone();
+                            }
+                        }
                     }
                     ServerEvent::TextDelta { run_id, delta, .. } => {
                         let mut guard = out_drafts.lock().await;
@@ -150,8 +184,6 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                             continue;
                         };
                         draft.activity = Activity::Tool(name);
-                        // El cambio de actividad se refleja de inmediato: es la
-                        // senal de que el turno avanza aunque no llegue texto.
                         if draft.last_edit.elapsed() >= edit_interval {
                             let preview = render_preview(draft);
                             if let Some(mid) = draft.message_id {
@@ -192,7 +224,8 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                             continue;
                         };
                         let text = if final_text.trim().is_empty() {
-                            "(empty response)".to_string()
+                            "⚠️ El procesamiento terminó, pero no se generó ninguna respuesta."
+                                .to_string()
                         } else {
                             final_text
                         };
@@ -213,8 +246,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                         question,
                     } => {
                         if let Some(chat_id) = resolve_target_chat(&out_app, &session_id) {
-                            let msg = format_question_text(&question);
-                            let _ = send_plain(&out_http, &out_base, chat_id, &msg).await;
+                            send_question_prompt(&out_http, &out_base, chat_id, &question).await;
                         }
                     }
                     ServerEvent::Error {
@@ -222,8 +254,13 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                         message,
                     } => {
                         if let Some(chat_id) = resolve_target_chat(&out_app, &session_id) {
-                            let _ = send_plain(&out_http, &out_base, chat_id, &format!("Error: {message}"))
-                                .await;
+                            let _ = send_html(
+                                &out_http,
+                                &out_base,
+                                chat_id,
+                                &format!("⚠️ <b>Error:</b> {}", escape_html_text(&message)),
+                            )
+                            .await;
                         }
                     }
                     _ => {}
@@ -260,6 +297,12 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
             if let Some(uid) = upd.get("update_id").and_then(|v| v.as_i64()) {
                 offset = offset.max(uid + 1);
             }
+
+            if let Some(cb) = upd.get("callback_query") {
+                handle_callback_query(&app, &http, &base, cb).await;
+                continue;
+            }
+
             let Some(msg) = upd.get("message") else {
                 continue;
             };
@@ -271,11 +314,13 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
 
             if !is_allowed_telegram(&app, user_id, chat_id) {
                 tracing::warn!(user_id, chat_id, "blocked unauthorized Telegram message");
-                let _ = send_plain(
+                let _ = send_html(
                     &http,
                     &base,
                     chat_id,
-                    &format!("Unauthorized (user_id={user_id}, chat_id={chat_id}). Add ID to config.toml."),
+                    &format!(
+                        "⛔ <b>Acceso no autorizado</b>\nID de usuario: <code>{user_id}</code>\nID de chat: <code>{chat_id}</code>"
+                    ),
                 )
                 .await;
                 continue;
@@ -306,7 +351,8 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
             if let Some(photos) = msg.get("photo").and_then(|v| v.as_array())
                 && let Some(largest) = photos.last()
                 && let Some(file_id) = largest.get("file_id").and_then(|v| v.as_str())
-                && let Ok(local_path) = download_tg_file(&http, &base, &token, file_id, &app.paths.blobs_dir).await
+                && let Ok(local_path) =
+                    download_tg_file(&http, &base, &token, file_id, &app.paths.blobs_dir).await
             {
                 images.push(ImageAttachment {
                     source: local_path,
@@ -319,118 +365,20 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                 continue;
             }
             if text.is_empty() {
-                text = "Inspect the attached image.".to_string();
+                text = "Inspecciona la imagen adjunta.".to_string();
             }
 
-            if text.starts_with("/status") {
-                if let Ok(Some(s)) = app.store.get_session(&active_session) {
-                    let reply = format!(
-                        "Session: {}\nMode: {}\nCWD: {}\nModel: {}\nRoute: {:?}\nSteps: {}/{}\nCache hit: {:.1}%",
-                        s.id,
-                        s.mode.as_str(),
-                        s.cwd,
-                        s.model,
-                        s.route,
-                        s.steps.iter().filter(|st| matches!(st.status, kaede_core::protocol::StepStatus::Done)).count(),
-                        s.steps.len(),
-                        s.usage.cache_hit_ratio() * 100.0
-                    );
-                    let _ = send_plain(&http, &base, chat_id, &reply).await;
-                }
-                continue;
-            }
-            if text.starts_with("/sessions") {
-                if let Ok(list) = app.store.list_sessions() {
-                    let lines: Vec<String> = list
-                        .into_iter()
-                        .take(12)
-                        .map(|s| {
-                            let mark = if s.id == active_session { "* " } else { "  " };
-                            format!("{mark}{} ({} msgs, {})", s.id, s.message_count, s.cwd)
-                        })
-                        .collect();
-                    let _ = send_plain(&http, &base, chat_id, &lines.join("\n")).await;
-                }
-                continue;
-            }
-            if text.starts_with("/tasks") {
-                if let Ok(Some(s)) = app.store.get_session(&active_session) {
-                    let subs = app.list_subagents_for_session(&active_session).await;
-                    let jobs = app.list_background_tasks_for_session(&active_session).await;
-                    let mut out = vec![format!("Session: {}", s.id)];
-                    if !s.steps.is_empty() {
-                        out.push("Steps:".to_string());
-                        for st in &s.steps {
-                            out.push(format!("  {} {}", st.status.symbol(), st.title));
-                        }
-                    }
-                    if !subs.is_empty() {
-                        out.push("Subagents:".to_string());
-                        for sub in subs {
-                            out.push(format!("  {} [{}] {:?}", sub.role, sub.type_name, sub.status));
-                        }
-                    }
-                    if !jobs.is_empty() {
-                        out.push("Background tasks:".to_string());
-                        for j in jobs {
-                            out.push(format!("  {} running={} ({}s) {}", j.id, j.running, j.elapsed_secs, j.command));
-                        }
-                    }
-                    if out.len() == 1 {
-                        out.push("No active steps, subagents, or background tasks.".to_string());
-                    }
-                    let _ = send_plain(&http, &base, chat_id, &out.join("\n")).await;
-                }
-                continue;
-            }
-            if text.starts_with("/unbind") {
-                let _ = app.store.remove_channel_binding(ChannelKind::Telegram, &peer_key);
-                let _ = send_plain(
-                    &http,
-                    &base,
-                    chat_id,
-                    "Session unbound. Next message will start in a clean fresh session.",
-                )
-                .await;
-                continue;
-            }
-
-            if let Some(cmd) = parse_control_command(&text) {
-                match app
-                    .handle_command(&active_session, cmd.clone(), ChannelKind::Telegram)
-                    .await
-                {
-                    Ok(reply) => {
-                        match cmd {
-                            ControlCommand::SwitchSession { session_id } => {
-                                let _ = app.store.set_channel_binding(
-                                    ChannelKind::Telegram,
-                                    &peer_key,
-                                    &session_id,
-                                    true,
-                                );
-                            }
-                            ControlCommand::NewSession { .. } => {
-                                if let Some(start) = reply.find('\'')
-                                    && let Some(end) = reply[start + 1..].find('\'')
-                                {
-                                    let new_id = &reply[start + 1..start + 1 + end];
-                                    let _ = app.store.set_channel_binding(
-                                        ChannelKind::Telegram,
-                                        &peer_key,
-                                        new_id,
-                                        false,
-                                    );
-                                }
-                            }
-                            _ => {}
-                        }
-                        let _ = send_plain(&http, &base, chat_id, &reply).await;
-                    }
-                    Err(err) => {
-                        let _ = send_plain(&http, &base, chat_id, &format!("Error: {err:#}")).await;
-                    }
-                }
+            if handle_telegram_slash_command(
+                &app,
+                &http,
+                &base,
+                chat_id,
+                &peer_key,
+                &active_session,
+                &text,
+            )
+            .await
+            {
                 continue;
             }
 
@@ -442,10 +390,22 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                     .await
                 {
                     Ok(summary) => {
-                        let _ = send_plain(&http, &base, chat_id, &format!("Recorded answer:\n{summary}")).await;
+                        let _ = send_html(
+                            &http,
+                            &base,
+                            chat_id,
+                            &format!("✅ <b>Respondido:</b>\n{}", escape_html_text(&summary)),
+                        )
+                        .await;
                     }
                     Err(err) => {
-                        let _ = send_plain(&http, &base, chat_id, &format!("Error: {err:#}")).await;
+                        let _ = send_html(
+                            &http,
+                            &base,
+                            chat_id,
+                            &format!("⚠️ <b>Error:</b> {}", escape_html_text(&format!("{err:#}"))),
+                        )
+                        .await;
                     }
                 }
                 continue;
@@ -460,6 +420,705 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
             });
         }
     }
+}
+
+async fn register_bot_commands(http: &Client, base: &str) {
+    let commands = json!([
+        { "command": "start", "description": "Iniciar Kaede en sesión limpia" },
+        { "command": "help", "description": "Mostrar los comandos disponibles" },
+        { "command": "new", "description": "Iniciar una sesión limpia nueva" },
+        { "command": "resume", "description": "Ver mensajes/tareas de la sesión o reanudar otra" },
+        { "command": "status", "description": "Ver estado, modelo, ruta y caché" },
+        { "command": "tasks", "description": "Ver checklist, subagentes y tareas activas" },
+        { "command": "mode", "description": "Cambiar modo build o plan" },
+        { "command": "model", "description": "Cambiar el modelo de la sesión" },
+        { "command": "cwd", "description": "Cambiar directorio de trabajo" },
+        { "command": "route", "description": "Cambiar entrega en vivo (all, tui, telegram)" },
+        { "command": "rename", "description": "Renombrar la sesión actual" },
+        { "command": "rewind", "description": "Deshacer el último turno" },
+        { "command": "compact", "description": "Comprimir turnos antiguos" },
+        { "command": "btw", "description": "Pregunta rápida sin interrumpir" },
+        { "command": "bind", "description": "Fijar este chat a una sesión" },
+        { "command": "unbind", "description": "Desvincular sesión para iniciar en limpio" },
+        { "command": "abort", "description": "Detener el agente en ejecución" }
+    ]);
+
+    for scope in [
+        json!({ "type": "default" }),
+        json!({ "type": "all_private_chats" }),
+        json!({ "type": "all_group_chats" }),
+    ] {
+        match http
+            .post(format!("{base}/setMyCommands"))
+            .json(&json!({ "commands": commands, "scope": scope }))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => {
+                tracing::info!(scope = %scope["type"], "Telegram setMyCommands updated");
+            }
+            Ok(resp) => {
+                let txt = resp.text().await.unwrap_or_default();
+                tracing::warn!(scope = %scope["type"], body = %txt, "Telegram setMyCommands rejected");
+            }
+            Err(err) => {
+                tracing::warn!(scope = %scope["type"], error = %err, "Telegram setMyCommands failed");
+            }
+        }
+    }
+}
+
+async fn handle_callback_query(
+    app: &Arc<DaemonApp>,
+    http: &Client,
+    base: &str,
+    cb: &Value,
+) {
+    let cb_id = cb.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let user_id = cb.pointer("/from/id").and_then(|v| v.as_i64()).unwrap_or(0);
+    let chat_id = cb
+        .pointer("/message/chat/id")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let message_id = cb
+        .pointer("/message/message_id")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let data = cb.get("data").and_then(|v| v.as_str()).unwrap_or("");
+
+    if chat_id == 0 || !is_allowed_telegram(app, user_id, chat_id) {
+        let _ = answer_callback(http, base, cb_id, "No autorizado").await;
+        return;
+    }
+    let peer_key = chat_id.to_string();
+
+    if let Some(target_sid) = data.strip_prefix("resume:") {
+        match app
+            .handle_command(
+                target_sid,
+                ControlCommand::SwitchSession {
+                    session_id: target_sid.to_string(),
+                },
+                ChannelKind::Telegram,
+            )
+            .await
+        {
+            Ok(_) => {
+                let _ = app
+                    .store
+                    .set_channel_binding(ChannelKind::Telegram, &peer_key, target_sid, true);
+                let _ = answer_callback(http, base, cb_id, "Sesión reanudada").await;
+                let msg = build_resume_summary_html(app, target_sid, true).await;
+                if !msg.is_empty() {
+                    if message_id > 0 && msg.chars().count() < CHUNK_CHARS {
+                        let _ = edit_html(http, base, chat_id, message_id, &msg).await;
+                    } else {
+                        let _ = send_html(http, base, chat_id, &msg).await;
+                    }
+                }
+            }
+            Err(err) => {
+                let _ = answer_callback(http, base, cb_id, "Error").await;
+                let _ = send_html(
+                    http,
+                    base,
+                    chat_id,
+                    &format!("⚠️ <b>Error:</b> {}", escape_html_text(&format!("{err:#}"))),
+                )
+                .await;
+            }
+        }
+        return;
+    }
+
+    if let Some(rest) = data.strip_prefix("q:") {
+        let parts: Vec<&str> = rest.split(':').collect();
+        if parts.len() == 3
+            && let (Ok(qi), Ok(oi)) = (parts[1].parse::<usize>(), parts[2].parse::<usize>())
+        {
+            let qid = parts[0];
+            if let Ok(active_sid) = app.resolve_peer_session(
+                ChannelKind::Telegram,
+                &peer_key,
+                &app.cfg.channels.telegram.default_session,
+            ) {
+                let mut answers = Vec::new();
+                for idx in 0..=qi {
+                    answers.push(if idx == qi { vec![oi] } else { Vec::new() });
+                }
+                match app.resolve_question(&active_sid, qid, answers, None).await {
+                    Ok(summary) => {
+                        let _ = answer_callback(http, base, cb_id, "Respuesta enviada").await;
+                        if message_id > 0 {
+                            let _ = edit_html(
+                                http,
+                                base,
+                                chat_id,
+                                message_id,
+                                &format!(
+                                    "✅ <b>Respondido:</b>\n{}",
+                                    escape_html_text(&summary)
+                                ),
+                            )
+                            .await;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = answer_callback(http, base, cb_id, "Pregunta expirada").await;
+                        let _ = send_html(
+                            http,
+                            base,
+                            chat_id,
+                            &format!("⚠️ {}", escape_html_text(&format!("{err:#}"))),
+                        )
+                        .await;
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    let _ = answer_callback(http, base, cb_id, "").await;
+}
+
+async fn handle_telegram_slash_command(
+    app: &Arc<DaemonApp>,
+    http: &Client,
+    base: &str,
+    chat_id: i64,
+    peer_key: &str,
+    active_session: &str,
+    text: &str,
+) -> bool {
+    let trimmed = text.trim();
+    if !trimmed.starts_with('/') {
+        return false;
+    }
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let cmd = parts
+        .next()
+        .unwrap_or("")
+        .split('@')
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
+    let arg = parts.next().map(str::trim).unwrap_or("");
+
+    match cmd.as_str() {
+        "/start" | "/help" => {
+            let html = format_help_html();
+            let _ = send_html(http, base, chat_id, &html).await;
+            true
+        }
+        "/status" => {
+            if let Ok(Some(s)) = app.store.get_session(active_session) {
+                let running = app.is_session_running(active_session).await;
+                let done = s
+                    .steps
+                    .iter()
+                    .filter(|st| matches!(st.status, StepStatus::Done | StepStatus::Skipped))
+                    .count();
+                let cache_pct = s.usage.cache_hit_ratio() * 100.0;
+                let state_str = if running { "Sí ⚡" } else { "No" };
+                let html = format!(
+                    "📊 <b>Estado de Kaede</b>\n\n\
+                     <b>ID de sesión:</b> <code>{}</code>\n\
+                     <b>Título:</b> {}\n\
+                     <b>Modo:</b> <code>{}</code>\n\
+                     <b>Modelo:</b> <code>{}</code>\n\
+                     <b>Directorio:</b> <code>{}</code>\n\
+                     <b>Ruta en vivo:</b> <code>{:?}</code>\n\
+                     <b>Mensajes:</b> {} · <b>Checklist:</b> {}/{}\n\
+                     <b>Caché de prompt:</b> {:.1}% (entrada {} · caché {} · salida {})\n\
+                     <b>Agente activo:</b> {}",
+                    escape_html_text(&s.id),
+                    escape_html_text(&s.title),
+                    escape_html_text(s.mode.as_str()),
+                    escape_html_text(&s.model),
+                    escape_html_text(&s.cwd),
+                    s.route,
+                    s.message_count,
+                    done,
+                    s.steps.len(),
+                    cache_pct,
+                    s.usage.input_tokens,
+                    s.usage.cache_read_tokens,
+                    s.usage.output_tokens,
+                    state_str
+                );
+                let _ = send_html(http, base, chat_id, &html).await;
+            }
+            true
+        }
+        "/sessions" => {
+            send_sessions_picker(app, http, base, chat_id, active_session, false).await;
+            true
+        }
+        "/resume" | "/session" | "/attach" | "/switch" | "/bind" if arg.is_empty() => {
+            send_sessions_picker(app, http, base, chat_id, active_session, true).await;
+            true
+        }
+        "/resume" => {
+            // Support `/resume <1-based index>` just like Hermes, OR `/resume <session_id>`.
+            let target_id = if let Ok(idx) = arg.parse::<usize>()
+                && idx >= 1
+                && let Ok(list) = app.store.list_sessions()
+                && let Some(chosen) = list.get(idx - 1)
+            {
+                chosen.id.clone()
+            } else {
+                arg.to_string()
+            };
+            match app
+                .handle_command(
+                    active_session,
+                    ControlCommand::SwitchSession {
+                        session_id: target_id.clone(),
+                    },
+                    ChannelKind::Telegram,
+                )
+                .await
+            {
+                Ok(_) => {
+                    let _ = app.store.set_channel_binding(
+                        ChannelKind::Telegram,
+                        peer_key,
+                        &target_id,
+                        true,
+                    );
+                    let html = build_resume_summary_html(app, &target_id, true).await;
+                    if !html.is_empty() {
+                        let _ = send_html(http, base, chat_id, &html).await;
+                    }
+                }
+                Err(err) => {
+                    let _ = send_html(
+                        http,
+                        base,
+                        chat_id,
+                        &format!("⚠️ <b>Error:</b> {}", escape_html_text(&format!("{err:#}"))),
+                    )
+                    .await;
+                }
+            }
+            true
+        }
+        "/tasks" => {
+            if let Ok(Some(s)) = app.store.get_session(active_session) {
+                let subs = app.list_subagents_for_session(active_session).await;
+                let jobs = app.list_background_tasks_for_session(active_session).await;
+                let mut html = format!(
+                    "🤖 <b>Tareas y progreso activos</b>\n\n<b>Sesión:</b> <code>{}</code>",
+                    escape_html_text(&s.id)
+                );
+                if !s.steps.is_empty() {
+                    let total = s.steps.len();
+                    let done = s
+                        .steps
+                        .iter()
+                        .filter(|st| matches!(st.status, StepStatus::Done | StepStatus::Skipped))
+                        .count();
+                    let pct = (done * 100) / total.max(1);
+                    let filled = (done * 10) / total.max(1);
+                    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled));
+                    let _ = write!(html, "\n<b>Progreso:</b> <code>[{bar}]</code> {done}/{total} ({pct}%)");
+                    for st in &s.steps {
+                        let _ = write!(
+                            html,
+                            "\n• {} {}",
+                            st.status.symbol(),
+                            escape_html_text(&st.title)
+                        );
+                    }
+                }
+                if !subs.is_empty() {
+                    let _ = write!(html, "\n\n<b>Subagentes ({}):</b>", subs.len());
+                    for sub in &subs {
+                        let sym = match sub.status {
+                            SubagentStatus::Running => "◐",
+                            SubagentStatus::Waiting | SubagentStatus::Completed => "✓",
+                            SubagentStatus::Failed | SubagentStatus::Killed => "✗",
+                        };
+                        let wt = if sub.workspace == "worktree" { " [wt]" } else { "" };
+                        let _ = write!(
+                            html,
+                            "\n• {sym} <b>{}</b> (<code>{}</code>){wt} — {:?}",
+                            escape_html_text(&sub.role),
+                            escape_html_text(&sub.type_name),
+                            sub.status
+                        );
+                    }
+                }
+                if !jobs.is_empty() {
+                    let _ = write!(html, "\n\n<b>Procesos en segundo plano ({}):</b>", jobs.len());
+                    for j in &jobs {
+                        let status = if j.running {
+                            format!("en ejecución · {}s", j.elapsed_secs)
+                        } else {
+                            format!("exit={}", j.exit_code.unwrap_or(0))
+                        };
+                        let _ = write!(
+                            html,
+                            "\n• <code>{}</code> ({status}) — <code>{}</code>",
+                            escape_html_text(&j.id),
+                            escape_html_text(&j.command)
+                        );
+                    }
+                }
+                if s.steps.is_empty() && subs.is_empty() && jobs.is_empty() {
+                    html.push_str("\nNo hay checklist ni tareas en ejecución.");
+                }
+                let _ = send_html(http, base, chat_id, &html).await;
+            }
+            true
+        }
+        "/unbind" => {
+            let _ = app
+                .store
+                .remove_channel_binding(ChannelKind::Telegram, peer_key);
+            let _ = send_html(
+                http,
+                base,
+                chat_id,
+                "✨ <b>Sesión desvinculada.</b>\nEl próximo mensaje iniciará una conversación nueva y limpia.",
+            )
+            .await;
+            true
+        }
+        "/btw" => {
+            if arg.is_empty() {
+                let _ = send_html(
+                    http,
+                    base,
+                    chat_id,
+                    "Uso: <code>/btw &lt;pregunta&gt;</code>\nResponde aparte usando el contexto actual sin alterar el historial.",
+                )
+                .await;
+            } else {
+                let btw_app = Arc::clone(app);
+                let btw_http = http.clone();
+                let btw_base = base.to_string();
+                let btw_sid = active_session.to_string();
+                let btw_q = arg.to_string();
+                tokio::spawn(async move {
+                    match btw_app.run_btw(&btw_sid, &btw_q).await {
+                        Ok(ans) => {
+                            let body = format!(
+                                "💬 <b>/btw:</b> <i>{}</i>\n\n{}",
+                                escape_html_text(&btw_q),
+                                to_telegram_html(&ans)
+                            );
+                            let _ = send_html(&btw_http, &btw_base, chat_id, &body).await;
+                        }
+                        Err(err) => {
+                            let _ = send_html(
+                                &btw_http,
+                                &btw_base,
+                                chat_id,
+                                &format!("⚠️ <b>Error /btw:</b> {}", escape_html_text(&format!("{err:#}"))),
+                            )
+                            .await;
+                        }
+                    }
+                });
+            }
+            true
+        }
+        _ => {
+            if let Some(parsed) = parse_control_command(text) {
+                match app
+                    .handle_command(active_session, parsed.clone(), ChannelKind::Telegram)
+                    .await
+                {
+                    Ok(reply) => {
+                        match parsed {
+                            ControlCommand::SwitchSession { ref session_id } => {
+                                let _ = app.store.set_channel_binding(
+                                    ChannelKind::Telegram,
+                                    peer_key,
+                                    session_id,
+                                    true,
+                                );
+                            }
+                            ControlCommand::NewSession { .. } => {
+                                if let Some(start) = reply.find('\'')
+                                    && let Some(end) = reply[start + 1..].find('\'')
+                                {
+                                    let new_id = &reply[start + 1..start + 1 + end];
+                                    let _ = app.store.set_channel_binding(
+                                        ChannelKind::Telegram,
+                                        peer_key,
+                                        new_id,
+                                        false,
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                        let formatted = format_command_reply_html(&parsed, &reply);
+                        let _ = send_html(http, base, chat_id, &formatted).await;
+                    }
+                    Err(err) => {
+                        let _ = send_html(
+                            http,
+                            base,
+                            chat_id,
+                            &format!("⚠️ <b>Error:</b> {}", escape_html_text(&format!("{err:#}"))),
+                        )
+                        .await;
+                    }
+                }
+                true
+            } else {
+                let _ = send_html(
+                    http,
+                    base,
+                    chat_id,
+                    &format!(
+                        "⚠️ Comando desconocido: <code>{}</code>\nUsa /help para ver los comandos disponibles.",
+                        escape_html_text(&cmd)
+                    ),
+                )
+                .await;
+                true
+            }
+        }
+    }
+}
+
+fn format_help_html() -> String {
+    "📖 <b>Comandos de Kaede</b>\n\n\
+     <b>Sesiones</b>\n\
+     • <code>/new [id]</code> — Iniciar sesión limpia\n\
+     • <code>/resume [id|n]</code> — Ver mensajes/tareas o reanudar sesión\n\
+     • <code>/rewind [n]</code> — Deshacer los últimos n turnos\n\
+     • <code>/rename &lt;título&gt;</code> — Renombrar sesión\n\
+     • <code>/bind &lt;id&gt;</code> / <code>/unbind</code> — Fijar o desvincular chat\n\n\
+     <b>Ejecución y estado</b>\n\
+     • <code>/status</code> — Estado, modelo, caché y tokens\n\
+     • <code>/tasks</code> — Checklist vivo, subagentes y procesos\n\
+     • <code>/mode &lt;build|plan&gt;</code> — Alternar entre Build y Plan (solo lectura)\n\
+     • <code>/model &lt;id&gt;</code> — Cambiar modelo activo\n\
+     • <code>/cwd &lt;ruta&gt;</code> — Cambiar directorio de trabajo\n\
+     • <code>/route &lt;all|origin|tui|telegram|whatsapp&gt;</code> — Entrega en vivo\n\
+     • <code>/btw &lt;pregunta&gt;</code> — Pregunta rápida aparte\n\
+     • <code>/compact</code> — Resumir turnos antiguos\n\
+     • <code>/abort</code> — Detener ejecución en curso"
+        .to_string()
+}
+
+fn format_command_reply_html(cmd: &ControlCommand, raw_reply: &str) -> String {
+    match cmd {
+        ControlCommand::NewSession { .. } => {
+            format!("✨ <b>Nueva sesión iniciada</b>\n<code>{}</code>", escape_html_text(raw_reply))
+        }
+        ControlCommand::Rewind { .. } => {
+            format!("↩️ <b>Turno revertido</b>\n{}", escape_html_text(raw_reply))
+        }
+        ControlCommand::SetModel { model } => {
+            format!("✓ Modelo cambiado a <code>{}</code>", escape_html_text(model))
+        }
+        ControlCommand::SetMode { mode } => {
+            format!("✓ Modo cambiado a <code>{}</code>", escape_html_text(mode.as_str()))
+        }
+        ControlCommand::SetCwd { cwd } => {
+            format!("📂 Directorio cambiado a <code>{}</code>", escape_html_text(cwd))
+        }
+        ControlCommand::RenameSession { title } => {
+            format!("✏️ Título actualizado: <b>{}</b>", escape_html_text(title))
+        }
+        ControlCommand::Abort => "⚡ <b>Detención solicitada.</b> Puedes continuar esta sesión.".to_string(),
+        ControlCommand::Compact => format!("🗜️ {}", escape_html_text(raw_reply)),
+        _ => format!("✓ {}", escape_html_text(raw_reply)),
+    }
+}
+
+fn clip_inline_preview(text: &str, max_chars: usize) -> String {
+    let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for (idx, ch) in single_line.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+async fn build_resume_summary_html(app: &DaemonApp, sid: &str, switched: bool) -> String {
+    let Ok(Some(s)) = app.store.get_session(sid) else {
+        return String::new();
+    };
+    let subs = app.list_subagents_for_session(sid).await;
+    let jobs = app.list_background_tasks_for_session(sid).await;
+    let msgs = app.store.get_messages(sid, Some(12)).unwrap_or_default();
+
+    let heading = if switched {
+        "↻ <b>Sesión reanudada</b>"
+    } else {
+        "💬 <b>Sesión actual</b>"
+    };
+    let mut html = format!(
+        "{heading}\n\
+         <b>{}</b> · <code>{}</code>\n\
+         <i>{} msgs · {} · {}</i>",
+        escape_html_text(&s.title),
+        escape_html_text(&s.id),
+        s.message_count,
+        escape_html_text(s.mode.as_str()),
+        escape_html_text(&s.cwd),
+    );
+
+    if !s.steps.is_empty() {
+        let done = s
+            .steps
+            .iter()
+            .filter(|st| matches!(st.status, StepStatus::Done | StepStatus::Skipped))
+            .count();
+        let _ = write!(html, "\n\n<b>Tareas ({done}/{}):</b>", s.steps.len());
+        for st in s.steps.iter().take(6) {
+            let _ = write!(
+                html,
+                "\n• {} {}",
+                st.status.symbol(),
+                escape_html_text(&st.title)
+            );
+        }
+    }
+    if !subs.is_empty() || !jobs.is_empty() {
+        let _ = write!(
+            html,
+            "\n<i>Subagentes: {} · Procesos: {}</i>",
+            subs.len(),
+            jobs.len()
+        );
+    }
+
+    let recent: Vec<_> = msgs
+        .into_iter()
+        .filter(|m| {
+            matches!(m.role.as_str(), "user" | "assistant") && !m.content.trim().is_empty()
+        })
+        .collect();
+    if recent.is_empty() {
+        html.push_str("\n\n<i>Sin mensajes todavía. Escribe para continuar.</i>");
+    } else {
+        html.push_str("\n\n<b>Mensajes recientes:</b>");
+        let start = recent.len().saturating_sub(4);
+        for m in &recent[start..] {
+            let who = if m.role == "user" { "Tú" } else { "Kaede" };
+            let snippet = clip_inline_preview(&m.content, 160);
+            let _ = write!(
+                html,
+                "\n• <b>{who}:</b> {}",
+                escape_html_text(&snippet)
+            );
+        }
+    }
+    html
+}
+
+async fn send_sessions_picker(
+    app: &DaemonApp,
+    http: &Client,
+    base: &str,
+    chat_id: i64,
+    active_session: &str,
+    show_current_context: bool,
+) {
+    let Ok(list) = app.store.list_sessions() else {
+        return;
+    };
+    let mut html = String::new();
+    if show_current_context {
+        let current = build_resume_summary_html(app, active_session, false).await;
+        if !current.is_empty() {
+            html.push_str(&current);
+            html.push_str("\n\n━━━━━━━━━━━━━━\n");
+        }
+    }
+    html.push_str("📋 <b>Sesiones disponibles</b>\n");
+    let mut kb_rows = Vec::new();
+    for (idx, s) in list.iter().take(10).enumerate() {
+        let mark = if s.id == active_session { "📌 " } else { "" };
+        let tasks_tag = if s.steps.is_empty() {
+            String::new()
+        } else {
+            let done = s
+                .steps
+                .iter()
+                .filter(|st| matches!(st.status, StepStatus::Done | StepStatus::Skipped))
+                .count();
+            format!(" · tareas {done}/{}", s.steps.len())
+        };
+        let _ = write!(
+            html,
+            "\n{}. {mark}<b>{}</b> · <code>{}</code>\n   <i>{} msgs{tasks_tag} · {} · {}</i>",
+            idx + 1,
+            escape_html_text(&s.title),
+            escape_html_text(&s.id),
+            s.message_count,
+            escape_html_text(s.mode.as_str()),
+            escape_html_text(&s.cwd),
+        );
+        if idx < 6 {
+            let label = format!("{}. {} ({})", idx + 1, s.id, s.message_count);
+            kb_rows.push(vec![json!({
+                "text": label,
+                "callback_data": format!("resume:{}", s.id)
+            })]);
+        }
+    }
+    html.push_str("\n\nUso: toca un botón o envía <code>/resume &lt;id|número&gt;</code>.");
+    let markup = if kb_rows.is_empty() {
+        None
+    } else {
+        Some(json!({ "inline_keyboard": kb_rows }))
+    };
+    let _ = send_html_with_markup(http, base, chat_id, &html, markup).await;
+}
+
+async fn send_question_prompt(
+    http: &Client,
+    base: &str,
+    chat_id: i64,
+    q: &PendingQuestion,
+) {
+    let mut html = String::from("❓ <b>Pregunta pendiente del agente</b>");
+    for (qi, item) in q.questions.iter().enumerate() {
+        if q.questions.len() > 1 {
+            let _ = write!(html, "\n\n<b>{}. {}</b>", qi + 1, escape_html_text(&item.question));
+        } else {
+            let _ = write!(html, "\n\n<b>{}</b>", escape_html_text(&item.question));
+        }
+        for (oi, opt) in item.options.iter().enumerate() {
+            let _ = write!(html, "\n  <code>[{}]</code> {}", oi + 1, escape_html_text(opt));
+        }
+    }
+    let single_simple = q.questions.len() == 1 && !q.questions[0].is_multi_select;
+    let markup = if single_simple && q.questions[0].options.len() <= 8 {
+        let rows: Vec<Value> = q.questions[0]
+            .options
+            .iter()
+            .enumerate()
+            .map(|(oi, opt)| {
+                let clipped: String = opt.chars().take(48).collect();
+                vec![json!({
+                    "text": format!("{} · {}", oi + 1, clipped),
+                    "callback_data": format!("q:{}:0:{}", q.id, oi)
+                })]
+                .into()
+            })
+            .collect();
+        html.push_str("\n\n<i>Toca un botón o escribe tu respuesta libre.</i>");
+        Some(json!({ "inline_keyboard": rows }))
+    } else {
+        html.push_str("\n\n<i>Responde con el número (ej: 1 o 1,2) o escribe una respuesta libre.</i>");
+        None
+    };
+    let _ = send_html_with_markup(http, base, chat_id, &html, markup).await;
 }
 
 fn is_allowed_telegram(app: &DaemonApp, user_id: i64, chat_id: i64) -> bool {
@@ -492,25 +1151,29 @@ fn resolve_target_chat(app: &DaemonApp, session_id: &str) -> Option<i64> {
 /// Telegram a reescribir el mensaje entero en cada tick.
 fn render_preview(draft: &ActiveDraft) -> String {
     let frame = SPINNER[draft.tick % SPINNER.len()];
+    let badge = draft
+        .step_badge
+        .as_deref()
+        .map(|b| format!(" · {b}"))
+        .unwrap_or_default();
     let status = format!(
-        "{frame} {} · {}",
+        "{frame} {}{badge} · {}",
         draft.activity.label(),
         format_elapsed(draft.started.elapsed())
     );
 
-    // Se conserva la cola: en un turno largo lo relevante es lo ultimo escrito.
     let body = tail_chars(&draft.buf, 3400);
     let body = ensure_closed_code_fences(&body);
     let body = to_telegram_html(&body);
 
     if body.trim().is_empty() {
-        format!("<i>{}</i>", escape_status(&status))
+        format!("<i>{}</i>", escape_html_text(&status))
     } else {
-        format!("<i>{}</i>\n\n{}", escape_status(&status), body)
+        format!("<i>{}</i>\n\n{}", escape_html_text(&status), body)
     }
 }
 
-fn escape_status(s: &str) -> String {
+fn escape_html_text(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
@@ -557,6 +1220,58 @@ async fn deliver_final_text(
 /// Si la Bot API rechaza las entidades (400 "can't parse entities"), reintenta
 /// como texto plano quitando las etiquetas: es preferible perder el formato a
 /// perder la respuesta entera.
+async fn send_html_with_markup(
+    http: &Client,
+    base: &str,
+    chat_id: i64,
+    html: &str,
+    reply_markup: Option<Value>,
+) -> anyhow::Result<i64> {
+    let mut payload = json!({
+        "chat_id": chat_id,
+        "text": html,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": true
+    });
+    if let Some(ref rm) = reply_markup {
+        payload["reply_markup"] = rm.clone();
+    }
+    let resp = http.post(format!("{base}/sendMessage")).json(&payload).send().await?;
+    let status = resp.status();
+    let val: Value = resp.json().await?;
+    if !status.is_success() || val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let desc = val.to_string();
+        if desc.contains("can't parse") || desc.contains("Unsupported start tag") {
+            let mut fallback = json!({
+                "chat_id": chat_id,
+                "text": strip_tags(html),
+                "disable_web_page_preview": true
+            });
+            if let Some(rm) = reply_markup {
+                fallback["reply_markup"] = rm;
+            }
+            let r2 = http.post(format!("{base}/sendMessage")).json(&fallback).send().await?;
+            let v2: Value = r2.json().await?;
+            return Ok(v2.pointer("/result/message_id").and_then(|v| v.as_i64()).unwrap_or(0));
+        }
+        anyhow::bail!("Telegram sendMessage failed ({status}): {desc}");
+    }
+    Ok(val.pointer("/result/message_id").and_then(|v| v.as_i64()).unwrap_or(0))
+}
+
+async fn answer_callback(http: &Client, base: &str, id: &str, text: &str) -> anyhow::Result<()> {
+    let mut payload = json!({ "callback_query_id": id });
+    if !text.is_empty() {
+        payload["text"] = json!(text);
+    }
+    let _ = http
+        .post(format!("{base}/answerCallbackQuery"))
+        .json(&payload)
+        .send()
+        .await?;
+    Ok(())
+}
+
 async fn send_html(http: &Client, base: &str, chat_id: i64, html: &str) -> anyhow::Result<i64> {
     match send_message(http, base, chat_id, html, Some("HTML")).await {
         Ok(mid) => Ok(mid),
@@ -674,10 +1389,6 @@ async fn edit_message(
     Ok(())
 }
 
-async fn send_plain(http: &Client, base: &str, chat_id: i64, text: &str) -> anyhow::Result<i64> {
-    send_message(http, base, chat_id, text, None).await
-}
-
 async fn send_chat_action(http: &Client, base: &str, chat_id: i64, action: &str) -> anyhow::Result<()> {
     let _ = http
         .post(format!("{base}/sendChatAction"))
@@ -755,14 +1466,27 @@ mod tests {
 
     fn draft(buf: &str, activity: Activity) -> ActiveDraft {
         ActiveDraft {
+            session_id: "tg-test".to_string(),
             chat_id: 1,
             message_id: None,
             buf: buf.to_string(),
             last_edit: Instant::now(),
             started: Instant::now(),
             activity,
+            step_badge: None,
             tick: 0,
         }
+    }
+
+    #[test]
+    fn help_and_command_templates_render_valid_html() {
+        let help = format_help_html();
+        assert!(help.contains("/resume"));
+        assert!(help.contains("/btw"));
+        assert!(!help.contains("/fork"));
+        let r = format_command_reply_html(&ControlCommand::Abort, "ok");
+        assert!(r.contains("Detención"));
+        assert_eq!(clip_inline_preview("hola\n\n  mundo", 20), "hola mundo");
     }
 
     #[test]

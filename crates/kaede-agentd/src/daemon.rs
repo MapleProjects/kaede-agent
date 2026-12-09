@@ -331,6 +331,20 @@ impl DaemonApp {
             .await
     }
 
+    pub async fn kill_background_job(
+        &self,
+        session_id: &str,
+        job_id: &str,
+    ) -> anyhow::Result<String> {
+        let msg = self.tool_registry().await.jobs().kill(job_id).await?;
+        let tasks = self.list_background_tasks_for_session(session_id).await;
+        self.emit(ServerEvent::BackgroundTaskUpdated {
+            session_id: session_id.to_string(),
+            tasks,
+        });
+        Ok(msg)
+    }
+
     pub async fn get_pending_question(&self, session_id: &str) -> Option<PendingQuestion> {
         let guard = self.pending_questions.lock().await;
         guard
@@ -425,6 +439,27 @@ impl DaemonApp {
                 });
                 Ok(format!("Created session '{}' (cwd={})", s.id, s.cwd))
             }
+            ControlCommand::Rewind { turns } => {
+                let _ = self.ensure_session(session_id, None)?;
+                let (removed, preview) = self.store.rewind_session(session_id, turns)?;
+                let s = self.ensure_session(session_id, None)?;
+                let msgs = self.store.get_messages(session_id, Some(80))?;
+                let subagents = self.list_subagents_for_session(session_id).await;
+                let background_tasks = self.list_background_tasks_for_session(session_id).await;
+                let pending_question = self.get_pending_question(session_id).await;
+                self.emit(ServerEvent::Snapshot {
+                    session: s,
+                    messages: msgs,
+                    running: self.is_session_running(session_id).await,
+                    subagents,
+                    background_tasks,
+                    pending_question,
+                });
+                let tail = preview
+                    .map(|p| format!(" (rolled back to \"{p}\")"))
+                    .unwrap_or_default();
+                Ok(format!("Rewound {removed} message(s){tail}"))
+            }
             ControlCommand::SetRoute { route } => {
                 let _ = self.ensure_session(session_id, None)?;
                 self.store.update_session_route(session_id, &route)?;
@@ -500,6 +535,36 @@ impl DaemonApp {
                 Ok(format!("Compacted {count} older messages"))
             }
         }
+    }
+
+    /// Answer an out-of-band `/btw` question using a read-only snapshot without mutating history.
+    pub async fn run_btw(&self, session_id: &str, question: &str) -> anyhow::Result<String> {
+        let session = self.ensure_session(session_id, None)?;
+        let history = self.store.get_messages(session_id, Some(24))?;
+        let sys = format!(
+            "{}\n\n[Side Question (/btw): answer concisely using existing conversation context without editing files or calling tools.]",
+            self.cfg.effective_system_prompt()
+        );
+        let mut api_msgs = self.build_api_messages(&sys, &history);
+        api_msgs.push(ChatMessage {
+            role: "user".to_string(),
+            content: Some(MessageContent::Text(question.to_string())),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        });
+        let res = self
+            .llm
+            .complete_text(&session.model, api_msgs, 0.2, 2048)
+            .await?;
+        let answer = res.content.trim().to_string();
+        self.emit(ServerEvent::BtwReply {
+            session_id: session_id.to_string(),
+            question: question.to_string(),
+            answer: answer.clone(),
+        });
+        Ok(answer)
     }
 
     /// Handle a user turn from any surface, streaming real-time events to all subscribers.

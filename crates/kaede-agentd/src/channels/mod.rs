@@ -15,10 +15,12 @@ pub fn parse_control_command(text: &str) -> Option<ControlCommand> {
     let arg = parts.next().map(str::trim).unwrap_or("");
 
     match cmd.as_str() {
-        "/session" | "/attach" | "/bind" if !arg.is_empty() => Some(ControlCommand::SwitchSession {
-            session_id: arg.to_string(),
-        }),
-        "/new" => Some(ControlCommand::NewSession {
+        "/resume" | "/session" | "/attach" | "/switch" | "/bind" if !arg.is_empty() => {
+            Some(ControlCommand::SwitchSession {
+                session_id: arg.to_string(),
+            })
+        }
+        "/new" | "/clear" => Some(ControlCommand::NewSession {
             session_id: if arg.is_empty() {
                 None
             } else {
@@ -26,6 +28,10 @@ pub fn parse_control_command(text: &str) -> Option<ControlCommand> {
             },
             cwd: None,
         }),
+        "/rewind" | "/undo" => {
+            let turns = arg.parse::<usize>().unwrap_or(1).max(1);
+            Some(ControlCommand::Rewind { turns })
+        }
         "/cwd" if !arg.is_empty() => Some(ControlCommand::SetCwd {
             cwd: arg.to_string(),
         }),

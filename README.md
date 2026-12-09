@@ -87,16 +87,20 @@ Scan the terminal QR code from WhatsApp Linked Devices, then restart `kaede-agen
 
 Works identically in the TUI, Telegram, and WhatsApp:
 
-- `/session <id>` or `/attach <id>` or `/bind <id>` — attach and pin the active session across channels
-- `/new [id]` or `/unbind` — start a brand-new clean session
-- `/mode plan|build` — toggle read-only exploration vs full editing mode (`Tab` in TUI)
+- `/resume [id]` or `/bind <id>` — list sessions or switch/pin the active session across channels
+- `/new [id]` or `/clear` or `/unbind` — start a brand-new clean session
+- `/rewind [n]` — roll back the last N turns
+- `/plan [task]` or `/mode plan|build` — toggle read-only exploration vs full editing mode (`Shift+Tab` in TUI)
+- `/diff` — inspect git diff inside interactive TUI viewer
+- `/btw <question>` — ask a quick side question without mutating session history
+- `/copy` — copy latest response to clipboard in TUI
 - `/route all|origin|telegram|whatsapp|tui` — change real-time delivery targets on the fly
 - `/cwd <path>` — change active workspace directory
 - `/model <id>` — switch model for the current session
 - `/rename <title>` — rename active session
 - `/compact` — summarize older turns to reclaim context
-- `/abort` — cancel the current in-flight run (`Ctrl+X` in TUI)
-- `/status` / `/sessions` / `/tasks` — inspect cache hit ratio, switch sessions (`Ctrl+S`), or list tasks/subagents (`Ctrl+T`)
+- `/abort` — cancel the current in-flight run (`Esc` / `Ctrl+X` in TUI)
+- `/status` / `/context` / `/tasks` — inspect cache hit ratio, switch sessions (`Ctrl+S`), or manage subagents and background jobs (`Ctrl+T`)
 
 ## Workspace Layout
 
