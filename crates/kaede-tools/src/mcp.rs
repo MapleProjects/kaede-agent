@@ -10,6 +10,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, oneshot};
 
+pub const CODEBASE_SERVER_NAME: &str = "codebase-memory-mcp";
+
 #[derive(Debug, Clone)]
 pub struct McpToolSpec {
     pub server: String,
@@ -281,7 +283,23 @@ impl McpManager {
     }
 
     pub fn eager_tools(&self) -> Vec<&McpToolSpec> {
-        self.tools.iter().filter(|t| !t.deferred).collect()
+        self.tools
+            .iter()
+            .filter(|t| !t.deferred && t.server != CODEBASE_SERVER_NAME)
+            .collect()
+    }
+
+    pub fn codebase_tools(&self) -> Vec<&McpToolSpec> {
+        self.tools
+            .iter()
+            .filter(|t| t.server == CODEBASE_SERVER_NAME)
+            .collect()
+    }
+
+    pub fn has_codebase_tool(&self, tool_name: &str) -> bool {
+        self.tools
+            .iter()
+            .any(|t| t.server == CODEBASE_SERVER_NAME && t.tool_name == tool_name)
     }
 
     pub fn has_deferred(&self) -> bool {
@@ -316,7 +334,7 @@ impl McpManager {
                 }
             })
             .collect();
-        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        scored.sort_by_key(|a| std::cmp::Reverse(a.0));
         scored.into_iter().take(limit.max(1)).map(|(_, t)| t).collect()
     }
 

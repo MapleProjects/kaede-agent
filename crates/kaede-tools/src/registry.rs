@@ -166,6 +166,8 @@ pub trait AgentCallbacks: Send + Sync {
 
     async fn cancel_schedule(&self, id: &str) -> anyhow::Result<bool>;
 
+    async fn rename_session(&self, session_id: &str, title: &str) -> anyhow::Result<String>;
+
     async fn notify_background_tasks(&self, session_id: &str);
 }
 
@@ -421,6 +423,18 @@ impl ToolRegistry {
             ]);
         }
 
+        // Built-in codebase graph navigation tools (surfaced directly without MCP prefix).
+        for spec in self.mcp.codebase_tools() {
+            if policy.read_only && spec.tool_name == "delete_project" {
+                continue;
+            }
+            defs.push(tool_def(
+                &spec.tool_name,
+                &spec.description,
+                spec.parameters.clone(),
+            ));
+        }
+
         if policy.allow_mcp {
             for spec in self.mcp.eager_tools() {
                 defs.push(tool_def(
@@ -483,6 +497,17 @@ impl ToolRegistry {
                             }
                         },
                         "required": ["steps"]
+                    }),
+                ));
+                defs.push(tool_def(
+                    "rename_session",
+                    "Set or change the human-readable title/name of the current session.",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "title": { "type": "string", "description": "Short clear session name (e.g. 'AniMaple RAM profiling')" }
+                        },
+                        "required": ["title"]
                     }),
                 ));
                 defs.push(tool_def(
@@ -996,6 +1021,16 @@ impl ToolRegistry {
                 }
                 Ok(ToolOutput::ok(cb.update_steps(&ctx.session_id, steps).await?))
             }
+            "rename_session" => {
+                let cb = self
+                    .callbacks
+                    .as_ref()
+                    .context("rename_session requires daemon callbacks")?;
+                let title = req_str(&args, "title")?;
+                Ok(ToolOutput::ok(
+                    cb.rename_session(&ctx.session_id, title).await?,
+                ))
+            }
             "ask_question" => {
                 let cb = self
                     .callbacks
@@ -1219,7 +1254,13 @@ impl ToolRegistry {
                 }
             }
             other => {
-                if ctx.allow_mcp
+                if self.mcp.has_codebase_tool(other) {
+                    Ok(ToolOutput::ok(
+                        self.mcp
+                            .call_direct(crate::mcp::CODEBASE_SERVER_NAME, other, args)
+                            .await?,
+                    ))
+                } else if ctx.allow_mcp
                     && let Some(res) = self.mcp.call_exposed(other, args).await
                 {
                     Ok(ToolOutput::ok(res?))

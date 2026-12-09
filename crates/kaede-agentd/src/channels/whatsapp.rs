@@ -84,7 +84,15 @@ pub async fn run_whatsapp_adapter(app: Arc<DaemonApp>) {
         let ev_app = Arc::clone(&app);
         let ev_tx = out_tx.clone();
         let ev_task = tokio::spawn(async move {
-            while let Ok(ev) = rx_events.recv().await {
+            loop {
+                let ev = match rx_events.recv().await {
+                    Ok(ev) => ev,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        tracing::warn!(lag = n, "WhatsApp event receiver lagged, continuing");
+                        continue;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                };
                 match ev {
                     ServerEvent::TurnStart {
                         session_id,

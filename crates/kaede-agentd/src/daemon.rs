@@ -103,8 +103,23 @@ impl DaemonApp {
             .collect();
         let llm = Arc::new(LlmClient::new(&cfg.provider, primary_key, fallback_keys)?);
 
-        let mcp = Arc::new(McpManager::connect_all(&cfg.mcp.servers).await);
-        let (events, _) = broadcast::channel(1024);
+        let mut effective_mcp = cfg.mcp.servers.clone();
+        if !effective_mcp.contains_key(kaede_tools::mcp::CODEBASE_SERVER_NAME)
+            && let Some(cmd) = discover_codebase_memory_bin(&paths)
+        {
+            effective_mcp.insert(
+                kaede_tools::mcp::CODEBASE_SERVER_NAME.to_string(),
+                kaede_core::config::McpServerConfig {
+                    command: cmd,
+                    args: vec!["serve".to_string()],
+                    env: Default::default(),
+                    deferred: false,
+                    timeout_secs: 120,
+                },
+            );
+        }
+        let mcp = Arc::new(McpManager::connect_all(&effective_mcp).await);
+        let (events, _) = broadcast::channel(4096);
 
         let mut builtin_defs = HashMap::new();
         builtin_defs.insert(
@@ -583,6 +598,17 @@ impl DaemonApp {
         abort.store(false, Ordering::SeqCst);
 
         let mut session = self.ensure_session(session_id, cwd_override.as_deref())?;
+        if !matches!(channel, ChannelKind::System | ChannelKind::Subagent)
+            && !user_text.trim().is_empty()
+            && session.title.ends_with(&format!("({})", session.id))
+            && let Some(auto_title) = derive_session_title(user_text)
+        {
+            let _ = self.store.update_session_title(session_id, &auto_title);
+            session.title = auto_title;
+            self.emit(ServerEvent::SessionUpdated {
+                session: session.clone(),
+            });
+        }
         if let Some(ref c) = cwd_override
             && c != &session.cwd
             && PathBuf::from(c).is_dir()
@@ -734,7 +760,8 @@ impl DaemonApp {
                 if abort.load(Ordering::SeqCst) {
                     break;
                 }
-                let preview: String = tc.arguments.chars().take(160).collect();
+                let max_prev = if tc.name == "bash" { 320 } else { 200 };
+                let preview: String = tc.arguments.chars().take(max_prev).collect();
                 self.emit(ServerEvent::ToolStart {
                     session_id: session_id.to_string(),
                     run_id: run_id.clone(),
@@ -1567,6 +1594,24 @@ impl AgentCallbacks for DaemonApp {
         self.store.cancel_schedule(id)
     }
 
+    async fn rename_session(&self, session_id: &str, title: &str) -> anyhow::Result<String> {
+        let clean: String = title
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(80)
+            .collect();
+        if clean.is_empty() {
+            anyhow::bail!("session title cannot be empty");
+        }
+        self.store.update_session_title(session_id, &clean)?;
+        if let Some(updated) = self.store.get_session(session_id)? {
+            self.emit(ServerEvent::SessionUpdated { session: updated });
+        }
+        Ok(format!("Session renamed to '{clean}'"))
+    }
+
     async fn notify_background_tasks(&self, session_id: &str) {
         let tasks = self.list_background_tasks_for_session(session_id).await;
         self.emit(ServerEvent::BackgroundTaskUpdated {
@@ -1574,6 +1619,44 @@ impl AgentCallbacks for DaemonApp {
             tasks,
         });
     }
+}
+
+fn derive_session_title(prompt: &str) -> Option<String> {
+    let single = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = single.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut clipped = String::new();
+    for ch in trimmed.chars().take(44) {
+        clipped.push(ch);
+    }
+    if trimmed.chars().count() > 44 {
+        if let Some(last_sp) = clipped.rfind(' ')
+            && last_sp > 16
+        {
+            clipped.truncate(last_sp);
+        }
+        clipped.push('…');
+    }
+    Some(clipped)
+}
+
+fn discover_codebase_memory_bin(paths: &KaedePaths) -> Option<String> {
+    if let Some(path_env) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            let candidate = dir.join(kaede_tools::mcp::CODEBASE_SERVER_NAME);
+            if candidate.is_file() {
+                return Some(candidate.display().to_string());
+            }
+        }
+    }
+    if let Some(local_bin) = paths.config_dir.parent().and_then(|c| c.parent()).map(|h| h.join(".local/bin").join(kaede_tools::mcp::CODEBASE_SERVER_NAME))
+        && local_bin.is_file()
+    {
+        return Some(local_bin.display().to_string());
+    }
+    None
 }
 
 fn format_question_answers(

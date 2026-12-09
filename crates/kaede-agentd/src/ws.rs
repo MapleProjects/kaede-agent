@@ -106,8 +106,17 @@ async fn handle_ws_client(app: Arc<DaemonApp>, socket: WebSocket) {
                 send_snapshot(&app, &subscribed_session, &out_tx).await;
             }
             ev = events_rx.recv() => {
-                if authed && let Ok(event) = ev && event_matches_session(&event, &subscribed_session) {
-                    let _ = out_tx.send(event);
+                match ev {
+                    Ok(event) => {
+                        if authed && event_matches_session(&event, &subscribed_session) {
+                            let _ = out_tx.send(event);
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        tracing::debug!(lag = n, "ws client lagged broadcast receiver");
+                        continue;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
             incoming = ws_rx.next() => {
@@ -174,8 +183,17 @@ async fn handle_unix_client(app: Arc<DaemonApp>, stream: tokio::net::UnixStream)
                 send_snapshot(&app, &subscribed_session, &out_tx).await;
             }
             ev = events_rx.recv() => {
-                if let Ok(event) = ev && event_matches_session(&event, &subscribed_session) {
-                    let _ = out_tx.send(event);
+                match ev {
+                    Ok(event) => {
+                        if event_matches_session(&event, &subscribed_session) {
+                            let _ = out_tx.send(event);
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        tracing::debug!(lag = n, "unix client lagged broadcast receiver");
+                        continue;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
             line_res = lines.next_line() => {

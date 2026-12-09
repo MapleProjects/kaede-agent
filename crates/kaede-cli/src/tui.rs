@@ -1676,12 +1676,16 @@ fn render_header(f: &mut ratatui::Frame, area: Rect, state: &TuiState, active_se
         .filter(|s| !s.is_empty())
         .unwrap_or(cwd);
 
-    let session_label = if !title.is_empty() && !title.contains("tui-") {
-        title
+    let session_label = if !title.is_empty() && !title.ends_with(&format!("({active_session})")) {
+        if active_session.is_empty() {
+            title.to_string()
+        } else {
+            format!("{title} ({active_session})")
+        }
     } else if !active_session.is_empty() {
-        active_session
+        active_session.to_string()
     } else {
-        "session"
+        "session".to_string()
     };
 
     let mut spans = vec![
@@ -1712,7 +1716,7 @@ fn render_header(f: &mut ratatui::Frame, area: Rect, state: &TuiState, active_se
         spans.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
         spans.push(Span::styled(
             session_label,
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(Color::LightCyan),
         ));
     }
 
@@ -1757,18 +1761,27 @@ fn render_feed(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
                 } else {
                     String::new()
                 };
-                let mut header = vec![Span::styled(
-                    "› ",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                )];
-                if !matches!(channel, ChannelKind::Tui | ChannelKind::Cli) {
-                    header.push(Span::styled(
-                        format!("[{channel}] "),
-                        Style::default().fg(Color::Cyan),
-                    ));
-                }
+                let (pill_label, pill_bg, msg_fg) = match channel {
+                    ChannelKind::Telegram => (" TG ", Color::Rgb(24, 118, 180), Color::LightCyan),
+                    ChannelKind::WhatsApp => (" WA ", Color::Rgb(24, 138, 72), Color::LightGreen),
+                    ChannelKind::Cron => (" CRON ", Color::Rgb(120, 72, 150), Color::LightMagenta),
+                    ChannelKind::System | ChannelKind::Subagent => {
+                        (" SYS ", Color::Rgb(95, 70, 40), Color::Yellow)
+                    }
+                    ChannelKind::Tui | ChannelKind::Cli => {
+                        (" YOU ", Color::Rgb(42, 48, 60), Color::White)
+                    }
+                };
+                let mut header = vec![
+                    Span::styled(
+                        pill_label,
+                        Style::default()
+                            .fg(Color::White)
+                            .bg(pill_bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(" "),
+                ];
                 if !img_badge.is_empty() {
                     header.push(Span::styled(img_badge, Style::default().fg(Color::Magenta)));
                     header.push(Span::raw(" "));
@@ -1776,7 +1789,7 @@ fn render_feed(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
                 header.push(Span::styled(
                     entry.body.clone(),
                     Style::default()
-                        .fg(Color::White)
+                        .fg(msg_fg)
                         .add_modifier(Modifier::BOLD),
                 ));
                 lines.push(Line::from(header));
@@ -1845,7 +1858,7 @@ fn render_feed(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
                 if state.show_reasoning {
                     render_expanded_trajectory(&mut lines, slice);
                 } else {
-                    render_compressed_trajectory(&mut lines, slice, is_live_tail, spin);
+                    render_compressed_trajectory(&mut lines, slice, &state.steps, is_live_tail, spin);
                 }
             }
         }
@@ -2149,7 +2162,10 @@ fn render_bottom_statusline(f: &mut ratatui::Frame, area: Rect, state: &TuiState
         parts.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
         if is_legacy {
             parts.push(Span::styled(
-                format!("prompt {} billed", format_tokens(s.usage.total_prompt_tokens())),
+                format!(
+                    "prompt {} (cache {cache_pct:.1}%)",
+                    format_tokens(s.usage.total_prompt_tokens())
+                ),
                 Style::default().fg(Color::LightCyan),
             ));
         } else {
@@ -2161,20 +2177,21 @@ fn render_bottom_statusline(f: &mut ratatui::Frame, area: Rect, state: &TuiState
                 ((active_ctx as f64 / max_ctx as f64) * 8.0).round().clamp(1.0, 8.0) as usize
             };
             let bar = format!("{}{}", "█".repeat(filled), "░".repeat(8 - filled));
+            let cache_note = if s.usage.last_prompt_tokens > 0 {
+                format!(
+                    " · cache {cache_pct:.1}%={}",
+                    format_tokens(s.usage.last_cache_read_tokens)
+                )
+            } else {
+                String::new()
+            };
             parts.push(Span::styled(
                 format!(
-                    "[{bar}] {}/{} ({ctx_pct:.1}%)",
+                    "[{bar}] {}/{} ({ctx_pct:.1}%{cache_note})",
                     format_tokens(active_ctx),
                     format_tokens(max_ctx)
                 ),
                 Style::default().fg(if ctx_pct > 75.0 { Color::Yellow } else { Color::LightCyan }),
-            ));
-        }
-        if s.usage.total_prompt_tokens() > 0 {
-            parts.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
-            parts.push(Span::styled(
-                format!("cache {cache_pct:.1}%"),
-                Style::default().fg(Color::Cyan),
             ));
         }
     }
@@ -2211,18 +2228,18 @@ fn render_bottom_statusline(f: &mut ratatui::Frame, area: Rect, state: &TuiState
     if running_jobs > 0 {
         parts.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
         parts.push(Span::styled(
-            format!("{running_jobs} bg job"),
+            format!("{running_jobs} bg"),
             Style::default().fg(Color::Green),
         ));
     }
 
     let traj_hint = if state.show_reasoning {
-        "Ctrl+O collapse"
+        "^O collapse"
     } else {
-        "Ctrl+O details"
+        "^O details"
     };
     parts.push(Span::styled(
-        format!(" │ /context · {traj_hint} · Ctrl+T tasks"),
+        format!(" │ /context · {traj_hint} · ^T"),
         Style::default().fg(Color::DarkGray),
     ));
 
@@ -2266,6 +2283,7 @@ fn format_tool_arg_brief(name: &str, raw: &str) -> String {
             "pattern",
             "qualified_name",
             "url",
+            "title",
             "tool",
             "server",
             "kind",
@@ -2273,7 +2291,7 @@ fn format_tool_arg_brief(name: &str, raw: &str) -> String {
         ] {
             if let Some(v) = obj.get(key).and_then(|v| v.as_str()) {
                 let single: String = v.split_whitespace().collect::<Vec<_>>().join(" ");
-                let clipped: String = single.chars().take(64).collect();
+                let clipped: String = single.chars().take(180).collect();
                 if !clipped.is_empty() {
                     return clipped;
                 }
@@ -2329,6 +2347,7 @@ fn summarize_trajectory_counts(slice: &[UiEntry]) -> (usize, usize, Vec<(String,
 fn render_compressed_trajectory(
     lines: &mut Vec<Line<'static>>,
     slice: &[UiEntry],
+    steps: &[StepItem],
     is_live_tail: bool,
     spin: &str,
 ) {
@@ -2344,7 +2363,20 @@ fn render_compressed_trajectory(
     }
 
     if is_live_tail {
-        // Show compact progress of completed calls + only the active in-flight call.
+        if let Some((idx, active_step)) = steps
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.status == StepStatus::InProgress)
+        {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  ◐ Step {}/{}: ", idx + 1, steps.len()),
+                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(active_step.title.clone(), Style::default().fg(Color::White)),
+            ]));
+        }
+        // Show compact progress of completed calls + full current active command.
         let mut active_call: Option<(&str, &str)> = None;
         for e in slice.iter().rev() {
             match &e.kind {
@@ -2383,7 +2415,7 @@ fn render_compressed_trajectory(
                     format!("  {spin} {short}"),
                     Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(arg_text, Style::default().fg(Color::DarkGray)),
+                Span::styled(arg_text, Style::default().fg(Color::Gray)),
             ]));
         }
         return;

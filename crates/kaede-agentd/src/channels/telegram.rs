@@ -4,8 +4,8 @@ use crate::channels::telegram_markdown::{
 use crate::channels::{parse_control_command, parse_question_reply, route_includes};
 use crate::daemon::DaemonApp;
 use kaede_core::protocol::{
-    ChannelKind, ControlCommand, ImageAttachment, MediaDelivery, PendingQuestion, ServerEvent,
-    StepStatus, SubagentStatus,
+    ChannelKind, ControlCommand, ImageAttachment, MediaDelivery, PendingQuestion, RouteTarget,
+    ServerEvent, StepItem, StepStatus, SubagentStatus,
 };
 use reqwest::{Client, multipart};
 use serde_json::{Value, json};
@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, broadcast::error::RecvError, mpsc};
 use uuid::Uuid;
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -22,7 +22,11 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 #[derive(Clone, Debug)]
 enum Activity {
     Thinking,
-    Tool(String),
+    Tool {
+        name: String,
+        command: String,
+        started: Instant,
+    },
     Writing,
 }
 
@@ -30,7 +34,7 @@ impl Activity {
     fn label(&self) -> String {
         match self {
             Activity::Thinking => "pensando".to_string(),
-            Activity::Tool(name) => format!("usando {}", short_tool_name(name)),
+            Activity::Tool { name, .. } => format!("usando {}", short_tool_name(name)),
             Activity::Writing => "escribiendo".to_string(),
         }
     }
@@ -38,6 +42,48 @@ impl Activity {
 
 fn short_tool_name(name: &str) -> String {
     name.rsplit("__").next().unwrap_or(name).to_string()
+}
+
+fn extract_tool_command_preview(name: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+        && let Some(obj) = val.as_object()
+    {
+        for key in [
+            "command",
+            "path",
+            "query",
+            "pattern",
+            "qualified_name",
+            "url",
+            "title",
+            "tool",
+            "server",
+        ] {
+            if let Some(v) = obj.get(key).and_then(|v| v.as_str()) {
+                let single: String = v.split_whitespace().collect::<Vec<_>>().join(" ");
+                let clipped: String = single.chars().take(180).collect();
+                if !clipped.is_empty() {
+                    return clipped;
+                }
+            }
+        }
+        if name == "update_steps"
+            && let Some(n) = obj.get("steps").and_then(|v| v.as_array()).map(|a| a.len())
+        {
+            return format!("{n} pasos");
+        }
+    }
+    trimmed
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(180)
+        .collect()
 }
 
 fn format_elapsed(d: Duration) -> String {
@@ -57,8 +103,51 @@ struct ActiveDraft {
     last_edit: Instant,
     started: Instant,
     activity: Activity,
-    step_badge: Option<String>,
+    steps: Vec<StepItem>,
+    recent_actions: Vec<(String, usize)>,
+    tool_count: usize,
     tick: usize,
+    dirty: bool,
+}
+
+impl ActiveDraft {
+    fn step_badge(&self) -> Option<String> {
+        if self.steps.is_empty() {
+            return None;
+        }
+        let done = self
+            .steps
+            .iter()
+            .filter(|s| matches!(s.status, StepStatus::Done | StepStatus::Skipped))
+            .count();
+        Some(format!("paso {done}/{}", self.steps.len()))
+    }
+}
+
+enum TgWork {
+    SendHtml {
+        chat_id: i64,
+        html: String,
+    },
+    SendChatAction {
+        chat_id: i64,
+        action: &'static str,
+    },
+    SendQuestion {
+        chat_id: i64,
+        question: PendingQuestion,
+    },
+    FlushDraft {
+        run_id: String,
+    },
+    FinishTurn {
+        run_id: String,
+        session_id: String,
+        source_channel: ChannelKind,
+        route: RouteTarget,
+        final_text: String,
+        media: Vec<MediaDelivery>,
+    },
 }
 
 pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
@@ -72,18 +161,27 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
     register_bot_commands(&http, &base).await;
 
     let drafts: Arc<Mutex<HashMap<String, ActiveDraft>>> = Arc::new(Mutex::new(HashMap::new()));
+    let (work_tx, mut work_rx) = mpsc::unbounded_channel::<TgWork>();
 
-    // Spawn outbound event subscriber (delivers live updates from any channel to Telegram).
+    // Fast non-blocking event collector: NEVER awaits HTTP calls so broadcast never lags or drops.
     {
-        let out_app = Arc::clone(&app);
-        let out_http = http.clone();
-        let out_base = base.clone();
-        let out_drafts = Arc::clone(&drafts);
-        let edit_interval = Duration::from_millis(app.cfg.channels.telegram.stream_edit_ms.max(400));
+        let ev_app = Arc::clone(&app);
+        let ev_drafts = Arc::clone(&drafts);
+        let tx = work_tx.clone();
+        let edit_interval =
+            Duration::from_millis(app.cfg.channels.telegram.stream_edit_ms.max(400));
         let mut rx = app.events.subscribe();
 
         tokio::spawn(async move {
-            while let Ok(ev) = rx.recv().await {
+            loop {
+                let ev = match rx.recv().await {
+                    Ok(ev) => ev,
+                    Err(RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, "Telegram broadcast receiver lagged, continuing");
+                        continue;
+                    }
+                    Err(RecvError::Closed) => break,
+                };
                 match ev {
                     ServerEvent::TurnStart {
                         session_id,
@@ -92,42 +190,32 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                         user_text,
                         ..
                     } => {
-                        let Ok(Some(sess)) = out_app.store.get_session(&session_id) else {
+                        let Ok(Some(sess)) = ev_app.store.get_session(&session_id) else {
                             continue;
                         };
                         if !route_includes(&sess.route, ChannelKind::Telegram, channel) {
                             continue;
                         }
-                        let Some(chat_id) = resolve_target_chat(&out_app, &session_id) else {
+                        let Some(chat_id) = resolve_target_chat(&ev_app, &session_id) else {
                             continue;
                         };
                         if channel != ChannelKind::Telegram {
                             let preview: String = user_text.chars().take(300).collect();
-                            let _ = send_html(
-                                &out_http,
-                                &out_base,
+                            let _ = tx.send(TgWork::SendHtml {
                                 chat_id,
-                                &format!(
+                                html: format!(
                                     "💬 <b>[{}]</b> {}",
                                     escape_html_text(channel.as_str()),
                                     escape_html_text(&preview)
                                 ),
-                            )
-                            .await;
+                            });
                         }
-                        let _ = send_chat_action(&out_http, &out_base, chat_id, "typing").await;
-                        let step_badge = if sess.steps.is_empty() {
-                            None
-                        } else {
-                            let done = sess
-                                .steps
-                                .iter()
-                                .filter(|s| matches!(s.status, StepStatus::Done))
-                                .count();
-                            Some(format!("paso {done}/{}", sess.steps.len()))
-                        };
-                        out_drafts.lock().await.insert(
-                            run_id,
+                        let _ = tx.send(TgWork::SendChatAction {
+                            chat_id,
+                            action: "typing",
+                        });
+                        ev_drafts.lock().await.insert(
+                            run_id.clone(),
                             ActiveDraft {
                                 session_id,
                                 chat_id,
@@ -136,71 +224,95 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                 last_edit: Instant::now() - edit_interval,
                                 started: Instant::now(),
                                 activity: Activity::Thinking,
-                                step_badge,
+                                steps: sess.steps,
+                                recent_actions: Vec::new(),
+                                tool_count: 0,
                                 tick: 0,
+                                dirty: true,
                             },
                         );
+                        let _ = tx.send(TgWork::FlushDraft { run_id });
                     }
                     ServerEvent::StepsUpdated { session_id, steps } => {
-                        let done = steps
-                            .iter()
-                            .filter(|s| matches!(s.status, StepStatus::Done))
-                            .count();
-                        let badge = if steps.is_empty() {
-                            None
-                        } else {
-                            Some(format!("paso {done}/{}", steps.len()))
-                        };
-                        let mut guard = out_drafts.lock().await;
-                        for draft in guard.values_mut() {
-                            if draft.session_id == session_id {
-                                draft.step_badge = badge.clone();
+                        let mut kick_ids = Vec::new();
+                        {
+                            let mut guard = ev_drafts.lock().await;
+                            for (rid, draft) in guard.iter_mut() {
+                                if draft.session_id == session_id {
+                                    draft.steps = steps.clone();
+                                    draft.dirty = true;
+                                    kick_ids.push(rid.clone());
+                                }
                             }
+                        }
+                        for run_id in kick_ids {
+                            let _ = tx.send(TgWork::FlushDraft { run_id });
                         }
                     }
                     ServerEvent::TextDelta { run_id, delta, .. } => {
-                        let mut guard = out_drafts.lock().await;
-                        let Some(draft) = guard.get_mut(&run_id) else {
-                            continue;
-                        };
-                        draft.buf.push_str(&delta);
-                        draft.activity = Activity::Writing;
-                        if draft.buf.len() >= 24 && draft.last_edit.elapsed() >= edit_interval {
-                            let preview = render_preview(draft);
-                            if let Some(mid) = draft.message_id {
-                                let _ = edit_html(&out_http, &out_base, draft.chat_id, mid, &preview).await;
-                            } else if let Ok(mid) =
-                                send_html(&out_http, &out_base, draft.chat_id, &preview).await
-                            {
-                                draft.message_id = Some(mid);
+                        let mut should_flush = false;
+                        {
+                            let mut guard = ev_drafts.lock().await;
+                            if let Some(draft) = guard.get_mut(&run_id) {
+                                draft.buf.push_str(&delta);
+                                draft.activity = Activity::Writing;
+                                draft.dirty = true;
+                                if draft.buf.len() >= 24 && draft.last_edit.elapsed() >= edit_interval {
+                                    should_flush = true;
+                                }
                             }
-                            draft.last_edit = Instant::now();
-                            draft.tick = draft.tick.wrapping_add(1);
+                        }
+                        if should_flush {
+                            let _ = tx.send(TgWork::FlushDraft { run_id });
                         }
                     }
-                    ServerEvent::ToolStart { run_id, name, .. } => {
-                        let mut guard = out_drafts.lock().await;
-                        let Some(draft) = guard.get_mut(&run_id) else {
-                            continue;
-                        };
-                        draft.activity = Activity::Tool(name);
-                        if draft.last_edit.elapsed() >= edit_interval {
-                            let preview = render_preview(draft);
-                            if let Some(mid) = draft.message_id {
-                                let _ = edit_html(&out_http, &out_base, draft.chat_id, mid, &preview).await;
-                            } else if let Ok(mid) =
-                                send_html(&out_http, &out_base, draft.chat_id, &preview).await
-                            {
-                                draft.message_id = Some(mid);
+                    ServerEvent::ToolStart {
+                        run_id,
+                        name,
+                        preview,
+                        ..
+                    } => {
+                        let cmd = extract_tool_command_preview(&name, &preview);
+                        let mut kick = false;
+                        {
+                            let mut guard = ev_drafts.lock().await;
+                            if let Some(draft) = guard.get_mut(&run_id) {
+                                draft.activity = Activity::Tool {
+                                    name,
+                                    command: cmd,
+                                    started: Instant::now(),
+                                };
+                                draft.dirty = true;
+                                if draft.last_edit.elapsed() >= Duration::from_millis(900) {
+                                    kick = true;
+                                }
                             }
-                            draft.last_edit = Instant::now();
-                            draft.tick = draft.tick.wrapping_add(1);
+                        }
+                        if kick {
+                            let _ = tx.send(TgWork::FlushDraft { run_id });
                         }
                     }
-                    ServerEvent::ToolResult { run_id, .. } => {
-                        let mut guard = out_drafts.lock().await;
+                    ServerEvent::ToolResult {
+                        run_id, name, ok, ..
+                    } => {
+                        let short = short_tool_name(&name);
+                        let label = if ok {
+                            format!("✓ {short}")
+                        } else {
+                            format!("✗ {short}")
+                        };
+                        let mut guard = ev_drafts.lock().await;
                         if let Some(draft) = guard.get_mut(&run_id) {
+                            draft.tool_count += 1;
+                            if let Some((_, c)) =
+                                draft.recent_actions.iter_mut().find(|(k, _)| k == &label)
+                            {
+                                *c += 1;
+                            } else {
+                                draft.recent_actions.push((label, 1));
+                            }
                             draft.activity = Activity::Thinking;
+                            draft.dirty = true;
                         }
                     }
                     ServerEvent::TurnComplete {
@@ -212,58 +324,175 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                         media,
                         ..
                     } => {
-                        let draft = out_drafts.lock().await.remove(&run_id);
-                        if !route_includes(&route, ChannelKind::Telegram, source_channel) {
-                            continue;
-                        }
-                        let chat_id = draft
-                            .as_ref()
-                            .map(|d| d.chat_id)
-                            .or_else(|| resolve_target_chat(&out_app, &session_id));
-                        let Some(chat_id) = chat_id else {
-                            continue;
-                        };
-                        let text = if final_text.trim().is_empty() {
-                            "⚠️ El procesamiento terminó, pero no se generó ninguna respuesta."
-                                .to_string()
-                        } else {
-                            final_text
-                        };
-                        deliver_final_text(
-                            &out_http,
-                            &out_base,
-                            chat_id,
-                            draft.and_then(|d| d.message_id),
-                            &text,
-                        )
-                        .await;
-                        for item in media {
-                            let _ = send_media_file(&out_http, &out_base, chat_id, &item).await;
-                        }
+                        let _ = tx.send(TgWork::FinishTurn {
+                            run_id,
+                            session_id,
+                            source_channel,
+                            route,
+                            final_text,
+                            media,
+                        });
                     }
                     ServerEvent::QuestionPrompt {
                         session_id,
                         question,
                     } => {
-                        if let Some(chat_id) = resolve_target_chat(&out_app, &session_id) {
-                            send_question_prompt(&out_http, &out_base, chat_id, &question).await;
+                        if let Some(chat_id) = resolve_target_chat(&ev_app, &session_id) {
+                            let _ = tx.send(TgWork::SendQuestion { chat_id, question });
                         }
                     }
                     ServerEvent::Error {
                         session_id,
                         message,
                     } => {
-                        if let Some(chat_id) = resolve_target_chat(&out_app, &session_id) {
-                            let _ = send_html(
-                                &out_http,
-                                &out_base,
+                        if let Some(chat_id) = resolve_target_chat(&ev_app, &session_id) {
+                            let _ = tx.send(TgWork::SendHtml {
                                 chat_id,
-                                &format!("⚠️ <b>Error:</b> {}", escape_html_text(&message)),
-                            )
-                            .await;
+                                html: format!(
+                                    "⚠️ <b>Error:</b> {}",
+                                    escape_html_text(&message)
+                                ),
+                            });
                         }
                     }
                     _ => {}
+                }
+            }
+        });
+    }
+
+    // Serialized Telegram outbound & live animation ticker task.
+    {
+        let out_app = Arc::clone(&app);
+        let out_http = http.clone();
+        let out_base = base.clone();
+        let out_drafts = Arc::clone(&drafts);
+        let edit_interval =
+            Duration::from_millis(app.cfg.channels.telegram.stream_edit_ms.max(400));
+
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(900));
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        let due: Vec<(String, i64, Option<i64>, String)> = {
+                            let mut guard = out_drafts.lock().await;
+                            let mut list = Vec::new();
+                            for (rid, draft) in guard.iter_mut() {
+                                let cadence = if draft.buf.is_empty() {
+                                    if draft.dirty {
+                                        Duration::from_millis(900)
+                                    } else {
+                                        Duration::from_millis(2000)
+                                    }
+                                } else {
+                                    edit_interval
+                                };
+                                if draft.last_edit.elapsed() >= cadence
+                                    && (draft.dirty || draft.buf.is_empty())
+                                {
+                                    draft.tick = draft.tick.wrapping_add(1);
+                                    draft.dirty = false;
+                                    draft.last_edit = Instant::now();
+                                    let preview = render_preview(draft);
+                                    list.push((rid.clone(), draft.chat_id, draft.message_id, preview));
+                                }
+                            }
+                            list
+                        };
+                        for (rid, chat_id, mid, preview) in due {
+                            if let Some(id) = mid {
+                                if let Err(err) = edit_html(&out_http, &out_base, chat_id, id, &preview).await {
+                                    tracing::debug!(error = %err, "Telegram draft tick edit skipped");
+                                }
+                            } else if let Ok(new_mid) = send_html(&out_http, &out_base, chat_id, &preview).await {
+                                let mut guard = out_drafts.lock().await;
+                                if let Some(d) = guard.get_mut(&rid) {
+                                    d.message_id = Some(new_mid);
+                                }
+                            }
+                        }
+                    }
+                    work = work_rx.recv() => {
+                        let Some(work) = work else { break; };
+                        match work {
+                            TgWork::SendHtml { chat_id, html } => {
+                                let _ = send_html(&out_http, &out_base, chat_id, &html).await;
+                            }
+                            TgWork::SendChatAction { chat_id, action } => {
+                                let _ = send_chat_action(&out_http, &out_base, chat_id, action).await;
+                            }
+                            TgWork::SendQuestion { chat_id, question } => {
+                                send_question_prompt(&out_http, &out_base, chat_id, &question).await;
+                            }
+                            TgWork::FlushDraft { run_id } => {
+                                let item = {
+                                    let mut guard = out_drafts.lock().await;
+                                    guard.get_mut(&run_id).and_then(|draft| {
+                                        let min_gap = if draft.buf.is_empty() {
+                                            Duration::from_millis(650)
+                                        } else {
+                                            edit_interval
+                                        };
+                                        if draft.message_id.is_some() && draft.last_edit.elapsed() < min_gap {
+                                            return None;
+                                        }
+                                        draft.tick = draft.tick.wrapping_add(1);
+                                        draft.dirty = false;
+                                        draft.last_edit = Instant::now();
+                                        Some((draft.chat_id, draft.message_id, render_preview(draft)))
+                                    })
+                                };
+                                if let Some((chat_id, mid, preview)) = item {
+                                    if let Some(id) = mid {
+                                        let _ = edit_html(&out_http, &out_base, chat_id, id, &preview).await;
+                                    } else if let Ok(new_mid) = send_html(&out_http, &out_base, chat_id, &preview).await {
+                                        let mut guard = out_drafts.lock().await;
+                                        if let Some(d) = guard.get_mut(&run_id) {
+                                            d.message_id = Some(new_mid);
+                                        }
+                                    }
+                                }
+                            }
+                            TgWork::FinishTurn {
+                                run_id,
+                                session_id,
+                                source_channel,
+                                route,
+                                final_text,
+                                media,
+                            } => {
+                                let draft = out_drafts.lock().await.remove(&run_id);
+                                if !route_includes(&route, ChannelKind::Telegram, source_channel) {
+                                    continue;
+                                }
+                                let chat_id = draft
+                                    .as_ref()
+                                    .map(|d| d.chat_id)
+                                    .or_else(|| resolve_target_chat(&out_app, &session_id));
+                                let Some(chat_id) = chat_id else {
+                                    continue;
+                                };
+                                let text = if final_text.trim().is_empty() {
+                                    "⚠️ El procesamiento terminó, pero no se generó ninguna respuesta."
+                                        .to_string()
+                                } else {
+                                    final_text
+                                };
+                                deliver_final_text(
+                                    &out_http,
+                                    &out_base,
+                                    chat_id,
+                                    draft.and_then(|d| d.message_id),
+                                    &text,
+                                )
+                                .await;
+                                for item in media {
+                                    let _ = send_media_file(&out_http, &out_base, chat_id, &item).await;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         });
@@ -1163,25 +1392,80 @@ fn resolve_target_chat(app: &DaemonApp, session_id: &str) -> Option<i64> {
 fn render_preview(draft: &ActiveDraft) -> String {
     let frame = SPINNER[draft.tick % SPINNER.len()];
     let badge = draft
-        .step_badge
-        .as_deref()
+        .step_badge()
         .map(|b| format!(" · {b}"))
         .unwrap_or_default();
-    let status = format!(
-        "{frame} {}{badge} · {}",
-        draft.activity.label(),
-        format_elapsed(draft.started.elapsed())
-    );
+    let elapsed = format_elapsed(draft.started.elapsed());
 
-    let body = tail_chars(&draft.buf, 3400);
-    let body = ensure_closed_code_fences(&body);
-    let body = to_telegram_html(&body);
-
-    if body.trim().is_empty() {
-        format!("<i>{}</i>", escape_html_text(&status))
-    } else {
-        format!("<i>{}</i>\n\n{}", escape_html_text(&status), body)
+    if !draft.buf.trim().is_empty() {
+        let status = format!("{frame} {}{badge} · {elapsed}", draft.activity.label());
+        let body = tail_chars(&draft.buf, 3300);
+        let body = ensure_closed_code_fences(&body);
+        let body = to_telegram_html(&body);
+        return format!("<i>{}</i>\n\n{}", escape_html_text(&status), body);
     }
+
+    let mut html = match &draft.activity {
+        Activity::Tool {
+            name,
+            command,
+            started,
+        } => {
+            let cmd_sec = format_elapsed(started.elapsed());
+            let mut s = format!(
+                "{frame} <b>Ejecutando</b> <code>{}</code> · {cmd_sec} <i>(total {elapsed})</i>",
+                escape_html_text(&short_tool_name(name))
+            );
+            if !command.is_empty() {
+                let _ = write!(s, "\n<pre>{}</pre>", escape_html_text(command));
+            }
+            s
+        }
+        Activity::Thinking => format!("{frame} <b>Pensando</b>{badge} · <i>{elapsed}</i>"),
+        Activity::Writing => format!("{frame} <b>Escribiendo</b>{badge} · <i>{elapsed}</i>"),
+    };
+
+    if !draft.steps.is_empty() {
+        let total = draft.steps.len();
+        let done = draft
+            .steps
+            .iter()
+            .filter(|st| matches!(st.status, StepStatus::Done | StepStatus::Skipped))
+            .count();
+        let pct = (done * 100) / total.max(1);
+        let filled = (done * 8) / total.max(1);
+        let bar = format!("{}{}", "█".repeat(filled), "░".repeat(8 - filled));
+        let _ = write!(html, "\n\n<b>Progreso:</b> <code>[{bar}]</code> {done}/{total} ({pct}%)");
+        for st in draft.steps.iter().take(6) {
+            let line = match st.status {
+                StepStatus::InProgress => format!("◐ <b>{}</b>", escape_html_text(&st.title)),
+                _ => format!("{} {}", st.status.symbol(), escape_html_text(&st.title)),
+            };
+            let _ = write!(html, "\n{line}");
+        }
+        if draft.steps.len() > 6 {
+            let _ = write!(html, "\n<i>… +{} pasos más</i>", draft.steps.len() - 6);
+        }
+    }
+
+    if !draft.recent_actions.is_empty() {
+        let recent: Vec<String> = draft
+            .recent_actions
+            .iter()
+            .rev()
+            .take(4)
+            .rev()
+            .map(|(k, c)| if *c > 1 { format!("{k} ×{c}") } else { k.clone() })
+            .collect();
+        let _ = write!(
+            html,
+            "\n\n<i>Actividad ({}): {}</i>",
+            draft.tool_count,
+            escape_html_text(&recent.join(" · "))
+        );
+    }
+
+    html
 }
 
 fn escape_html_text(s: &str) -> String {
@@ -1484,8 +1768,11 @@ mod tests {
             last_edit: Instant::now(),
             started: Instant::now(),
             activity,
-            step_badge: None,
+            steps: Vec::new(),
+            recent_actions: Vec::new(),
+            tool_count: 0,
             tick: 0,
+            dirty: false,
         }
     }
 
@@ -1510,9 +1797,19 @@ mod tests {
 
     #[test]
     fn preview_without_body_is_status_only() {
-        let d = draft("", Activity::Thinking);
+        let mut d = draft("", Activity::Tool {
+            name: "bash".into(),
+            command: "git status -s".into(),
+            started: Instant::now(),
+        });
+        d.steps = vec![StepItem {
+            title: "Auditar código".into(),
+            status: StepStatus::InProgress,
+        }];
         let out = render_preview(&d);
-        assert_eq!(out, "<i>⠋ pensando · 0s</i>");
+        assert!(out.contains("Ejecutando"), "got: {out}");
+        assert!(out.contains("git status -s"), "got: {out}");
+        assert!(out.contains("Auditar código"), "got: {out}");
     }
 
     #[test]
