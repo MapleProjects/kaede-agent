@@ -1,14 +1,14 @@
 use crate::mcp::McpManager;
 use crate::native::{
     EditOp, JobManager, edit_file_exact, edit_file_multi, find_files_in_dir,
-    generate_unified_diff, grep_in_dir, read_file_lines, resolve_path, run_bash_foreground,
-    web_fetch_url, write_file_content,
+    generate_unified_diff, grep_in_dir, read_file_lines, resolve_path,
+    run_bash_foreground_interruptible, web_fetch_url, write_file_content,
 };
 use anyhow::{Context, bail};
 use async_trait::async_trait;
 use kaede_core::config::AgentConfig;
 use kaede_core::protocol::{ImageAttachment, MediaDelivery, QuestionSpec, StepItem, StepStatus};
-use kaede_llm::{ToolDefinition, infer_image_mime, probe_image_file, types::ToolFunctionSpec};
+use kaede_llm::{CancelSignal, ToolDefinition, infer_image_mime, probe_image_file, types::ToolFunctionSpec};
 use kaede_memory::{
     DeleteRequest, KaedeMemory, RecallRequest, UpdateRequest, WriteRequest,
 };
@@ -25,6 +25,7 @@ pub struct ToolExecutionContext {
     pub read_only: bool,
     pub allow_mcp: bool,
     pub allow_subagents: bool,
+    pub cancel: Option<CancelSignal>,
 }
 
 impl ToolExecutionContext {
@@ -36,6 +37,7 @@ impl ToolExecutionContext {
             read_only: false,
             allow_mcp: true,
             allow_subagents: true,
+            cancel: None,
         }
     }
 }
@@ -802,7 +804,19 @@ impl ToolRegistry {
                             .get("timeout_secs")
                             .and_then(|v| v.as_u64())
                             .unwrap_or(self.cfg.tools.shell_timeout_secs);
-                        Ok(ToolOutput::ok(run_bash_foreground(cmd, &ctx.cwd, timeout).await?))
+                        let (out, yielded) = run_bash_foreground_interruptible(
+                            cmd,
+                            &ctx.cwd,
+                            timeout,
+                            ctx.cancel.as_ref(),
+                            &self.jobs,
+                            Some(&ctx.session_id),
+                        )
+                        .await?;
+                        if yielded && let Some(ref cb) = self.callbacks {
+                            cb.notify_background_tasks(&ctx.session_id).await;
+                        }
+                        Ok(ToolOutput::ok(out))
                     }
                     "spawn" => {
                         let cmd = req_str(&args, "command")?;

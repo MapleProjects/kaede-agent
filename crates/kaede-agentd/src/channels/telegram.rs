@@ -152,6 +152,7 @@ struct ActiveDraft {
     steps: Vec<StepItem>,
     recent_actions: Vec<(String, usize)>,
     tool_count: usize,
+    status_title: Option<&'static str>,
     retry_note: Option<String>,
     tick: usize,
     dirty: bool,
@@ -312,12 +313,57 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                 steps: sess.steps,
                                 recent_actions: Vec::new(),
                                 tool_count: 0,
+                                status_title: None,
                                 retry_note: None,
                                 tick: 0,
                                 dirty: true,
                             },
                         );
                         let _ = tx.send(TgWork::FlushDraft { run_id });
+                    }
+                    ServerEvent::TurnRedirected {
+                        session_id,
+                        run_id,
+                        channel,
+                        user_text,
+                        ..
+                    } => {
+                        let Ok(Some(sess)) = ev_app.store.get_session(&session_id) else {
+                            continue;
+                        };
+                        if !route_includes(&sess.route, ChannelKind::Telegram, channel) {
+                            continue;
+                        }
+                        if channel != ChannelKind::Telegram
+                            && let Some(chat_id) = resolve_target_chat(&ev_app, &session_id)
+                        {
+                            let preview = clip_inline_preview(&user_text, 240);
+                            let _ = tx.send(TgWork::SendHtml {
+                                chat_id,
+                                html: format!(
+                                    "<b>[{}]</b> <i>{}</i>",
+                                    escape_html_text(format_channel_label(channel)),
+                                    escape_html_text(&preview)
+                                ),
+                            });
+                        }
+                        let kicked = {
+                            let mut guard = ev_drafts.lock().await;
+                            if let Some(draft) = guard.get_mut(&run_id) {
+                                draft.buf.clear();
+                                draft.activity = Activity::Thinking;
+                                draft.last_tool_running = false;
+                                draft.status_title = Some("Redirigiendo");
+                                draft.retry_note = Some(clip_inline_preview(&user_text, 100));
+                                draft.dirty = true;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if kicked {
+                            let _ = tx.send(TgWork::FlushDraft { run_id });
+                        }
                     }
                     ServerEvent::StepsUpdated { session_id, steps } => {
                         let mut kick_ids = Vec::new();
@@ -342,6 +388,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                             if let Some(draft) = guard.get_mut(&run_id) {
                                 draft.buf.push_str(&delta);
                                 draft.activity = Activity::Writing;
+                                draft.status_title = None;
                                 draft.retry_note = None;
                                 draft.dirty = true;
                                 if draft.buf.len() >= 24 && draft.last_edit.elapsed() >= edit_interval {
@@ -396,6 +443,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                     name,
                                     started: Instant::now(),
                                 };
+                                draft.status_title = None;
                                 draft.retry_note = None;
                                 draft.dirty = true;
                                 if draft.last_edit.elapsed() >= Duration::from_millis(900) {
@@ -412,12 +460,20 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                         level,
                         message,
                     } => {
-                        if level == "warn" {
+                        let status_label = if level == "warn" {
+                            Some("Reconexión")
+                        } else if message.starts_with("Recibido (") {
+                            Some("Mensaje recibido")
+                        } else {
+                            None
+                        };
+                        if let Some(title) = status_label {
                             let mut kick_ids = Vec::new();
                             {
                                 let mut guard = ev_drafts.lock().await;
                                 for (rid, draft) in guard.iter_mut() {
                                     if draft.session_id == session_id {
+                                        draft.status_title = Some(title);
                                         draft.retry_note = Some(message.clone());
                                         draft.dirty = true;
                                         kick_ids.push(rid.clone());
@@ -879,7 +935,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
             let run_session = active_session.clone();
             tokio::spawn(async move {
                 let _ = run_app
-                    .run_turn(&run_session, &text, images, ChannelKind::Telegram, None)
+                    .submit_user_message(&run_session, &text, images, ChannelKind::Telegram, None)
                     .await;
             });
         }
@@ -1815,9 +1871,10 @@ fn render_preview(draft: &ActiveDraft) -> String {
     };
 
     if let Some(ref note) = draft.retry_note {
+        let label = draft.status_title.unwrap_or("Estado");
         let _ = write!(
             html,
-            "\n\n<b>Reconexión</b>\n<blockquote><i>{}</i></blockquote>",
+            "\n\n<b>{label}</b>\n<blockquote><i>{}</i></blockquote>",
             escape_html_text(&clip_inline_preview(note, 160))
         );
     }
@@ -2403,6 +2460,7 @@ mod tests {
             steps: Vec::new(),
             recent_actions: Vec::new(),
             tool_count: 0,
+            status_title: None,
             retry_note: None,
             tick: 0,
             dirty: false,

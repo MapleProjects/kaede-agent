@@ -367,6 +367,15 @@ async fn cmd_ask(
                 let _ = std::io::stdout().flush();
                 streamed = true;
             }
+            ServerEvent::TurnRedirected {
+                session_id,
+                channel,
+                user_text,
+                ..
+            } if session_id == session => {
+                println!("\n[{channel}] {user_text}");
+                streamed = false;
+            }
             ServerEvent::StepMessage {
                 session_id, text, ..
             } if session_id == session => {
@@ -485,25 +494,57 @@ async fn cmd_init(paths: &KaedePaths, force: bool) -> anyhow::Result<()> {
             .map(|p| p.display().to_string())
             .unwrap_or_else(|_| "kaede".to_string());
         let unit_path = cfg_dir.join("kaede-agentd.service");
-        let unit = format!(
-            "[Unit]\n\
-             Description=Kaede Agent Daemon\n\
-             After=network-online.target\n\
-             \n\
-             [Service]\n\
-             Type=simple\n\
-             ExecStart={exe} daemon\n\
-             Restart=always\n\
-             RestartSec=3\n\
-             \n\
-             [Install]\n\
-             WantedBy=default.target\n"
-        );
+        let unit = build_systemd_user_unit(&exe);
         std::fs::write(&unit_path, unit)?;
         println!("Installed systemd user unit template at {}", unit_path.display());
+
+        let reload_ok = Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .status()
+            .is_ok_and(|s| s.success());
+        let enable_ok = Command::new("systemctl")
+            .args(["--user", "enable", "kaede-agentd.service"])
+            .status()
+            .is_ok_and(|s| s.success());
+        if reload_ok && enable_ok {
+            println!("Enabled kaede-agentd.service in systemd user manager");
+        }
+        if let Ok(user) = std::env::var("USER")
+            && !user.trim().is_empty()
+        {
+            match Command::new("loginctl")
+                .args(["enable-linger", user.trim()])
+                .status()
+            {
+                Ok(s) if s.success() => {
+                    println!("Enabled systemd lingering for user '{}' (starts at boot before login)", user.trim());
+                }
+                Ok(_) | Err(_) => {
+                    println!("Note: run `loginctl enable-linger {}` if pre-login boot persistence is needed", user.trim());
+                }
+            }
+        }
     }
 
     Ok(())
+}
+
+fn build_systemd_user_unit(exe: &str) -> String {
+    format!(
+        "[Unit]\n\
+         Description=Kaede Agent Daemon\n\
+         After=network-online.target\n\
+         \n\
+         [Service]\n\
+         Type=simple\n\
+         Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/bin\n\
+         ExecStart={exe} daemon\n\
+         Restart=always\n\
+         RestartSec=3\n\
+         \n\
+         [Install]\n\
+         WantedBy=default.target\n"
+    )
 }
 
 fn dirs_systemd_user() -> Option<PathBuf> {
@@ -674,4 +715,17 @@ async fn cmd_doctor(cfg: &AgentConfig, paths: &KaedePaths) -> anyhow::Result<()>
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn systemd_user_unit_includes_local_bin_path_and_default_target() {
+        let unit = build_systemd_user_unit("/home/maple/.local/bin/kaede");
+        assert!(unit.contains("Environment=PATH=%h/.local/bin:%h/.cargo/bin:"));
+        assert!(unit.contains("ExecStart=/home/maple/.local/bin/kaede daemon"));
+        assert!(unit.contains("WantedBy=default.target"));
+    }
 }

@@ -422,6 +422,13 @@ pub enum ServerEvent {
         user_text: String,
         timestamp: String,
     },
+    TurnRedirected {
+        session_id: String,
+        run_id: String,
+        channel: ChannelKind,
+        user_text: String,
+        timestamp: String,
+    },
     MemoryPreflight {
         session_id: String,
         run_id: String,

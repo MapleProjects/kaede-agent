@@ -2,6 +2,7 @@ use anyhow::{Context, bail};
 use chrono::{DateTime, Datelike, Local, TimeZone, Timelike, Utc};
 use ignore::WalkBuilder;
 use kaede_core::protocol::BackgroundTaskInfo;
+use kaede_llm::CancelSignal;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -13,9 +14,10 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, mpsc};
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 /// Notification emitted when a background shell task terminates.
@@ -73,43 +75,22 @@ impl JobManager {
             .spawn()
             .context("failed to spawn background command")?;
 
-        let stdin = child.stdin.take();
         let out = Arc::new(Mutex::new(String::new()));
+        let _ = attach_child_output_readers(&mut child, Arc::clone(&out));
+        self.adopt_running_child(child, out, command, cwd, session_id).await
+    }
+
+    /// Register an already-running child process into the background job registry without killing it.
+    pub async fn adopt_running_child(
+        &self,
+        mut child: Child,
+        output: Arc<Mutex<String>>,
+        command: &str,
+        cwd: &Path,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<String> {
+        let stdin = child.stdin.take();
         let code = Arc::new(Mutex::new(None));
-
-        if let Some(mut stdout) = child.stdout.take() {
-            let out_buf = Arc::clone(&out);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                while let Ok(n) = stdout.read(&mut buf).await {
-                    if n == 0 {
-                        break;
-                    }
-                    let text = String::from_utf8_lossy(&buf[..n]);
-                    let mut guard = out_buf.lock().await;
-                    if guard.len() < 256_000 {
-                        guard.push_str(&text);
-                    }
-                }
-            });
-        }
-        if let Some(mut stderr) = child.stderr.take() {
-            let out_buf = Arc::clone(&out);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                while let Ok(n) = stderr.read(&mut buf).await {
-                    if n == 0 {
-                        break;
-                    }
-                    let text = String::from_utf8_lossy(&buf[..n]);
-                    let mut guard = out_buf.lock().await;
-                    if guard.len() < 256_000 {
-                        guard.push_str(&text);
-                    }
-                }
-            });
-        }
-
         let job_id = Uuid::new_v4().to_string()[..8].to_string();
         self.jobs.lock().await.insert(
             job_id.clone(),
@@ -118,7 +99,7 @@ impl JobManager {
                 command: command.to_string(),
                 cwd: cwd.display().to_string(),
                 started_at: Utc::now(),
-                output: out,
+                output,
                 exit_code: code,
                 stdin,
                 child: Some(child),
@@ -300,6 +281,40 @@ impl JobManager {
         }
         Ok(format!("Background job {job_id} already finished"))
     }
+}
+
+fn attach_child_output_readers(
+    child: &mut Child,
+    out: Arc<Mutex<String>>,
+) -> (Option<JoinHandle<()>>, Option<JoinHandle<()>>) {
+    let stdout_task = child
+        .stdout
+        .take()
+        .map(|stdout| spawn_pipe_reader(stdout, Arc::clone(&out)));
+    let stderr_task = child
+        .stderr
+        .take()
+        .map(|stderr| spawn_pipe_reader(stderr, out));
+    (stdout_task, stderr_task)
+}
+
+fn spawn_pipe_reader<R: AsyncRead + Unpin + Send + 'static>(
+    mut reader: R,
+    out: Arc<Mutex<String>>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = reader.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            let text = String::from_utf8_lossy(&buf[..n]);
+            let mut guard = out.lock().await;
+            if guard.len() < 256_000 {
+                guard.push_str(&text);
+            }
+        }
+    })
 }
 
 fn tail_chars(text: &str, max_chars: usize) -> String {
@@ -767,54 +782,102 @@ pub async fn run_bash_foreground(
     cwd: &Path,
     timeout_secs: u64,
 ) -> anyhow::Result<String> {
+    let (out, _) = run_bash_foreground_interruptible(
+        command,
+        cwd,
+        timeout_secs,
+        None,
+        &JobManager::default(),
+        None,
+    )
+    .await?;
+    Ok(out)
+}
+
+/// Run a foreground bash command that cleanly yields into `JobManager` if `cancel` triggers mid-execution.
+pub async fn run_bash_foreground_interruptible(
+    command: &str,
+    cwd: &Path,
+    timeout_secs: u64,
+    cancel: Option<&CancelSignal>,
+    jobs: &JobManager,
+    session_id: Option<&str>,
+) -> anyhow::Result<(String, bool)> {
     let mut child = Command::new("bash")
         .arg("-lc")
         .arg(command)
         .current_dir(cwd)
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
         .spawn()
         .context("failed to execute bash")?;
 
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
+    let out = Arc::new(Mutex::new(String::new()));
+    let (stdout_task, stderr_task) = attach_child_output_readers(&mut child, Arc::clone(&out));
+    let timeout = tokio::time::sleep(Duration::from_secs(timeout_secs.max(1)));
+    tokio::pin!(timeout);
 
-    let res = tokio::time::timeout(Duration::from_secs(timeout_secs.max(1)), async move {
-        let mut out_bytes = Vec::new();
-        let mut err_bytes = Vec::new();
-        if let Some(ref mut s) = stdout {
-            let _ = s.read_to_end(&mut out_bytes).await;
+    if let Some(sig) = cancel {
+        tokio::select! {
+            biased;
+            _ = sig.cancelled() => {
+                let job_id = jobs
+                    .adopt_running_child(child, Arc::clone(&out), command, cwd, session_id)
+                    .await?;
+                let partial = tail_chars(&out.lock().await, 4000);
+                return Ok((
+                    format!(
+                        "Foreground command yielded to background job_id={job_id} due to user interruption.\nOutput so far:\n{partial}"
+                    ),
+                    true,
+                ));
+            }
+            wait_res = child.wait() => {
+                let status = wait_res?;
+                drain_reader_handles(stdout_task, stderr_task).await;
+                let text = format_completed_output(status.code().unwrap_or(-1), &out.lock().await);
+                return Ok((text, false));
+            }
+            _ = &mut timeout => {
+                let _ = child.kill().await;
+                bail!("command timed out after {timeout_secs}s");
+            }
         }
-        if let Some(ref mut e) = stderr {
-            let _ = e.read_to_end(&mut err_bytes).await;
+    } else {
+        tokio::select! {
+            wait_res = child.wait() => {
+                let status = wait_res?;
+                drain_reader_handles(stdout_task, stderr_task).await;
+                let text = format_completed_output(status.code().unwrap_or(-1), &out.lock().await);
+                Ok((text, false))
+            }
+            _ = &mut timeout => {
+                let _ = child.kill().await;
+                bail!("command timed out after {timeout_secs}s");
+            }
         }
-        let status = child.wait().await?;
-        anyhow::Ok((status, out_bytes, err_bytes))
+    }
+}
+
+async fn drain_reader_handles(stdout: Option<JoinHandle<()>>, stderr: Option<JoinHandle<()>>) {
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        if let Some(h) = stdout {
+            let _ = h.await;
+        }
+        if let Some(h) = stderr {
+            let _ = h.await;
+        }
     })
     .await;
+}
 
-    match res {
-        Ok(Ok((status, out_b, err_b))) => {
-            let code = status.code().unwrap_or(-1);
-            let out_s = String::from_utf8_lossy(&out_b);
-            let err_s = String::from_utf8_lossy(&err_b);
-            let mut combined = format!("exit_code: {code}\n");
-            if !out_s.trim().is_empty() {
-                combined.push_str(&out_s);
-            }
-            if !err_s.trim().is_empty() {
-                if !combined.ends_with('\n') {
-                    combined.push('\n');
-                }
-                combined.push_str("stderr:\n");
-                combined.push_str(&err_s);
-            }
-            Ok(combined)
-        }
-        Ok(Err(e)) => Err(e),
-        Err(_) => bail!("command timed out after {timeout_secs}s"),
+fn format_completed_output(code: i32, combined_stream: &str) -> String {
+    let mut combined = format!("exit_code: {code}\n");
+    if !combined_stream.trim().is_empty() {
+        combined.push_str(combined_stream);
     }
+    combined
 }
 
 /// Fetch web page preferring local `obscura fetch`, falling back cleanly to `reqwest`.

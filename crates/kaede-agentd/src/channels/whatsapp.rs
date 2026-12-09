@@ -119,6 +119,30 @@ pub async fn run_whatsapp_adapter(app: Arc<DaemonApp>) {
                         }
                         let _ = ev_tx.send(json!({ "type": "typing", "jid": jid }));
                     }
+                    ServerEvent::TurnRedirected {
+                        session_id,
+                        channel,
+                        user_text,
+                        ..
+                    } => {
+                        let Ok(Some(sess)) = ev_app.store.get_session(&session_id) else {
+                            continue;
+                        };
+                        if !route_includes(&sess.route, ChannelKind::WhatsApp, channel) {
+                            continue;
+                        }
+                        if let Some(jid) = resolve_target_jid(&ev_app, &session_id) {
+                            if channel != ChannelKind::WhatsApp {
+                                let preview: String = user_text.chars().take(300).collect();
+                                let _ = ev_tx.send(json!({
+                                    "type": "send_text",
+                                    "jid": jid,
+                                    "text": format!("[{channel}] {preview}")
+                                }));
+                            }
+                            let _ = ev_tx.send(json!({ "type": "typing", "jid": jid }));
+                        }
+                    }
                     ServerEvent::StepMessage {
                         session_id,
                         source_channel,
@@ -426,7 +450,7 @@ pub async fn run_whatsapp_adapter(app: Arc<DaemonApp>) {
                     let sid = active_session.clone();
                     tokio::spawn(async move {
                         let _ = run_app
-                            .run_turn(&sid, &text, images, ChannelKind::WhatsApp, None)
+                            .submit_user_message(&sid, &text, images, ChannelKind::WhatsApp, None)
                             .await;
                     });
                 }

@@ -426,6 +426,15 @@ impl TuiState {
                 self.live_text.clear();
                 self.push(EntryKind::User { channel, images: 0 }, user_text);
             }
+            ServerEvent::TurnRedirected {
+                channel, user_text, ..
+            } => {
+                self.running = true;
+                self.active_tool = None;
+                self.live_reasoning.clear();
+                self.live_text.clear();
+                self.push(EntryKind::User { channel, images: 0 }, user_text);
+            }
             ServerEvent::MemoryPreflight {
                 top_score,
                 entities,

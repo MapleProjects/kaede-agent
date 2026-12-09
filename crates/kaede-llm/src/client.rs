@@ -6,8 +6,54 @@ use kaede_core::protocol::{ToolCallRecord, UsageMetrics};
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
+
+/// Cancellation handle allowing active turn redirection or `/abort` to interrupt in-flight LLM HTTP calls immediately.
+#[derive(Debug, Clone, Default)]
+pub struct CancelSignal {
+    flag: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl CancelSignal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn trigger(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub fn reset(&self) {
+        self.flag.store(false, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    /// Resolves immediately once triggered (registers listener before polling flag to prevent lost wakeups).
+    pub async fn cancelled(&self) {
+        loop {
+            let notified = self.notify.notified();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Outcome of a cancellable LLM streaming request.
+#[derive(Debug, Clone)]
+pub enum StreamOutcome {
+    Completed(CompletionResult),
+    Cancelled(CompletionResult),
+}
 
 /// Streaming deltas and transient retry notices emitted while an LLM completion is in flight.
 #[derive(Debug, Clone)]
@@ -83,6 +129,18 @@ impl LlmClient {
         req: &CompletionRequest,
         observer: Option<mpsc::UnboundedSender<StreamObserver>>,
     ) -> anyhow::Result<CompletionResult> {
+        match self.stream_chat_with_cancel(req, observer, None).await? {
+            StreamOutcome::Completed(res) | StreamOutcome::Cancelled(res) => Ok(res),
+        }
+    }
+
+    /// Stream chat completions with cooperative immediate cancellation (returning partial text/reasoning accumulated).
+    pub async fn stream_chat_with_cancel(
+        &self,
+        req: &CompletionRequest,
+        observer: Option<mpsc::UnboundedSender<StreamObserver>>,
+        cancel: Option<&CancelSignal>,
+    ) -> anyhow::Result<StreamOutcome> {
         let mut last_err = None;
         let max_attempts = 6u32;
         for (ep_idx, ep) in self.endpoints.iter().enumerate() {
@@ -93,12 +151,18 @@ impl LlmClient {
             };
 
             for attempt in 0..max_attempts {
+                if cancel.is_some_and(CancelSignal::is_cancelled) {
+                    return Ok(StreamOutcome::Cancelled(CompletionResult::default()));
+                }
                 match self
-                    .stream_once(ep, model, req, observer.as_ref())
+                    .stream_once(ep, model, req, observer.as_ref(), cancel)
                     .await
                 {
-                    Ok(res) => return Ok(res),
+                    Ok(outcome) => return Ok(outcome),
                     Err(err) => {
+                        if cancel.is_some_and(CancelSignal::is_cancelled) {
+                            return Ok(StreamOutcome::Cancelled(CompletionResult::default()));
+                        }
                         let transient = is_transient_llm_error(&err);
                         tracing::warn!(
                             provider = %ep.name,
@@ -136,7 +200,17 @@ impl LlmClient {
                                 reason,
                             });
                         }
-                        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                        if let Some(sig) = cancel {
+                            tokio::select! {
+                                biased;
+                                _ = sig.cancelled() => {
+                                    return Ok(StreamOutcome::Cancelled(CompletionResult::default()));
+                                }
+                                _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                            }
+                        } else {
+                            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                        }
                     }
                 }
             }
@@ -168,7 +242,8 @@ impl LlmClient {
         model: &str,
         req: &CompletionRequest,
         observer: Option<&mpsc::UnboundedSender<StreamObserver>>,
-    ) -> anyhow::Result<CompletionResult> {
+        cancel: Option<&CancelSignal>,
+    ) -> anyhow::Result<StreamOutcome> {
         let url = format!("{}/chat/completions", ep.base_url);
         let payload = build_payload(model, &req.messages, &req.tools, req.temperature, req.max_tokens);
 
@@ -183,7 +258,15 @@ impl LlmClient {
             builder = builder.bearer_auth(&ep.api_key);
         }
 
-        let resp = builder.send().await.context("LLM HTTP send failed")?;
+        let resp = if let Some(sig) = cancel {
+            tokio::select! {
+                biased;
+                _ = sig.cancelled() => return Ok(StreamOutcome::Cancelled(CompletionResult::default())),
+                res = builder.send() => res.context("LLM HTTP send failed")?,
+            }
+        } else {
+            builder.send().await.context("LLM HTTP send failed")?
+        };
         if !resp.status().is_success() {
             let status = resp.status();
             let retry_after = resp
@@ -203,7 +286,21 @@ impl LlmClient {
         let mut result = CompletionResult::default();
         let mut tool_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
 
-        while let Some(chunk_res) = stream.next().await {
+        loop {
+            let next_chunk = if let Some(sig) = cancel {
+                tokio::select! {
+                    biased;
+                    _ = sig.cancelled() => {
+                        return Ok(StreamOutcome::Cancelled(result));
+                    }
+                    chunk = stream.next() => chunk,
+                }
+            } else {
+                stream.next().await
+            };
+            let Some(chunk_res) = next_chunk else {
+                break;
+            };
             let bytes = chunk_res.context("stream chunk error")?;
             let chunk = String::from_utf8_lossy(&bytes);
             buffer.push_str(&chunk);
@@ -245,7 +342,7 @@ impl LlmClient {
             })
             .collect();
 
-        Ok(result)
+        Ok(StreamOutcome::Completed(result))
     }
 }
 
@@ -463,5 +560,81 @@ mod tests {
 
         let e400 = anyhow::anyhow!("provider x returned 400 Bad Request: invalid_request_error");
         assert!(!is_transient_llm_error(&e400));
+    }
+
+    #[tokio::test]
+    async fn stream_chat_with_cancel_aborts_sse_and_preserves_partial_text() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 2048];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf).await;
+            let chunk1 = "data: {\"choices\":[{\"delta\":{\"content\":\"Partial answer \"}}]}\n\n";
+            let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            sock.write_all(headers.as_bytes()).await.unwrap();
+            sock.write_all(chunk1.as_bytes()).await.unwrap();
+            sock.flush().await.unwrap();
+            // Hang the SSE stream intentionally so cancellation interrupts immediately.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let cfg = ProviderConfig {
+            name: "mock".to_string(),
+            base_url: format!("http://{addr}"),
+            api_key: "test".to_string(),
+            api_key_env: "".to_string(),
+            model: "mock-model".to_string(),
+            vision_model: "".to_string(),
+            supports_vision: false,
+            temperature: 0.0,
+            max_tokens: 128,
+            timeout_secs: 30,
+            fallbacks: Vec::new(),
+            ..ProviderConfig::default()
+        };
+        let client = LlmClient::new(&cfg, "test".to_string(), Vec::new()).unwrap();
+        let req = CompletionRequest {
+            model: "mock-model".to_string(),
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: Some(crate::MessageContent::Text("hi".to_string())),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            }],
+            tools: Vec::new(),
+            temperature: 0.0,
+            max_tokens: 128,
+        };
+
+        let cancel = CancelSignal::new();
+        let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = obs_rx.recv().await {
+                if matches!(ev, StreamObserver::Text(_)) {
+                    cancel_trigger.trigger();
+                    break;
+                }
+            }
+        });
+
+        let started = std::time::Instant::now();
+        let outcome = client
+            .stream_chat_with_cancel(&req, Some(obs_tx), Some(&cancel))
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        match outcome {
+            StreamOutcome::Cancelled(partial) => {
+                assert_eq!(partial.content, "Partial answer ");
+            }
+            StreamOutcome::Completed(_) => panic!("expected cancellation"),
+        }
     }
 }

@@ -12,8 +12,9 @@ use kaede_core::protocol::{
 };
 use kaede_core::store::{ScheduledJob, StateStore};
 use kaede_llm::{
-    ApiToolCall, ApiToolFunction, ChatMessage, CompletionRequest, ContentPart, LlmClient,
-    MessageContent, StreamObserver, build_payload, encode_image_attachment, types::ImageUrlRef,
+    ApiToolCall, ApiToolFunction, CancelSignal, ChatMessage, CompletionRequest, CompletionResult,
+    ContentPart, LlmClient, MessageContent, StreamObserver, StreamOutcome, build_payload,
+    encode_image_attachment, types::ImageUrlRef,
 };
 use kaede_memory::{KaedeMemory, WriteRequest};
 use kaede_tools::{
@@ -52,6 +53,91 @@ struct SubagentRecord {
     worktree_path: Option<PathBuf>,
 }
 
+/// Result of submitting a user turn to `DaemonApp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubmitOutcome {
+    RanTurn(String),
+    Steered { run_id: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunPhase {
+    Initializing,
+    StreamingLlm,
+    ExecutingTools,
+}
+
+#[derive(Debug, Clone)]
+struct PendingSteerItem {
+    text: String,
+    images: Vec<ImageAttachment>,
+    channel: ChannelKind,
+    cwd_override: Option<String>,
+}
+
+struct ActiveRunControl {
+    run_id: String,
+    phase: std::sync::Mutex<RunPhase>,
+    pending_steer: std::sync::Mutex<Vec<PendingSteerItem>>,
+    hard_abort: Arc<AtomicBool>,
+    redirect_signal: CancelSignal,
+    tool_yield_signal: CancelSignal,
+    compacting: AtomicBool,
+}
+
+impl ActiveRunControl {
+    fn new(run_id: String, hard_abort: Arc<AtomicBool>) -> Self {
+        Self {
+            run_id,
+            phase: std::sync::Mutex::new(RunPhase::Initializing),
+            pending_steer: std::sync::Mutex::new(Vec::new()),
+            hard_abort,
+            redirect_signal: CancelSignal::new(),
+            tool_yield_signal: CancelSignal::new(),
+            compacting: AtomicBool::new(false),
+        }
+    }
+
+    fn set_phase(&self, phase: RunPhase) {
+        *self.phase.lock().unwrap() = phase;
+    }
+
+    fn phase(&self) -> RunPhase {
+        *self.phase.lock().unwrap()
+    }
+
+    fn enqueue_steer(&self, item: PendingSteerItem) {
+        self.pending_steer.lock().unwrap().push(item);
+    }
+
+    fn has_pending_steer(&self) -> bool {
+        !self.pending_steer.lock().unwrap().is_empty()
+    }
+
+    fn drain_steer(&self) -> Vec<PendingSteerItem> {
+        std::mem::take(&mut *self.pending_steer.lock().unwrap())
+    }
+}
+
+/// Ensures `active_runs` never leaks an entry even on early error returns.
+struct ActiveRunGuard {
+    active_runs: Arc<std::sync::Mutex<HashMap<String, Arc<ActiveRunControl>>>>,
+    session_id: String,
+    run_id: String,
+}
+
+impl Drop for ActiveRunGuard {
+    fn drop(&mut self) {
+        let mut map = self.active_runs.lock().unwrap();
+        if map
+            .get(&self.session_id)
+            .is_some_and(|c| c.run_id == self.run_id)
+        {
+            map.remove(&self.session_id);
+        }
+    }
+}
+
 /// Shared central state of `kaede-agentd`.
 pub struct DaemonApp {
     pub cfg: AgentConfig,
@@ -63,6 +149,7 @@ pub struct DaemonApp {
     pub events: broadcast::Sender<ServerEvent>,
     session_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     abort_flags: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    active_runs: Arc<std::sync::Mutex<HashMap<String, Arc<ActiveRunControl>>>>,
     subagent_sem: Arc<Semaphore>,
     registry: Mutex<Option<Arc<ToolRegistry>>>,
     subagent_defs: Mutex<HashMap<String, SubagentDef>>,
@@ -156,6 +243,7 @@ impl DaemonApp {
             events,
             session_locks: Mutex::new(HashMap::new()),
             abort_flags: Mutex::new(HashMap::new()),
+            active_runs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             registry: Mutex::new(None),
             subagent_defs: Mutex::new(builtin_defs),
             subagent_records: Mutex::new(HashMap::new()),
@@ -538,6 +626,11 @@ impl DaemonApp {
             ControlCommand::Abort => {
                 let flag = self.abort_flag(session_id).await;
                 flag.store(true, Ordering::SeqCst);
+                if let Some(ctrl) = self.active_runs.lock().unwrap().get(session_id).cloned() {
+                    ctrl.hard_abort.store(true, Ordering::SeqCst);
+                    ctrl.redirect_signal.trigger();
+                    ctrl.tool_yield_signal.trigger();
+                }
                 self.emit(ServerEvent::Notice {
                     session_id: session_id.to_string(),
                     level: "warn".to_string(),
@@ -582,6 +675,186 @@ impl DaemonApp {
         Ok(answer)
     }
 
+    async fn has_active_subagents(&self, parent_session_id: &str) -> bool {
+        let guard = self.subagent_records.lock().await;
+        guard.values().any(|r| {
+            r.info.parent_session_id == parent_session_id
+                && matches!(r.info.status, SubagentStatus::Running)
+        })
+    }
+
+    /// Submit a user prompt from any surface: interrupts/steers an active turn immediately when busy.
+    pub async fn submit_user_message(
+        self: &Arc<Self>,
+        session_id: &str,
+        user_text: &str,
+        images: Vec<ImageAttachment>,
+        channel: ChannelKind,
+        cwd_override: Option<String>,
+    ) -> anyhow::Result<SubmitOutcome> {
+        let active = {
+            let runs = self.active_runs.lock().unwrap();
+            runs.get(session_id)
+                .filter(|c| !c.hard_abort.load(Ordering::SeqCst))
+                .map(|c| {
+                    c.enqueue_steer(PendingSteerItem {
+                        text: user_text.to_string(),
+                        images: images.clone(),
+                        channel,
+                        cwd_override: cwd_override.clone(),
+                    });
+                    Arc::clone(c)
+                })
+        };
+
+        if let Some(ctrl) = active {
+            let active_subs = self.has_active_subagents(session_id).await;
+            let is_compacting = ctrl.compacting.load(Ordering::SeqCst);
+            if !active_subs && !is_compacting {
+                match ctrl.phase() {
+                    RunPhase::Initializing | RunPhase::StreamingLlm => {
+                        ctrl.redirect_signal.trigger();
+                    }
+                    RunPhase::ExecutingTools => {
+                        ctrl.tool_yield_signal.trigger();
+                    }
+                }
+            }
+            let notice_msg = if active_subs || is_compacting {
+                format!("Recibido ({channel}): se entregará en el siguiente paso sin cancelar subagentes.")
+            } else {
+                format!("Recibido ({channel}): redirigiendo turno en curso...")
+            };
+            self.emit(ServerEvent::Notice {
+                session_id: session_id.to_string(),
+                level: "info".to_string(),
+                message: notice_msg,
+            });
+            return Ok(SubmitOutcome::Steered {
+                run_id: ctrl.run_id.clone(),
+            });
+        }
+
+        let res = self
+            .run_turn(session_id, user_text, images, channel, cwd_override)
+            .await?;
+        Ok(SubmitOutcome::RanTurn(res))
+    }
+
+    /// Persist steered mid-turn user message(s) into history while keeping strict role alternation.
+    async fn inject_steer_batch(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        ctrl: &ActiveRunControl,
+        partial_assistant: Option<&CompletionResult>,
+        items: Vec<PendingSteerItem>,
+        seen_tool_calls: &mut HashSet<String>,
+    ) -> anyhow::Result<ChannelKind> {
+        let steer_channel = items.last().map(|i| i.channel).unwrap_or(ChannelKind::Cli);
+        let mut combined_parts = Vec::new();
+        let mut combined_images = Vec::new();
+        for item in items {
+            if let Some(ref cwd) = item.cwd_override
+                && PathBuf::from(cwd).is_dir()
+            {
+                let _ = self.store.update_session_cwd(session_id, cwd);
+            }
+            if !item.text.trim().is_empty() {
+                combined_parts.push(item.text.trim().to_string());
+            }
+            combined_images.extend(item.images);
+        }
+        let mut combined_text = combined_parts.join("\n\n[Mensaje adicional]\n");
+        if combined_text.is_empty() && !combined_images.is_empty() {
+            combined_text = "Inspecciona la imagen adjunta.".to_string();
+        }
+
+        let last_role = self
+            .store
+            .get_messages(session_id, Some(1))?
+            .pop()
+            .map(|m| m.role);
+        let partial_visible = partial_assistant
+            .map(|p| p.content.trim())
+            .filter(|s| !s.is_empty());
+
+        match last_role.as_deref() {
+            Some("user") => {
+                // Keep strict alternation cleanly; never replay raw chain-of-thought.
+                let placeholder = partial_visible
+                    .unwrap_or("[Respuesta interrumpida por nuevo mensaje del usuario]");
+                self.store.append_message(
+                    session_id,
+                    "assistant",
+                    placeholder,
+                    "",
+                    &[],
+                    None,
+                    None,
+                    &[],
+                    None,
+                    steer_channel,
+                )?;
+            }
+            Some("tool") => {
+                if let Some(vis) = partial_visible {
+                    self.store.append_message(
+                        session_id,
+                        "assistant",
+                        vis,
+                        "",
+                        &[],
+                        None,
+                        None,
+                        &[],
+                        None,
+                        steer_channel,
+                    )?;
+                }
+            }
+            _ => {}
+        }
+
+        let preflight = self.memory.preflight("user", &combined_text).await;
+        let preflight_ctx = preflight.as_ref().map(|p| p.block.clone());
+        if let Some(ref pf) = preflight {
+            self.emit(ServerEvent::MemoryPreflight {
+                session_id: session_id.to_string(),
+                run_id: run_id.to_string(),
+                top_score: pf.top_score,
+                entities: pf.entities.clone(),
+                injected_chars: pf.block.len(),
+            });
+        }
+
+        self.store.append_message(
+            session_id,
+            "user",
+            &combined_text,
+            "",
+            &[],
+            None,
+            None,
+            &combined_images,
+            preflight_ctx.as_deref(),
+            steer_channel,
+        )?;
+        seen_tool_calls.clear();
+        ctrl.redirect_signal.reset();
+        ctrl.tool_yield_signal.reset();
+
+        self.emit(ServerEvent::TurnRedirected {
+            session_id: session_id.to_string(),
+            run_id: run_id.to_string(),
+            channel: steer_channel,
+            user_text: combined_text,
+            timestamp: Utc::now().to_rfc3339(),
+        });
+
+        Ok(steer_channel)
+    }
+
     /// Handle a user turn from any surface, streaming real-time events to all subscribers.
     pub async fn run_turn(
         self: &Arc<Self>,
@@ -618,6 +891,17 @@ impl DaemonApp {
         }
 
         let run_id = Uuid::new_v4().to_string()[..8].to_string();
+        let ctrl = Arc::new(ActiveRunControl::new(run_id.clone(), Arc::clone(&abort)));
+        self.active_runs
+            .lock()
+            .unwrap()
+            .insert(session_id.to_string(), Arc::clone(&ctrl));
+        let _active_guard = ActiveRunGuard {
+            active_runs: Arc::clone(&self.active_runs),
+            session_id: session_id.to_string(),
+            run_id: run_id.clone(),
+        };
+
         self.emit(ServerEvent::TurnStart {
             session_id: session_id.to_string(),
             run_id: run_id.clone(),
@@ -668,6 +952,7 @@ impl DaemonApp {
         let mut seen_tool_calls: HashSet<String> = HashSet::new();
         let mut used_tools = false;
         let mut step = 0usize;
+        let mut active_channel = channel;
         const MAX_MEDIA_PER_TURN: usize = 16;
 
         loop {
@@ -684,7 +969,26 @@ impl DaemonApp {
                 break;
             }
 
+            let pre_items = ctrl.drain_steer();
+            if !pre_items.is_empty() {
+                active_channel = self
+                    .inject_steer_batch(
+                        session_id,
+                        &run_id,
+                        &ctrl,
+                        None,
+                        pre_items,
+                        &mut seen_tool_calls,
+                    )
+                    .await?;
+            }
+
             let history = self.store.get_messages(session_id, None)?;
+            let current_cwd = self
+                .store
+                .get_session(session_id)?
+                .map(|s| PathBuf::from(s.cwd))
+                .unwrap_or_else(|| cwd_path.clone());
             let has_images = history.iter().any(|m| !m.images.is_empty());
             let model_name = if has_images && !self.cfg.provider.vision_model.trim().is_empty() {
                 self.cfg.provider.vision_model.clone()
@@ -692,13 +996,9 @@ impl DaemonApp {
                 session.model.clone()
             };
 
-            let mut req = self.prepare_bounded_request(
-                session_id,
-                &system_prompt,
-                &model_name,
-                &tools,
-                &history,
-            ).await?;
+            let mut req = self
+                .prepare_bounded_request(session_id, &system_prompt, &model_name, &tools, &history)
+                .await?;
 
             let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
             let events_tx = self.events.clone();
@@ -739,19 +1039,31 @@ impl DaemonApp {
                 }
             });
 
-            let mut completion = self.llm.stream_chat(&req, Some(obs_tx.clone())).await;
-            if let Err(ref err) = completion
+            ctrl.set_phase(RunPhase::StreamingLlm);
+            let mut outcome = self
+                .llm
+                .stream_chat_with_cancel(&req, Some(obs_tx.clone()), Some(&ctrl.redirect_signal))
+                .await;
+            if let Err(ref err) = outcome
                 && is_payload_too_large_error(err)
             {
-                tracing::warn!(session_id, "LLM returned 413 Payload Too Large; auto-compacting and stripping older images");
+                tracing::warn!(
+                    session_id,
+                    "LLM returned 413 Payload Too Large; auto-compacting and stripping older images"
+                );
                 let _ = self.events.send(ServerEvent::Notice {
                     session_id: session_id.to_string(),
                     level: "warn".into(),
-                    message: "Contexto pesado detectado (413), comprimiendo historial y reintentando".into(),
+                    message: "Contexto pesado detectado (413), comprimiendo historial y reintentando"
+                        .into(),
                 });
+                ctrl.compacting.store(true, Ordering::SeqCst);
                 let _ = self.compact_session(session_id).await;
+                ctrl.compacting.store(false, Ordering::SeqCst);
+
                 let fresh_hist = self.store.get_messages(session_id, None)?;
-                let api_messages = self.build_api_messages_with_image_limit(&system_prompt, &fresh_hist, 0);
+                let api_messages =
+                    self.build_api_messages_with_image_limit(&system_prompt, &fresh_hist, 0);
                 req = CompletionRequest {
                     model: model_name.clone(),
                     messages: api_messages,
@@ -759,13 +1071,42 @@ impl DaemonApp {
                     temperature: self.cfg.provider.temperature,
                     max_tokens: self.cfg.provider.max_tokens,
                 };
-                completion = self.llm.stream_chat(&req, Some(obs_tx.clone())).await;
+                outcome = self
+                    .llm
+                    .stream_chat_with_cancel(
+                        &req,
+                        Some(obs_tx.clone()),
+                        Some(&ctrl.redirect_signal),
+                    )
+                    .await;
             }
             drop(obs_tx);
             let _ = forwarder.await;
 
-            let completion = match completion {
-                Ok(res) => res,
+            let completion = match outcome {
+                Ok(StreamOutcome::Completed(res)) => res,
+                Ok(StreamOutcome::Cancelled(partial)) => {
+                    if abort.load(Ordering::SeqCst) {
+                        final_text = "[Aborted by user]".to_string();
+                        break;
+                    }
+                    let steered = ctrl.drain_steer();
+                    if !steered.is_empty() {
+                        active_channel = self
+                            .inject_steer_batch(
+                                session_id,
+                                &run_id,
+                                &ctrl,
+                                Some(&partial),
+                                steered,
+                                &mut seen_tool_calls,
+                            )
+                            .await?;
+                    } else {
+                        ctrl.redirect_signal.reset();
+                    }
+                    continue;
+                }
                 Err(err) => {
                     let msg = format!("LLM error: {err:#}");
                     self.emit(ServerEvent::Error {
@@ -791,10 +1132,53 @@ impl DaemonApp {
                 None,
                 &[],
                 None,
-                channel,
+                active_channel,
             )?;
 
             if completion.tool_calls.is_empty() {
+                // Atomically check leftover steer vs unregistering active run so zero race messages drop.
+                let leftover = {
+                    let mut runs = self.active_runs.lock().unwrap();
+                    let pending = ctrl.drain_steer();
+                    if pending.is_empty() || abort.load(Ordering::SeqCst) {
+                        if runs
+                            .get(session_id)
+                            .is_some_and(|c| c.run_id == ctrl.run_id)
+                        {
+                            runs.remove(session_id);
+                        }
+                        Vec::new()
+                    } else {
+                        pending
+                    }
+                };
+                if !leftover.is_empty() {
+                    if !completion.content.trim().is_empty() {
+                        let route = self
+                            .store
+                            .get_session(session_id)?
+                            .map(|s| s.route)
+                            .unwrap_or_else(|| session.route.clone());
+                        self.emit(ServerEvent::StepMessage {
+                            session_id: session_id.to_string(),
+                            run_id: run_id.clone(),
+                            source_channel: active_channel,
+                            route,
+                            text: completion.content.clone(),
+                        });
+                    }
+                    active_channel = self
+                        .inject_steer_batch(
+                            session_id,
+                            &run_id,
+                            &ctrl,
+                            None,
+                            leftover,
+                            &mut seen_tool_calls,
+                        )
+                        .await?;
+                    continue;
+                }
                 final_text = completion.content;
                 break;
             }
@@ -808,16 +1192,44 @@ impl DaemonApp {
                 self.emit(ServerEvent::StepMessage {
                     session_id: session_id.to_string(),
                     run_id: run_id.clone(),
-                    source_channel: channel,
+                    source_channel: active_channel,
                     route,
                     text: completion.content.clone(),
                 });
             }
 
             used_tools = true;
+            ctrl.set_phase(RunPhase::ExecutingTools);
             for tc in &completion.tool_calls {
-                if abort.load(Ordering::SeqCst) {
-                    break;
+                if abort.load(Ordering::SeqCst) || ctrl.has_pending_steer() {
+                    let reason = if abort.load(Ordering::SeqCst) {
+                        "[Tool skipped: turn aborted by user]".to_string()
+                    } else {
+                        "[Tool skipped: user sent a new message mid-turn]".to_string()
+                    };
+                    self.emit(ServerEvent::ToolResult {
+                        session_id: session_id.to_string(),
+                        run_id: run_id.clone(),
+                        call_id: tc.id.clone(),
+                        name: tc.name.clone(),
+                        ok: false,
+                        preview: reason.clone(),
+                        bytes: reason.len(),
+                        diff: None,
+                    });
+                    self.store.append_message(
+                        session_id,
+                        "tool",
+                        &reason,
+                        "",
+                        &[],
+                        Some(&tc.id),
+                        Some(&tc.name),
+                        &[],
+                        None,
+                        active_channel,
+                    )?;
+                    continue;
                 }
                 let max_prev = if tc.name == "bash" { 320 } else { 200 };
                 let preview: String = tc.arguments.chars().take(max_prev).collect();
@@ -867,11 +1279,12 @@ impl DaemonApp {
                             &tc.arguments,
                             &ToolExecutionContext {
                                 session_id: session_id.to_string(),
-                                cwd: cwd_path.clone(),
+                                cwd: current_cwd.clone(),
                                 depth: 0,
                                 read_only: read_only_mode,
                                 allow_mcp: true,
                                 allow_subagents: true,
+                                cancel: Some(ctrl.tool_yield_signal.clone()),
                             },
                         )
                         .await
@@ -900,8 +1313,24 @@ impl DaemonApp {
                     Some(&tc.name),
                     &out.images,
                     None,
-                    channel,
+                    active_channel,
                 )?;
+            }
+
+            if !abort.load(Ordering::SeqCst) {
+                let post_tool_steers = ctrl.drain_steer();
+                if !post_tool_steers.is_empty() {
+                    active_channel = self
+                        .inject_steer_batch(
+                            session_id,
+                            &run_id,
+                            &ctrl,
+                            None,
+                            post_tool_steers,
+                            &mut seen_tool_calls,
+                        )
+                        .await?;
+                }
             }
         }
 
@@ -920,7 +1349,7 @@ impl DaemonApp {
             self.emit(ServerEvent::TurnComplete {
                 session_id: session_id.to_string(),
                 run_id: run_id.clone(),
-                source_channel: channel,
+                source_channel: active_channel,
                 route: updated.route,
                 final_text: final_text.clone(),
                 media: collected_media,
@@ -1441,6 +1870,7 @@ impl DaemonApp {
                             read_only: !enable_write,
                             allow_mcp: enable_mcp,
                             allow_subagents: enable_subagents && depth < 2,
+                            cancel: None,
                         },
                     )
                     .await;
@@ -2093,6 +2523,21 @@ pub async fn run_daemon(cfg: AgentConfig, paths: KaedePaths) -> anyhow::Result<(
 mod tests {
     use super::*;
 
+    fn test_paths(root: &Path) -> KaedePaths {
+        KaedePaths {
+            config_dir: root.join("cfg"),
+            data_dir: root.join("data"),
+            config_file: root.join("cfg/config.toml"),
+            env_file: root.join("cfg/.env"),
+            state_db: root.join("data/state.db"),
+            memory_db: root.join("data/memory.db"),
+            daemon_socket: root.join("data/kaede.sock"),
+            blobs_dir: root.join("data/blobs"),
+            wa_data_dir: root.join("data/wa"),
+            wa_bridge_socket: root.join("data/wa.sock"),
+        }
+    }
+
     #[test]
     fn collapse_repeated_call_id_shrinks_legacy_bloat() {
         let unit = "call_00_DG0rBGmd3kDyaXJK8TGE4433";
@@ -2109,5 +2554,237 @@ mod tests {
         );
         assert!(is_payload_too_large_error(&err));
         assert!(!is_payload_too_large_error(&anyhow::anyhow!("503 Service Unavailable")));
+    }
+
+    #[tokio::test]
+    async fn submit_user_message_interrupts_active_llm_stream_and_steers_immediately() {
+        use kaede_core::config::AgentConfig;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let req_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let req_counter_srv = Arc::clone(&req_counter);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let n = req_counter_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    let read_len = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_raw = String::from_utf8_lossy(&buf[..read_len]).to_string();
+                    let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(headers.as_bytes()).await;
+                    if n == 1 {
+                        // First request hangs after one partial token to simulate a long active generation.
+                        let _ = sock
+                            .write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"Working on old task \"}}]}\n\n")
+                            .await;
+                        let _ = sock.flush().await;
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    } else {
+                        let reply = if req_raw.contains("SWITCH TARGET TO B") {
+                            "Switched cleanly to B."
+                        } else {
+                            "Did not see steer!"
+                        };
+                        let frame = format!(
+                            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{reply}\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+                        );
+                        let _ = sock.write_all(frame.as_bytes()).await;
+                        let _ = sock.flush().await;
+                    }
+                });
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("kaede-steer-test-{}", Uuid::new_v4()));
+        let mut cfg = AgentConfig::default();
+        cfg.memory.enabled = false;
+        cfg.provider.base_url = format!("http://{addr}");
+        cfg.provider.api_key = "test-key".to_string();
+        cfg.provider.model = "mock-model".to_string();
+        cfg.provider.timeout_secs = 30;
+        cfg.channels.telegram.enabled = false;
+        cfg.channels.whatsapp.enabled = false;
+
+        let paths = test_paths(&root);
+
+        let app = DaemonApp::initialize(cfg, paths).await.unwrap();
+        let mut ev_rx = app.events.subscribe();
+
+        let app_turn = Arc::clone(&app);
+        let turn_handle = tokio::spawn(async move {
+            app_turn
+                .submit_user_message(
+                    "s-steer",
+                    "Start long task A",
+                    Vec::new(),
+                    ChannelKind::Telegram,
+                    None,
+                )
+                .await
+                .unwrap()
+        });
+
+        // Wait until first SSE delta proves the first HTTP LLM call is actively streaming.
+        while let Ok(ev) = tokio::time::timeout(Duration::from_secs(3), ev_rx.recv()).await {
+            if let Ok(ServerEvent::TextDelta { .. }) = ev {
+                break;
+            }
+        }
+
+        let started = std::time::Instant::now();
+        let outcome = app
+            .submit_user_message(
+                "s-steer",
+                "SWITCH TARGET TO B",
+                Vec::new(),
+                ChannelKind::Telegram,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, SubmitOutcome::Steered { .. }));
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let turn_res = tokio::time::timeout(Duration::from_secs(5), turn_handle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            turn_res,
+            SubmitOutcome::RanTurn("Switched cleanly to B.".to_string())
+        );
+
+        // Verify persisted role alternation: user -> assistant -> user -> assistant.
+        let msgs = app.store.get_messages("s-steer", None).unwrap();
+        let roles: Vec<&str> = msgs.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, vec!["user", "assistant", "user", "assistant"]);
+        assert_eq!(msgs[0].content, "Start long task A");
+        assert_eq!(msgs[1].content, "Working on old task");
+        assert_eq!(msgs[2].content, "SWITCH TARGET TO B");
+        assert_eq!(msgs[3].content, "Switched cleanly to B.");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn submit_user_message_yields_foreground_bash_and_skips_queued_tools() {
+        use kaede_core::config::AgentConfig;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let req_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let req_counter_srv = Arc::clone(&req_counter);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let n = req_counter_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    let read_len = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_raw = String::from_utf8_lossy(&buf[..read_len]).to_string();
+                    let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(headers.as_bytes()).await;
+                    let frame = if n == 1 {
+                        // Emit two queued tool calls: long sleep bash + second bash that should be skipped.
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_bash_1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"action\\\":\\\"run\\\",\\\"command\\\":\\\"echo started && sleep 20\\\"}\"}},{\"index\":1,\"id\":\"call_bash_2\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"action\\\":\\\"run\\\",\\\"command\\\":\\\"echo second\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n".to_string()
+                    } else {
+                        let saw_steer = req_raw.contains("STOP SLEEP DO Y INSTEAD")
+                            && req_raw.contains("yielded to background");
+                        let reply = if saw_steer {
+                            "Yielded and pivoted to Y."
+                        } else {
+                            "Missing steer or yield!"
+                        };
+                        format!(
+                            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{reply}\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+                        )
+                    };
+                    let _ = sock.write_all(frame.as_bytes()).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("kaede-tool-yield-{}", Uuid::new_v4()));
+        let mut cfg = AgentConfig::default();
+        cfg.memory.enabled = false;
+        cfg.provider.base_url = format!("http://{addr}");
+        cfg.provider.api_key = "test-key".to_string();
+        cfg.provider.model = "mock-model".to_string();
+        cfg.channels.telegram.enabled = false;
+        cfg.channels.whatsapp.enabled = false;
+
+        let paths = test_paths(&root);
+
+        let app = DaemonApp::initialize(cfg, paths).await.unwrap();
+        let mut ev_rx = app.events.subscribe();
+
+        let app_turn = Arc::clone(&app);
+        let turn_handle = tokio::spawn(async move {
+            app_turn
+                .submit_user_message(
+                    "s-yield",
+                    "Run slow shell task",
+                    Vec::new(),
+                    ChannelKind::Telegram,
+                    None,
+                )
+                .await
+                .unwrap()
+        });
+
+        while let Ok(ev) = tokio::time::timeout(Duration::from_secs(3), ev_rx.recv()).await {
+            if let Ok(ServerEvent::ToolStart { .. }) = ev {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                break;
+            }
+        }
+
+        let started = std::time::Instant::now();
+        let outcome = app
+            .submit_user_message(
+                "s-yield",
+                "STOP SLEEP DO Y INSTEAD",
+                Vec::new(),
+                ChannelKind::Telegram,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(outcome, SubmitOutcome::Steered { .. }));
+
+        let turn_res = tokio::time::timeout(Duration::from_secs(5), turn_handle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(
+            turn_res,
+            SubmitOutcome::RanTurn("Yielded and pivoted to Y.".to_string())
+        );
+
+        let msgs = app.store.get_messages("s-yield", None).unwrap();
+        let roles: Vec<&str> = msgs.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, vec!["user", "assistant", "tool", "tool", "user", "assistant"]);
+        assert!(msgs[2].content.contains("yielded to background"));
+        assert!(msgs[3].content.contains("Tool skipped"));
+        assert_eq!(msgs[4].content, "STOP SLEEP DO Y INSTEAD");
+
+        // Clean up backgrounded sleep process.
+        for job in app.list_background_tasks_for_session("s-yield").await {
+            let _ = app.kill_background_job("s-yield", &job.id).await;
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

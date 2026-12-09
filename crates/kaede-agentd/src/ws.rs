@@ -289,7 +289,7 @@ async fn handle_client_frame(
             let err_tx = out_tx.clone();
             tokio::spawn(async move {
                 if let Err(err) = run_app
-                    .run_turn(&session_id, &text, images, channel, cwd)
+                    .submit_user_message(&session_id, &text, images, channel, cwd)
                     .await
                 {
                     let _ = err_tx.send(ServerEvent::Error {
@@ -477,6 +477,7 @@ async fn send_snapshot(
 fn event_matches_session(event: &ServerEvent, session_id: &str) -> bool {
     match event {
         ServerEvent::TurnStart { session_id: s, .. }
+        | ServerEvent::TurnRedirected { session_id: s, .. }
         | ServerEvent::MemoryPreflight { session_id: s, .. }
         | ServerEvent::ReasoningDelta { session_id: s, .. }
         | ServerEvent::TextDelta { session_id: s, .. }

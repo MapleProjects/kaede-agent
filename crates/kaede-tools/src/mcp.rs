@@ -33,7 +33,8 @@ struct McpClient {
 
 impl McpClient {
     async fn start(name: String, cfg: &McpServerConfig) -> anyhow::Result<Self> {
-        let mut cmd = Command::new(&cfg.command);
+        let resolved_cmd = resolve_mcp_command(&cfg.command);
+        let mut cmd = Command::new(&resolved_cmd);
         cmd.args(&cfg.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -43,7 +44,7 @@ impl McpClient {
         }
         let mut child = cmd
             .spawn()
-            .with_context(|| format!("failed to spawn MCP server {name} ({})", cfg.command))?;
+            .with_context(|| format!("failed to spawn MCP server {name} ({resolved_cmd})"))?;
 
         let stdin = Arc::new(Mutex::new(
             child.stdin.take().context("missing stdin for MCP child")?,
@@ -370,5 +371,42 @@ impl McpManager {
 
     pub fn server_count(&self) -> usize {
         self.clients.len()
+    }
+}
+
+/// Resolve bare executable names against standard user bin directories for pre-login systemd environments.
+fn resolve_mcp_command(command: &str) -> String {
+    let trimmed = command.trim();
+    if trimmed.is_empty() || trimmed.contains('/') {
+        return trimmed.to_string();
+    }
+    if let Some(path_env) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            let candidate = dir.join(trimmed);
+            if candidate.is_file() {
+                return candidate.display().to_string();
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+        for sub in [".local/bin", ".cargo/bin", ".local/share/pnpm"] {
+            let candidate = home.join(sub).join(trimmed);
+            if candidate.is_file() {
+                return candidate.display().to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_mcp_command_keeps_paths_and_probes_local_bin() {
+        assert_eq!(resolve_mcp_command("/usr/bin/env"), "/usr/bin/env");
+        let resolved = resolve_mcp_command("nonexistent-kaede-mcp-bin-xyz");
+        assert_eq!(resolved, "nonexistent-kaede-mcp-bin-xyz");
     }
 }
