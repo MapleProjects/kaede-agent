@@ -114,6 +114,10 @@ impl StateStore {
                 last_run_epoch INTEGER,
                 one_shot INTEGER NOT NULL DEFAULT 0,
                 enabled INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE TABLE IF NOT EXISTS kv_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
             );",
         )?;
 
@@ -272,6 +276,7 @@ impl StateStore {
                  SELECT MAX(id) FROM messages WHERE session_id = s.id
              )
              WHERE s.updated_at >= ?1
+               AND s.id NOT LIKE 'cli-%'
              ORDER BY s.updated_at DESC",
         )?;
         let rows = stmt
@@ -400,9 +405,10 @@ impl StateStore {
             if answered.contains(tc.id.as_str()) {
                 continue;
             }
+            let args_preview: String = tc.arguments.chars().take(320).collect();
             let text = format!(
-                "[Interrumpido: el servicio kaede-agentd se detuvo o reinició mientras se ejecutaba '{}'. Verifica el estado real antes de continuar.]",
-                tc.name
+                "[Interrumpido: kaede-agentd se detuvo o reinició mientras se ejecutaba '{}' ({}). El nuevo proceso ya está activo; comprueba el resultado real en el sistema antes de repetir esta operación.]",
+                tc.name, args_preview
             );
             self.append_message(
                 session_id,
@@ -419,6 +425,53 @@ impl StateStore {
             repaired += 1;
         }
         Ok(repaired)
+    }
+
+    /// Return concise summaries of recent tool executions/messages before an interruption.
+    pub fn recent_turn_actions(&self, session_id: &str, max_items: usize) -> anyhow::Result<Vec<String>> {
+        let msgs = self.get_messages(session_id, Some(24))?;
+        let mut tool_args_by_id: std::collections::HashMap<String, (String, String)> =
+            std::collections::HashMap::new();
+        for m in &msgs {
+            for tc in &m.tool_calls {
+                let preview: String = tc.arguments.chars().take(140).collect();
+                tool_args_by_id.insert(tc.id.clone(), (tc.name.clone(), preview));
+            }
+        }
+        let mut lines = Vec::new();
+        for m in msgs.iter().rev() {
+            if lines.len() >= max_items {
+                break;
+            }
+            match m.role.as_str() {
+                "tool" => {
+                    let name = m.tool_name.as_deref().unwrap_or("tool");
+                    let args = m
+                        .tool_call_id
+                        .as_deref()
+                        .and_then(|id| tool_args_by_id.get(id))
+                        .map(|(_, a)| a.as_str())
+                        .unwrap_or("");
+                    let out_snip: String = m
+                        .content
+                        .lines()
+                        .take(2)
+                        .collect::<Vec<_>>()
+                        .join(" / ")
+                        .chars()
+                        .take(150)
+                        .collect();
+                    lines.push(format!("- {name} {args} -> {out_snip}"));
+                }
+                "user" => {
+                    let u_snip: String = m.content.chars().take(120).collect();
+                    lines.push(format!("- [user] {u_snip}"));
+                }
+                _ => {}
+            }
+        }
+        lines.reverse();
+        Ok(lines)
     }
 
     /// Return the role of the latest message persisted in `session_id`.
@@ -481,6 +534,40 @@ impl StateStore {
             params![session_id],
         )?;
         Ok(())
+    }
+
+    pub fn set_kv(&self, key: &str, value: &str) -> anyhow::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO kv_state (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_kv(&self, key: &str) -> anyhow::Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let val = conn
+            .query_row("SELECT value FROM kv_state WHERE key = ?1", params![key], |r| r.get(0))
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn delete_kv(&self, key: &str) -> anyhow::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM kv_state WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
+    pub fn list_kv_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let pattern = format!("{prefix}%");
+        let mut stmt = conn.prepare("SELECT key, value FROM kv_state WHERE key LIKE ?1")?;
+        let rows = stmt
+            .query_map(params![pattern], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn update_session_cwd(&self, session_id: &str, cwd: &str) -> anyhow::Result<()> {
@@ -1273,6 +1360,15 @@ mod tests {
         let found = store.list_interrupted_sessions(24, 3).unwrap();
         assert_eq!(found.len(), 1);
         store.mark_turn_in_progress("s1", false).unwrap();
+
+        // Ephemeral cli-% sessions should not trigger startup auto-resume, and kv_state persists.
+        store.ensure_session("cli-1209-abcd", "CLI shot", "/tmp", "m").unwrap();
+        store.mark_turn_in_progress("cli-1209-abcd", true).unwrap();
+        assert_eq!(store.list_interrupted_sessions(24, 3).unwrap().len(), 1);
+        store.set_kv("tg_progress:s1:123", "999").unwrap();
+        assert_eq!(store.get_kv("tg_progress:s1:123").unwrap().as_deref(), Some("999"));
+        store.delete_kv("tg_progress:s1:123").unwrap();
+        assert!(store.get_kv("tg_progress:s1:123").unwrap().is_none());
         let _ = std::fs::remove_file(&tmp);
     }
 }

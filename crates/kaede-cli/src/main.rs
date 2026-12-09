@@ -102,6 +102,38 @@ enum Commands {
     },
     /// Verify connectivity to Qdrant, embedder, LLM provider, MCP servers, and channels
     Doctor,
+    /// Inspect or hotplug MCP servers on the running daemon (no restart needed)
+    Mcp {
+        #[command(subcommand)]
+        action: McpCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum McpCmd {
+    /// List MCP servers with live connection status and tool counts
+    List,
+    /// Hotplug a new MCP server into the running daemon
+    Add {
+        name: String,
+        command: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+        /// Expose tools eagerly instead of behind tool_search
+        #[arg(long)]
+        eager: bool,
+        /// Do not write the server into config.toml
+        #[arg(long)]
+        no_persist: bool,
+    },
+    /// Remove an MCP server from the running daemon
+    Remove {
+        name: String,
+        #[arg(long)]
+        no_persist: bool,
+    },
+    /// Reconnect one server (or every server when NAME is omitted)
+    Reload { name: Option<String> },
 }
 
 #[derive(Subcommand)]
@@ -277,6 +309,7 @@ async fn main() -> anyhow::Result<()> {
         Some(Commands::Memory { action }) => cmd_memory(&cfg, &paths, action).await,
         Some(Commands::Whatsapp { action }) => cmd_whatsapp(&cfg, &paths, action),
         Some(Commands::Doctor) => cmd_doctor(&cfg, &paths).await,
+        Some(Commands::Mcp { action }) => cmd_mcp(&cfg, &paths, action).await,
     }
 }
 
@@ -693,8 +726,8 @@ async fn cmd_watchdog(cfg: &AgentConfig, interval_secs: u64) -> anyhow::Result<(
             }
             "inactive" | "failed" | "unknown" => {
                 unhealthy_streak = 0;
-                // Brief grace period so an intentional `systemctl restart` isn't raced.
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                // Wait 6s so intentional `systemctl stop && cp && start` chains finish untouched.
+                tokio::time::sleep(std::time::Duration::from_secs(6)).await;
                 let recheck = systemctl_user_stdout(&["is-active", "kaede-agentd.service"])
                     .unwrap_or_else(|| "unknown".to_string());
                 if matches!(recheck.as_str(), "inactive" | "failed" | "unknown") {
@@ -836,6 +869,75 @@ fn cmd_whatsapp(cfg: &AgentConfig, paths: &KaedePaths, action: WhatsappCmd) -> a
             }
         }
     }
+    Ok(())
+}
+
+/// Send one control command to the running daemon and return its textual reply.
+async fn send_control_command(
+    cfg: &AgentConfig,
+    paths: &KaedePaths,
+    command: kaede_core::protocol::ControlCommand,
+) -> anyhow::Result<String> {
+    let stream = tui::connect_or_autostart(cfg, paths, true).await?;
+    let (reader, mut writer) = stream.into_split();
+    let mut lines = BufReader::new(reader).lines();
+    let frame = ClientFrame::Command {
+        session_id: "__latest__".to_string(),
+        command,
+        channel: ChannelKind::Cli,
+    };
+    writer
+        .write_all(format!("{}\n", serde_json::to_string(&frame)?).as_bytes())
+        .await?;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(180);
+    while tokio::time::Instant::now() < deadline {
+        let next = tokio::time::timeout(std::time::Duration::from_secs(30), lines.next_line()).await;
+        let Ok(Ok(Some(line))) = next else {
+            continue;
+        };
+        let Ok(ev) = serde_json::from_str::<ServerEvent>(&line) else {
+            continue;
+        };
+        match ev {
+            ServerEvent::Notice { message, .. } => return Ok(message),
+            _ => {}
+        }
+    }
+    anyhow::bail!("daemon did not answer the MCP command in time")
+}
+
+async fn cmd_mcp(
+    cfg: &AgentConfig,
+    paths: &KaedePaths,
+    action: McpCmd,
+) -> anyhow::Result<()> {
+    let command = match action {
+        McpCmd::List => kaede_core::protocol::ControlCommand::McpList,
+        McpCmd::Add {
+            name,
+            command,
+            args,
+            eager,
+            no_persist,
+        } => kaede_core::protocol::ControlCommand::McpAdd {
+            name,
+            command,
+            args,
+            env: Default::default(),
+            deferred: Some(!eager),
+            timeout_secs: None,
+            persist: !no_persist,
+        },
+        McpCmd::Remove { name, no_persist } => kaede_core::protocol::ControlCommand::McpRemove {
+            name,
+            persist: !no_persist,
+        },
+        McpCmd::Reload { name } => kaede_core::protocol::ControlCommand::McpReload {
+            name: name.unwrap_or_default(),
+        },
+    };
+    let reply = send_control_command(cfg, paths, command).await?;
+    println!("{reply}");
     Ok(())
 }
 

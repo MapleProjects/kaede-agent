@@ -712,6 +712,11 @@ impl DaemonApp {
                         .map(|s| s.cwd)
                         .unwrap_or_else(|| ".".to_string())
                 });
+                if !is_safe_auto_index_repo(Path::new(&target)) {
+                    anyhow::bail!(
+                        "refusing to index '{target}': not a project root (no .git/Cargo.toml/package.json/pyproject.toml/go.mod marker). Pass an explicit project path."
+                    );
+                }
                 let args = serde_json::json!({ "repo_path": target });
                 let out = match self
                     .mcp
@@ -782,6 +787,7 @@ impl DaemonApp {
 
         if self.cfg.mcp.auto_index
             && kaede_tools::is_codebase_tool(tool_name)
+            && is_safe_auto_index_repo(&ctx.cwd)
             && (lower.contains("not indexed")
                 || lower.contains("no project")
                 || lower.contains("unknown project")
@@ -1876,14 +1882,29 @@ impl DaemonApp {
     }
 
     /// Build the continuation prompt injected into a session that was cut off by a restart.
-    fn build_resume_prompt(info: &InterruptedSession, attempt: u32) -> String {
+    fn build_resume_prompt(info: &InterruptedSession, attempt: u32, recent_actions: &[String]) -> String {
+        let exe_meta = std::env::current_exe()
+            .ok()
+            .and_then(|p| std::fs::metadata(&p).ok().map(|m| (p, m)))
+            .and_then(|(p, m)| {
+                m.modified().ok().map(|t| {
+                    let dt: DateTime<Utc> = t.into();
+                    format!("{} (compilado {})", p.display(), dt.format("%Y-%m-%d %H:%M:%S UTC"))
+                })
+            })
+            .unwrap_or_else(|| "kaede".to_string());
+
         let mut lines = Vec::new();
         lines.push("[Reinicio del daemon]".to_string());
         lines.push(format!(
-            "El proceso kaede-agentd se reinició mientras esta sesión (\"{}\") tenía trabajo en curso.",
-            info.title
+            "El servicio kaede-agentd se reinició y esta reanudación ya corre dentro del nuevo proceso (PID={}, binario={}).",
+            std::process::id(),
+            exe_meta
         ));
-        lines.push(format!("Motivo detectado: {}.", info.reason));
+        lines.push(format!(
+            "Sesión: \"{}\" | CWD: {} | Motivo: {}.",
+            info.title, info.cwd, info.reason
+        ));
         lines.push(format!(
             "Último mensaje persistido: rol '{}' (sesión actualizada {}{}).",
             info.last_role,
@@ -1894,6 +1915,10 @@ impl DaemonApp {
                 String::new()
             }
         ));
+        if !recent_actions.is_empty() {
+            lines.push("Últimas acciones registradas antes del corte:".to_string());
+            lines.extend(recent_actions.iter().cloned());
+        }
         if !info.pending_steps.is_empty() {
             lines.push("Checklist pendiente:".to_string());
             for st in &info.pending_steps {
@@ -1909,26 +1934,22 @@ impl DaemonApp {
         }
         lines.push(String::new());
         lines.push(
-            "Retoma la tarea exactamente donde quedó. Reglas:".to_string(),
+            "Retoma la tarea exactamente donde quedó sin repetir trabajo:".to_string(),
         );
         lines.push(
-            "1. Verifica primero el estado real (archivos, procesos, git status, descargas) antes de asumir nada."
+            "1. Si la herramienta cortada fue un reinicio/stop de kaede-agentd, este turno YA está dentro del nuevo proceso: NO vuelvas a reiniciar ni recompilar salvo que falte aplicar cambios nuevos."
                 .to_string(),
         );
         lines.push(
-            "2. No repitas trabajo ya completado ni vuelvas a lanzar comandos que ya terminaron."
+            "2. Comprueba primero en un paso breve el estado real (git status, archivos, servicio o dispositivo) respecto a las últimas acciones listadas."
                 .to_string(),
         );
         lines.push(
-            "3. Si algo quedó a medias (build, descarga, migración), compruébalo y continúa desde ahí."
+            "3. No repitas compilaciones, despliegues ni pruebas que ya hayan terminado antes del corte."
                 .to_string(),
         );
         lines.push(
-            "4. Actualiza el checklist con update_steps y sigue hasta terminar la tarea."
-                .to_string(),
-        );
-        lines.push(
-            "5. Si ya no hay nada que hacer, dilo en una línea y cierra el checklist."
+            "4. Actualiza el checklist con update_steps y continúa solo con los pasos que realmente faltan."
                 .to_string(),
         );
         lines.join("\n")
@@ -1987,7 +2008,11 @@ impl DaemonApp {
                 .ok()
                 .flatten()
                 .unwrap_or(ChannelKind::System);
-            let prompt = Self::build_resume_prompt(&info, attempt);
+            let recent_actions = self
+                .store
+                .recent_turn_actions(&info.session_id, 6)
+                .unwrap_or_default();
+            let prompt = Self::build_resume_prompt(&info, attempt, &recent_actions);
             self.emit(ServerEvent::Notice {
                 session_id: info.session_id.clone(),
                 level: "warn".to_string(),
@@ -2792,6 +2817,39 @@ fn is_payload_too_large_error(err: &anyhow::Error) -> bool {
     s.contains("413") || s.contains("payload too large") || s.contains("request entity too large")
 }
 
+/// Prevents accidental multi-gigabyte auto-indexing of `$HOME`, `/` or `/tmp`.
+fn is_safe_auto_index_repo(dir: &Path) -> bool {
+    if dir == Path::new("/") || dir == Path::new("/tmp") || dir == Path::new("/home") {
+        return false;
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+        && dir == home
+    {
+        return false;
+    }
+    // Never auto-index a directory that merely contains other projects: require a real
+    // project marker AND a bounded number of top-level entries (guards against $HOME).
+    let entries = match std::fs::read_dir(dir) {
+        Ok(rd) => rd.filter_map(|e| e.ok()).count(),
+        Err(_) => return false,
+    };
+    if entries > 400 {
+        return false;
+    }
+    [
+        ".git",
+        "Cargo.toml",
+        "package.json",
+        "pyproject.toml",
+        "go.mod",
+        "pubspec.yaml",
+        "CMakeLists.txt",
+        "Makefile",
+    ]
+    .iter()
+    .any(|marker| dir.join(marker).exists())
+}
+
 /// Guarantees every `assistant.tool_calls` entry has a matching `tool` message immediately after it.
 fn ensure_matching_tool_responses(msgs: Vec<ChatMessage>) -> Vec<ChatMessage> {
     let mut fixed = Vec::with_capacity(msgs.len());
@@ -3363,5 +3421,15 @@ mod tests {
         assert_eq!(roles, vec!["user", "assistant", "tool", "user", "assistant"]);
         assert!(app.store.list_interrupted_sessions(24, 3).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refuses_auto_index_on_home_and_root() {
+        assert!(!is_safe_auto_index_repo(Path::new("/")));
+        assert!(!is_safe_auto_index_repo(Path::new("/tmp")));
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            assert!(!is_safe_auto_index_repo(&home));
+        }
+        assert!(is_safe_auto_index_repo(Path::new(env!("CARGO_MANIFEST_DIR"))));
     }
 }

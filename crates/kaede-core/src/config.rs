@@ -14,7 +14,7 @@ Delegate independent parallel work with `parallel_tasks` or `invoke_subagent` (s
 When inspecting or modifying codebases, map architecture and symbol callers via codebase-memory tools before reading or editing files directly.\n\
 Use Kaede Memory tools (`memory_recall`, `memory_write`, `memory_update`, `memory_delete`) for durable facts, procedures, decisions, and fixes.\n\
 When inspecting images or screenshots on disk, use `view_image` or `read_file` directly; `send_media` only delivers files to the user and is never returned to you.\n\
-Self-restart and deploy safety: NEVER run `systemctl --user stop kaede-agentd` or `cp` over a running `kaede` binary inside `bash` (stopping your own cgroup kills the child command mid-flight). Use `kaede restart --bin <path>` or `install -m 755 <bin> ~/.local/bin/kaede && systemd-run --user --collect systemctl --user restart kaede-agentd`.\n\
+Service management and self-updates: You may run `systemctl --user stop/start/restart kaede-agentd`, `cp`, `install`, or `kaede restart --bin <path>`. Shell commands that control `kaede-agentd` are automatically isolated in an external transient systemd scope so stop/deploy/start chains finish cleanly instead of killing the caller.\n\
 Never invent command output, file paths, or verification results.";
 
 /// Always-appended doctrine that teaches the model to exploit every available MCP surface.

@@ -803,9 +803,8 @@ pub async fn run_bash_foreground_interruptible(
     jobs: &JobManager,
     session_id: Option<&str>,
 ) -> anyhow::Result<(String, bool)> {
-    let mut child = Command::new("bash")
-        .arg("-lc")
-        .arg(command)
+    let mut cmd = build_foreground_bash_command(command);
+    let mut child = cmd
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -857,6 +856,33 @@ pub async fn run_bash_foreground_interruptible(
                 bail!("command timed out after {timeout_secs}s");
             }
         }
+    }
+}
+
+fn should_detach_systemd_scope(command: &str) -> bool {
+    let lower = command.to_lowercase();
+    (lower.contains("kaede-agentd") && lower.contains("systemctl"))
+        || lower.contains("kaede restart")
+}
+
+fn build_foreground_bash_command(command: &str) -> Command {
+    if should_detach_systemd_scope(command) && std::path::Path::new("/usr/bin/systemd-run").is_file() {
+        let mut cmd = Command::new("/usr/bin/systemd-run");
+        cmd.args([
+            "--user",
+            "--scope",
+            "--quiet",
+            "--collect",
+            "--",
+            "bash",
+            "-lc",
+            command,
+        ]);
+        cmd
+    } else {
+        let mut cmd = Command::new("bash");
+        cmd.arg("-lc").arg(command);
+        cmd
     }
 }
 
@@ -975,5 +1001,14 @@ mod tests {
         let next = next_cron_epoch("*/15 * * * *", base).unwrap();
         assert!(next > base && next <= base + 900);
         assert_eq!(Local.timestamp_opt(next, 0).single().unwrap().minute() % 15, 0);
+    }
+
+    #[test]
+    fn detects_commands_needing_detached_systemd_scope() {
+        assert!(should_detach_systemd_scope(
+            "systemctl --user stop kaede-agentd && sleep 1 && cp a b && systemctl --user start kaede-agentd"
+        ));
+        assert!(should_detach_systemd_scope("kaede restart --bin target/release/kaede"));
+        assert!(!should_detach_systemd_scope("cargo test --workspace"));
     }
 }

@@ -12,11 +12,83 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, broadcast::error::RecvError, mpsc};
 use uuid::Uuid;
+
+/// Per-chat Telegram Bot API rate-limit cooldown timestamps (`retry_after`) to avoid 429 blackouts.
+static TG_CHAT_COOLDOWN: LazyLock<std::sync::Mutex<HashMap<i64, Instant>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn tg_progress_key(session_id: &str, chat_id: i64) -> String {
+    format!("tg_progress:{session_id}:{chat_id}")
+}
+
+fn tg_cooldown_key(chat_id: i64) -> String {
+    format!("tg_cooldown:{chat_id}")
+}
+
+fn load_persisted_tg_cooldowns(store: &kaede_core::store::StateStore) {
+    let now_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(entries) = store.list_kv_prefix("tg_cooldown:") {
+        let mut map = TG_CHAT_COOLDOWN.lock().unwrap();
+        for (k, v) in entries {
+            if let Some(cid_str) = k.strip_prefix("tg_cooldown:")
+                && let (Ok(cid), Ok(until_epoch)) = (cid_str.parse::<i64>(), v.parse::<u64>())
+            {
+                if until_epoch > now_epoch {
+                    let rem = (until_epoch - now_epoch).min(3600);
+                    map.insert(cid, Instant::now() + Duration::from_secs(rem));
+                } else {
+                    let _ = store.delete_kv(&k);
+                }
+            }
+        }
+    }
+}
+
+fn tg_chat_cooldown_remaining(chat_id: i64) -> Option<Duration> {
+    let mut map = TG_CHAT_COOLDOWN.lock().unwrap();
+    let until = *map.get(&chat_id)?;
+    let now = Instant::now();
+    if until > now {
+        Some(until - now)
+    } else {
+        map.remove(&chat_id);
+        None
+    }
+}
+
+fn record_tg_rate_limit(chat_id: i64, val: &Value) -> Option<u64> {
+    let retry_secs = val
+        .pointer("/parameters/retry_after")
+        .and_then(|v| v.as_u64())
+        .or_else(|| {
+            let desc = val.get("description").and_then(|v| v.as_str()).unwrap_or("");
+            desc.split_whitespace()
+                .last()
+                .and_then(|w| w.trim_end_matches(|c: char| !c.is_ascii_digit()).parse::<u64>().ok())
+        })?;
+    let wait_secs = retry_secs.clamp(2, 3600) + 1;
+    TG_CHAT_COOLDOWN
+        .lock()
+        .unwrap()
+        .insert(chat_id, Instant::now() + Duration::from_secs(wait_secs));
+    Some(wait_secs)
+}
+
+fn persist_tg_rate_limit(store: &kaede_core::store::StateStore, chat_id: i64, wait_secs: u64) {
+    let now_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = store.set_kv(&tg_cooldown_key(chat_id), &(now_epoch + wait_secs).to_string());
+}
 
 const THINKING_VERBS: [&str; 6] = [
     "analizando",
@@ -230,6 +302,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
         .build()
         .expect("reqwest telegram client");
     let base = format!("https://api.telegram.org/bot{token}");
+    load_persisted_tg_cooldowns(&app.store);
     tracing::info!("Telegram Bot API adapter started (long polling)");
 
     register_bot_commands(&http, &base).await;
@@ -293,6 +366,13 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                             chat_id,
                             action: "typing",
                         });
+                        let persisted_mid = ev_app
+                            .store
+                            .get_kv(&tg_progress_key(&session_id, chat_id))
+                            .ok()
+                            .flatten()
+                            .and_then(|v| v.parse::<i64>().ok())
+                            .filter(|&id| id > 0);
                         let draft_id = allocate_draft_id(&ev_draft_seq);
                         ev_drafts.lock().await.insert(
                             run_id.clone(),
@@ -300,9 +380,9 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                 session_id,
                                 chat_id,
                                 draft_id,
-                                message_id: None,
+                                message_id: persisted_mid,
                                 allow_native_draft: ev_app.cfg.channels.telegram.native_draft && chat_id > 0,
-                                has_pushed_once: false,
+                                has_pushed_once: persisted_mid.is_some(),
                                 buf: String::new(),
                                 last_edit: Instant::now() - edit_interval,
                                 started: Instant::now(),
@@ -572,9 +652,17 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                     _ = ticker.tick() => {
                         let due: Vec<DraftPushTarget> = {
                             let mut guard = out_drafts.lock().await;
+                            let mut counts_by_chat: HashMap<i64, usize> = HashMap::new();
+                            for d in guard.values() {
+                                *counts_by_chat.entry(d.chat_id).or_default() += 1;
+                            }
                             let mut list = Vec::new();
                             for (rid, draft) in guard.iter_mut() {
-                                let cadence = if draft.buf.is_empty() {
+                                if tg_chat_cooldown_remaining(draft.chat_id).is_some() {
+                                    continue;
+                                }
+                                let shared_chat = counts_by_chat.get(&draft.chat_id).copied().unwrap_or(1) > 1;
+                                let base_cadence = if draft.buf.is_empty() {
                                     if draft.dirty {
                                         Duration::from_millis(900)
                                     } else {
@@ -582,6 +670,11 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                     }
                                 } else {
                                     edit_interval
+                                };
+                                let cadence = if shared_chat {
+                                    base_cadence.max(Duration::from_millis(2600))
+                                } else {
+                                    base_cadence
                                 };
                                 if draft.last_edit.elapsed() >= cadence
                                     && (draft.dirty || draft.buf.is_empty())
@@ -605,6 +698,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                             push_draft_preview(
                                 &out_http,
                                 &out_base,
+                                &out_app,
                                 &out_drafts,
                                 &out_use_native,
                                 target,
@@ -616,7 +710,12 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                         let Some(work) = work else { break; };
                         match work {
                             TgWork::SendHtml { chat_id, html } => {
-                                let _ = send_html(&out_http, &out_base, chat_id, &html).await;
+                                if let Err(err) = send_html(&out_http, &out_base, chat_id, &html).await
+                                    && let Some(wait) = tg_chat_cooldown_remaining(chat_id)
+                                {
+                                    persist_tg_rate_limit(&out_app.store, chat_id, wait.as_secs());
+                                    tracing::warn!(chat_id, %err, "Telegram SendHtml skipped/rate-limited");
+                                }
                             }
                             TgWork::SendChatAction { chat_id, action } => {
                                 let _ = send_chat_action(&out_http, &out_base, chat_id, action).await;
@@ -653,6 +752,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                     push_draft_preview(
                                         &out_http,
                                         &out_base,
+                                        &out_app,
                                         &out_drafts,
                                         &out_use_native,
                                         target,
@@ -675,6 +775,10 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                 let (chat_id, fallback_mid) = {
                                     let mut guard = out_drafts.lock().await;
                                     if let Some(d) = guard.get_mut(&run_id) {
+                                        if let Some(rem) = tg_chat_cooldown_remaining(d.chat_id) {
+                                            tracing::debug!(chat_id = d.chat_id, secs = rem.as_secs(), "skipping step message during Telegram 429 cooldown");
+                                            continue;
+                                        }
                                         d.has_pushed_once = false;
                                         d.draft_id = allocate_draft_id(&out_draft_seq);
                                         (Some(d.chat_id), d.message_id.take())
@@ -687,7 +791,11 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                 else {
                                     continue;
                                 };
-                                deliver_final_text(&out_http, &out_base, chat_id, fallback_mid, &text)
+                                if tg_chat_cooldown_remaining(chat_id).is_some() {
+                                    continue;
+                                }
+                                let _ = out_app.store.delete_kv(&tg_progress_key(&session_id, chat_id));
+                                deliver_final_text(&out_http, &out_base, &out_app, chat_id, fallback_mid, &text)
                                     .await;
                                 let next_target = {
                                     let mut guard = out_drafts.lock().await;
@@ -712,6 +820,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                     push_draft_preview(
                                         &out_http,
                                         &out_base,
+                                        &out_app,
                                         &out_drafts,
                                         &out_use_native,
                                         target,
@@ -736,6 +845,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                 let Some(chat_id) = chat_id else {
                                     continue;
                                 };
+                                let _ = out_app.store.delete_kv(&tg_progress_key(&session_id, chat_id));
                                 let html = format_error_card_html(removed.first(), &error);
                                 if let Some(mid) = removed.first().and_then(|d| d.message_id)
                                     && edit_html(&out_http, &out_base, chat_id, mid, &html).await.is_ok()
@@ -763,6 +873,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                 let Some(chat_id) = chat_id else {
                                     continue;
                                 };
+                                let _ = out_app.store.delete_kv(&tg_progress_key(&session_id, chat_id));
                                 let text = if final_text.trim().is_empty() {
                                     "El procesamiento terminó, pero no se generó ninguna respuesta."
                                         .to_string()
@@ -772,6 +883,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                 deliver_final_text(
                                     &out_http,
                                     &out_base,
+                                    &out_app,
                                     chat_id,
                                     draft.and_then(|d| d.message_id),
                                     &text,
@@ -2021,6 +2133,7 @@ fn tail_chars(text: &str, max: usize) -> String {
 async fn deliver_final_text(
     http: &Client,
     base: &str,
+    app: &DaemonApp,
     chat_id: i64,
     draft_msg_id: Option<i64>,
     text: &str,
@@ -2029,6 +2142,19 @@ async fn deliver_final_text(
     // etiqueta por la mitad y la Bot API rechaza el mensaje.
     let chunks = split_markdown_chunks(text, CHUNK_CHARS);
     for (idx, chunk) in chunks.iter().enumerate() {
+        if let Some(rem) = tg_chat_cooldown_remaining(chat_id) {
+            if rem <= Duration::from_secs(12) {
+                tokio::time::sleep(rem).await;
+            } else {
+                persist_tg_rate_limit(&app.store, chat_id, rem.as_secs());
+                tracing::warn!(
+                    chat_id,
+                    cooldown_secs = rem.as_secs(),
+                    "Telegram send_html paused during active 429 cooldown"
+                );
+                break;
+            }
+        }
         let html = to_telegram_html(chunk);
         if idx == 0
             && let Some(mid) = draft_msg_id
@@ -2037,6 +2163,9 @@ async fn deliver_final_text(
             continue;
         }
         if let Err(err) = send_html(http, base, chat_id, &html).await {
+            if let Some(rem) = tg_chat_cooldown_remaining(chat_id) {
+                persist_tg_rate_limit(&app.store, chat_id, rem.as_secs());
+            }
             tracing::warn!(chat_id, error = %err, "Telegram send_html failed");
         }
     }
@@ -2081,6 +2210,9 @@ async fn send_or_edit_html_markup(
     let status = resp.status();
     let val: Value = resp.json().await?;
     if !status.is_success() || val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        if status.as_u16() == 429 {
+            record_tg_rate_limit(chat_id, &val);
+        }
         let desc = val.to_string();
         if desc.contains("can't parse") || desc.contains("Unsupported start tag") {
             let fallback = build_body(strip_tags(html), false);
@@ -2201,6 +2333,9 @@ async fn send_message(
     text: &str,
     parse_mode: Option<&str>,
 ) -> anyhow::Result<i64> {
+    if let Some(rem) = tg_chat_cooldown_remaining(chat_id) {
+        anyhow::bail!("Telegram 429 cooldown active ({}s remaining)", rem.as_secs());
+    }
     let mut payload = json!({
         "chat_id": chat_id,
         "text": text,
@@ -2217,6 +2352,9 @@ async fn send_message(
     let status = resp.status();
     let val: Value = resp.json().await?;
     if !status.is_success() || val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        if status.as_u16() == 429 {
+            record_tg_rate_limit(chat_id, &val);
+        }
         anyhow::bail!("Telegram sendMessage failed ({status}): {val}");
     }
     let mid = val.pointer("/result/message_id").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -2232,13 +2370,31 @@ enum DraftError {
 async fn push_draft_preview(
     http: &Client,
     base: &str,
+    app: &DaemonApp,
     drafts: &Arc<Mutex<HashMap<String, ActiveDraft>>>,
     use_native_draft: &Arc<AtomicBool>,
     target: DraftPushTarget,
 ) {
+    if tg_chat_cooldown_remaining(target.chat_id).is_some() {
+        return;
+    }
     if let Some(id) = target.message_id {
         if let Err(err) = edit_html(http, base, target.chat_id, id, &target.preview).await {
-            tracing::debug!(error = %err, "Telegram draft edit skipped");
+            if let Some(rem) = tg_chat_cooldown_remaining(target.chat_id) {
+                persist_tg_rate_limit(&app.store, target.chat_id, rem.as_secs());
+            }
+            let lower = err.to_string().to_lowercase();
+            // If old persisted message_id was deleted or invalid, clear it so a fresh card can be sent.
+            if lower.contains("message to edit not found") || lower.contains("message_id_invalid") {
+                let mut guard = drafts.lock().await;
+                if let Some(d) = guard.get_mut(&target.run_id) {
+                    let _ = app.store.delete_kv(&tg_progress_key(&d.session_id, d.chat_id));
+                    d.message_id = None;
+                    d.has_pushed_once = false;
+                }
+            } else {
+                tracing::debug!(error = %err, "Telegram draft edit skipped");
+            }
         }
         return;
     }
@@ -2271,17 +2427,30 @@ async fn push_draft_preview(
                 }
             }
             Err(DraftError::Transient(err)) => {
+                if let Some(rem) = tg_chat_cooldown_remaining(target.chat_id) {
+                    persist_tg_rate_limit(&app.store, target.chat_id, rem.as_secs());
+                }
                 tracing::debug!(error = %err, "Telegram sendMessageDraft transient skip");
                 return;
             }
         }
     }
 
-    if let Ok(new_mid) = send_html(http, base, target.chat_id, &target.preview).await {
-        let mut guard = drafts.lock().await;
-        if let Some(d) = guard.get_mut(&target.run_id) {
-            d.message_id = Some(new_mid);
-            d.has_pushed_once = true;
+    match send_html(http, base, target.chat_id, &target.preview).await {
+        Ok(new_mid) => {
+            let mut guard = drafts.lock().await;
+            if let Some(d) = guard.get_mut(&target.run_id) {
+                d.message_id = Some(new_mid);
+                d.has_pushed_once = true;
+                let _ = app
+                    .store
+                    .set_kv(&tg_progress_key(&d.session_id, d.chat_id), &new_mid.to_string());
+            }
+        }
+        Err(_) => {
+            if let Some(rem) = tg_chat_cooldown_remaining(target.chat_id) {
+                persist_tg_rate_limit(&app.store, target.chat_id, rem.as_secs());
+            }
         }
     }
 }
@@ -2315,6 +2484,9 @@ async fn post_draft_payload(
         .map_err(|e| (status, e.to_string()))?;
     if status.is_success() && val.get("ok").and_then(|v| v.as_bool()) == Some(true) {
         return Ok(());
+    }
+    if status.as_u16() == 429 {
+        record_tg_rate_limit(chat_id, &val);
     }
     Err((status, val.to_string()))
 }
@@ -2384,12 +2556,18 @@ async fn edit_message(
     let status = resp.status();
     let val: Value = resp.json().await.unwrap_or(Value::Null);
     if !status.is_success() || val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        if status.as_u16() == 429 {
+            record_tg_rate_limit(chat_id, &val);
+        }
         anyhow::bail!("Telegram editMessageText failed ({status}): {val}");
     }
     Ok(())
 }
 
 async fn send_chat_action(http: &Client, base: &str, chat_id: i64, action: &str) -> anyhow::Result<()> {
+    if tg_chat_cooldown_remaining(chat_id).is_some() {
+        return Ok(());
+    }
     let _ = http
         .post(format!("{base}/sendChatAction"))
         .json(&json!({ "chat_id": chat_id, "action": action }))
@@ -2404,6 +2582,9 @@ async fn send_media_file(
     chat_id: i64,
     media: &MediaDelivery,
 ) -> anyhow::Result<()> {
+    if let Some(rem) = tg_chat_cooldown_remaining(chat_id) {
+        anyhow::bail!("Telegram 429 cooldown active ({}s remaining)", rem.as_secs());
+    }
     let path = Path::new(&media.path);
     let bytes = tokio::fs::read(path).await?;
     let fname = path
