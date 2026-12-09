@@ -10,4 +10,4 @@ pub use types::{
     ApiToolCall, ApiToolFunction, ChatMessage, CompletionRequest, CompletionResult, ContentPart,
     MessageContent, ToolDefinition,
 };
-pub use vision::encode_image_attachment;
+pub use vision::{encode_image_attachment, infer_image_mime, probe_image_file};

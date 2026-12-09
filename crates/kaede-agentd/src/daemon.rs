@@ -663,12 +663,22 @@ impl DaemonApp {
         let cwd_path = PathBuf::from(&session.cwd);
 
         let mut turn_usage = UsageMetrics::default();
-        let mut final_text = String::new();
+        let final_text: String;
         let mut collected_media: Vec<MediaDelivery> = Vec::new();
         let mut seen_tool_calls: HashSet<String> = HashSet::new();
         let mut used_tools = false;
+        let mut step = 0usize;
+        const MAX_MEDIA_PER_TURN: usize = 16;
 
-        for _step in 0..self.cfg.daemon.max_turns.max(1) {
+        loop {
+            if self.cfg.daemon.max_turns > 0 && step >= self.cfg.daemon.max_turns {
+                final_text = format!(
+                    "Se alcanzó el límite configurado de {} pasos sin respuesta final.",
+                    self.cfg.daemon.max_turns
+                );
+                break;
+            }
+            step += 1;
             if abort.load(Ordering::SeqCst) {
                 final_text = "[Aborted by user]".to_string();
                 break;
@@ -794,7 +804,17 @@ impl DaemonApp {
                         | "manage_subagents"
                         | "bash"
                 );
-                let out = if !skip_dedup && !seen_tool_calls.insert(sig) {
+                let out = if tc.name == "send_media" && collected_media.len() >= MAX_MEDIA_PER_TURN {
+                    kaede_tools::ToolOutput {
+                        text: format!(
+                            "Media delivery limit ({MAX_MEDIA_PER_TURN} per turn) reached. send_media only delivers files to the user; use view_image if you need to inspect an image yourself."
+                        ),
+                        ok: false,
+                        media: Vec::new(),
+                        images: Vec::new(),
+                        diff: None,
+                    }
+                } else if !skip_dedup && !seen_tool_calls.insert(sig) {
                     kaede_tools::ToolOutput {
                         text: format!(
                             "Skipped duplicate identical call to '{}'. Use prior tool output or vary parameters.",
@@ -802,6 +822,7 @@ impl DaemonApp {
                         ),
                         ok: false,
                         media: Vec::new(),
+                        images: Vec::new(),
                         diff: None,
                     }
                 } else {
@@ -842,7 +863,7 @@ impl DaemonApp {
                     &[],
                     Some(&tc.id),
                     Some(&tc.name),
-                    &[],
+                    &out.images,
                     None,
                     channel,
                 )?;
@@ -891,9 +912,90 @@ impl DaemonApp {
         Ok(final_text)
     }
 
+    fn flush_pending_tool_images(
+        &self,
+        out: &mut Vec<ChatMessage>,
+        pending: &mut Vec<(String, ImageAttachment)>,
+    ) {
+        if pending.is_empty() {
+            return;
+        }
+        if !self.cfg.provider.supports_vision {
+            pending.clear();
+            return;
+        }
+        let items = std::mem::take(pending);
+        let sources: Vec<String> = items.iter().map(|(_, i)| i.source.clone()).collect();
+        let imgs: Vec<ImageAttachment> = items.into_iter().map(|(_, i)| i).collect();
+        let header = format!(
+            "Attached image(s) from tool output ({}):",
+            sources.join(", ")
+        );
+        let content = self.encode_message_content(header, &imgs, true);
+        out.push(ChatMessage {
+            role: "user".to_string(),
+            content: Some(content),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+        });
+    }
+
+    fn encode_message_content(
+        &self,
+        text_body: String,
+        images: &[ImageAttachment],
+        inline_images: bool,
+    ) -> MessageContent {
+        if images.is_empty() || !self.cfg.provider.supports_vision {
+            return MessageContent::Text(text_body);
+        }
+        if !inline_images {
+            let names: Vec<&str> = images.iter().map(|i| i.source.as_str()).collect();
+            let note = format!(
+                "[Earlier image(s) omitted from payload: {}. Re-read with view_image/read_file if needed.]",
+                names.join(", ")
+            );
+            let combined = if text_body.trim().is_empty() {
+                note
+            } else {
+                format!("{text_body}\n{note}")
+            };
+            return MessageContent::Text(combined);
+        }
+        let mut parts = Vec::new();
+        if !text_body.trim().is_empty() {
+            parts.push(ContentPart::Text { text: text_body });
+        }
+        for img in images {
+            match encode_image_attachment(img, self.cfg.prompt.vision_max_dim) {
+                Ok(url) => parts.push(ContentPart::ImageUrl {
+                    image_url: ImageUrlRef { url },
+                }),
+                Err(err) => {
+                    parts.push(ContentPart::Text {
+                        text: format!("[Failed to attach image {}: {err}]", img.source),
+                    });
+                }
+            }
+        }
+        MessageContent::Parts(parts)
+    }
+
     fn build_api_messages(&self, system_prompt: &str, history: &[StoredMessage]) -> Vec<ChatMessage> {
+        const MAX_INLINE_IMAGE_MESSAGES: usize = 6;
         let last_user_idx = history.iter().rposition(|m| m.role == "user").unwrap_or(0);
-        let mut out = Vec::with_capacity(history.len() + 1);
+        let inline_threshold_idx = history
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| (m.role == "user" || m.role == "tool") && !m.images.is_empty())
+            .rev()
+            .nth(MAX_INLINE_IMAGE_MESSAGES - 1)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+
+        let mut out = Vec::with_capacity(history.len() + 4);
         out.push(ChatMessage {
             role: "system".to_string(),
             content: Some(MessageContent::Text(system_prompt.to_string())),
@@ -903,7 +1005,37 @@ impl DaemonApp {
             name: None,
         });
 
+        let mut pending_tool_images: Vec<(String, ImageAttachment)> = Vec::new();
         for (idx, msg) in history.iter().enumerate() {
+            if msg.role == "tool" {
+                let mut text_body = msg.content.clone();
+                if !msg.images.is_empty() && self.cfg.provider.supports_vision {
+                    if idx >= inline_threshold_idx {
+                        for img in &msg.images {
+                            pending_tool_images.push((msg.tool_name.clone().unwrap_or_default(), img.clone()));
+                        }
+                    } else {
+                        let names: Vec<&str> = msg.images.iter().map(|i| i.source.as_str()).collect();
+                        text_body.push_str(&format!(
+                            "\n[Earlier image(s) omitted from payload: {}. Re-read with view_image/read_file if needed.]",
+                            names.join(", ")
+                        ));
+                    }
+                }
+                out.push(ChatMessage {
+                    role: msg.role.clone(),
+                    content: Some(MessageContent::Text(text_body)),
+                    reasoning_content: None,
+                    tool_calls: None,
+                    tool_call_id: msg.tool_call_id.clone(),
+                    name: msg.tool_name.clone(),
+                });
+                continue;
+            }
+
+            // Flush any queued tool image attachments after the contiguous tool result block (OpenCode pattern).
+            self.flush_pending_tool_images(&mut out, &mut pending_tool_images);
+
             let text_body = match (&msg.preflight_context, msg.role.as_str()) {
                 (Some(ctx), "user") if !ctx.is_empty() => {
                     format!("<kaede_memory>\n{ctx}\n</kaede_memory>\n\n{}", msg.content)
@@ -911,25 +1043,8 @@ impl DaemonApp {
                 _ => msg.content.clone(),
             };
 
-            let content = if msg.role == "user" && !msg.images.is_empty() && self.cfg.provider.supports_vision
-            {
-                let mut parts = Vec::new();
-                if !text_body.trim().is_empty() {
-                    parts.push(ContentPart::Text { text: text_body });
-                }
-                for img in &msg.images {
-                    match encode_image_attachment(img, self.cfg.prompt.vision_max_dim) {
-                        Ok(url) => parts.push(ContentPart::ImageUrl {
-                            image_url: ImageUrlRef { url },
-                        }),
-                        Err(err) => {
-                            parts.push(ContentPart::Text {
-                                text: format!("[Failed to attach image {}: {err}]", img.source),
-                            });
-                        }
-                    }
-                }
-                Some(MessageContent::Parts(parts))
+            let content = if msg.role == "user" && !msg.images.is_empty() {
+                Some(self.encode_message_content(text_body, &msg.images, idx >= inline_threshold_idx))
             } else {
                 Some(MessageContent::Text(text_body))
             };
@@ -965,6 +1080,7 @@ impl DaemonApp {
                 name: msg.tool_name.clone(),
             });
         }
+        self.flush_pending_tool_images(&mut out, &mut pending_tool_images);
         out
     }
 
@@ -1140,7 +1256,7 @@ impl DaemonApp {
             .unwrap_or_else(|| self.cfg.provider.model.clone());
 
         let mut final_output = String::from("Subagent reached max iterations without final answer.");
-        for _ in 0..35 {
+        for _ in 0..120 {
             if abort.load(Ordering::SeqCst) {
                 final_output = "[Subagent terminated]".to_string();
                 break;
@@ -1208,6 +1324,7 @@ impl DaemonApp {
                 break;
             }
 
+            let mut batch_images: Vec<(String, ImageAttachment)> = Vec::new();
             for tc in res.tool_calls {
                 if abort.load(Ordering::SeqCst) {
                     break;
@@ -1226,6 +1343,9 @@ impl DaemonApp {
                         },
                     )
                     .await;
+                for img in out.images {
+                    batch_images.push((tc.name.clone(), img));
+                }
                 let tool_msg = ChatMessage {
                     role: "tool".into(),
                     content: Some(MessageContent::Text(out.text)),
@@ -1237,6 +1357,12 @@ impl DaemonApp {
                 let mut guard = self.subagent_records.lock().await;
                 if let Some(rec) = guard.get_mut(sub_id) {
                     rec.messages.push(tool_msg);
+                }
+            }
+            if !batch_images.is_empty() {
+                let mut guard = self.subagent_records.lock().await;
+                if let Some(rec) = guard.get_mut(sub_id) {
+                    self.flush_pending_tool_images(&mut rec.messages, &mut batch_images);
                 }
             }
         }

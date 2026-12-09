@@ -46,6 +46,7 @@ fn tool_action_verb(name: &str) -> &'static str {
     match short.as_str() {
         "bash" | "shell" | "run_command" => "Ejecutando",
         "read_file" | "get_code_snippet" => "Leyendo",
+        "view_image" => "Inspeccionando imagen",
         "edit_file" | "write_file" => "Editando",
         "grep_search" | "find_files" | "search_code" | "search_graph" | "get_architecture"
         | "trace_path" | "query_graph" => "Buscando",
@@ -599,7 +600,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                     continue;
                                 };
                                 let text = if final_text.trim().is_empty() {
-                                    "⚠️ El procesamiento terminó, pero no se generó ninguna respuesta."
+                                    "El procesamiento terminó, pero no se generó ninguna respuesta."
                                         .to_string()
                                 } else {
                                     final_text

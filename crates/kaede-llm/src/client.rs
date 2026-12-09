@@ -386,7 +386,10 @@ fn apply_sse_frame(
         for tc in tcs {
             let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
             let entry = tool_acc.entry(idx).or_default();
-            if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
+            if let Some(id) = tc.get("id").and_then(|v| v.as_str())
+                && !id.is_empty()
+                && entry.0.is_empty()
+            {
                 entry.0.push_str(id);
             }
             if let Some(func) = tc.get("function") {
@@ -413,7 +416,7 @@ mod tests {
             json!({"choices":[{"delta":{"reasoning_content":"Think "}}]}),
             json!({"choices":[{"delta":{"content":"Hi"}}]}),
             json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read_file","arguments":"{\"path\":"}}]}}]}),
-            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a.rs\"}"}}]},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"arguments":"\"a.rs\"}"}}]},"finish_reason":"tool_calls"}]}),
             json!({"usage":{"prompt_tokens":1000,"completion_tokens":50,"prompt_tokens_details":{"cached_tokens":950},"completion_tokens_details":{"reasoning_tokens":20}}}),
         ];
         for f in frames {
@@ -426,6 +429,7 @@ mod tests {
         assert_eq!(res.usage.total_prompt_tokens(), 1000);
         assert_eq!(res.usage.last_context_tokens, 1050);
         assert_eq!(res.usage.reasoning_tokens, 20);
+        assert_eq!(acc.get(&0).unwrap().0, "call_1");
         assert_eq!(acc.get(&0).unwrap().1, "read_file");
         assert_eq!(acc.get(&0).unwrap().2, "{\"path\":\"a.rs\"}");
 

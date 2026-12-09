@@ -7,8 +7,8 @@ use crate::native::{
 use anyhow::{Context, bail};
 use async_trait::async_trait;
 use kaede_core::config::AgentConfig;
-use kaede_core::protocol::{MediaDelivery, QuestionSpec, StepItem, StepStatus};
-use kaede_llm::{ToolDefinition, types::ToolFunctionSpec};
+use kaede_core::protocol::{ImageAttachment, MediaDelivery, QuestionSpec, StepItem, StepStatus};
+use kaede_llm::{ToolDefinition, infer_image_mime, probe_image_file, types::ToolFunctionSpec};
 use kaede_memory::{
     DeleteRequest, KaedeMemory, RecallRequest, UpdateRequest, WriteRequest,
 };
@@ -53,6 +53,7 @@ pub struct ToolOutput {
     pub text: String,
     pub ok: bool,
     pub media: Vec<MediaDelivery>,
+    pub images: Vec<ImageAttachment>,
     pub diff: Option<String>,
 }
 
@@ -62,6 +63,16 @@ impl ToolOutput {
             text,
             ok: true,
             media: Vec::new(),
+            images: Vec::new(),
+            diff: None,
+        }
+    }
+    fn with_images(text: String, images: Vec<ImageAttachment>) -> Self {
+        Self {
+            text,
+            ok: true,
+            media: Vec::new(),
+            images,
             diff: None,
         }
     }
@@ -70,6 +81,7 @@ impl ToolOutput {
             text,
             ok: true,
             media: Vec::new(),
+            images: Vec::new(),
             diff: diff.filter(|d| !d.trim().is_empty()),
         }
     }
@@ -78,6 +90,7 @@ impl ToolOutput {
             text,
             ok: false,
             media: Vec::new(),
+            images: Vec::new(),
             diff: None,
         }
     }
@@ -243,13 +256,24 @@ impl ToolRegistry {
             ),
             tool_def(
                 "read_file",
-                "Read bounded line ranges from a text file.",
+                "Read bounded line ranges from a text file, or load a local image file cleanly for visual inspection.",
                 json!({
                     "type": "object",
                     "properties": {
                         "path": { "type": "string" },
                         "start_line": { "type": "integer" },
                         "end_line": { "type": "integer" }
+                    },
+                    "required": ["path"]
+                }),
+            ),
+            tool_def(
+                "view_image",
+                "Load and inspect a local image or screenshot (PNG/JPEG/WebP/GIF) directly with vision. Automatically downsizes and compresses oversized images for the provider. Never use send_media to see images yourself.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" }
                     },
                     "required": ["path"]
                 }),
@@ -324,7 +348,7 @@ impl ToolRegistry {
                 ),
                 tool_def(
                     "send_media",
-                    "Deliver a local file, image, or audio file to the active channel route.",
+                    "Deliver a local file, image, or audio file to the user chat (Telegram/WhatsApp). User-facing only: the model CANNOT view images returned by send_media; use view_image to inspect images yourself.",
                     json!({
                         "type": "object",
                         "properties": {
@@ -668,9 +692,17 @@ impl ToolRegistry {
             "read_file" => {
                 let raw_path = req_str(&args, "path")?;
                 let path = resolve_path(raw_path, &ctx.cwd);
+                if infer_image_mime(&path).is_some() && path.is_file() {
+                    return load_image_tool_output(&path);
+                }
                 let start = args.get("start_line").and_then(|v| v.as_u64()).map(|v| v as usize);
                 let end = args.get("end_line").and_then(|v| v.as_u64()).map(|v| v as usize);
                 Ok(ToolOutput::ok(read_file_lines(&path, start, end)?))
+            }
+            "view_image" => {
+                let raw_path = req_str(&args, "path")?;
+                let path = resolve_path(raw_path, &ctx.cwd);
+                load_image_tool_output(&path)
             }
             "write_file" => {
                 if ctx.read_only {
@@ -848,13 +880,17 @@ impl ToolRegistry {
                     .and_then(|v| v.as_str())
                     .map(str::to_string);
                 Ok(ToolOutput {
-                    text: format!("Queued {kind} delivery for {}", path.display()),
+                    text: format!(
+                        "Queued {kind} delivery to user for {} (note: send_media does not show the image to the model; use view_image to inspect images yourself)",
+                        path.display()
+                    ),
                     ok: true,
                     media: vec![MediaDelivery {
                         path: path.display().to_string(),
                         kind,
                         caption,
                     }],
+                    images: Vec::new(),
                     diff: None,
                 })
             }
@@ -1325,4 +1361,50 @@ fn split_csv(raw: Option<&str>) -> Option<Vec<String>> {
         .map(str::to_string)
         .collect();
     if items.is_empty() { None } else { Some(items) }
+}
+
+fn load_image_tool_output(path: &std::path::Path) -> anyhow::Result<ToolOutput> {
+    if !path.is_file() {
+        bail!("image path does not exist: {}", path.display());
+    }
+    let (w, h, bytes) = probe_image_file(path)?;
+    let mime = infer_image_mime(path).unwrap_or("image/png").to_string();
+    Ok(ToolOutput::with_images(
+        format!(
+            "Image read successfully: {} ({w}x{h}, {bytes} bytes).",
+            path.display()
+        ),
+        vec![ImageAttachment {
+            source: path.display().to_string(),
+            mime,
+            caption: None,
+        }],
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_image_tool_output_attaches_valid_image() {
+        let dir = std::env::temp_dir().join(format!("kaede-tool-img-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img_path = dir.join("sample.png");
+        // Valid 1x1 transparent PNG.
+        let png: [u8; 67] = [
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        std::fs::write(&img_path, png).unwrap();
+        let out = load_image_tool_output(&img_path).unwrap();
+        assert!(out.ok);
+        assert_eq!(out.images.len(), 1);
+        assert_eq!(out.images[0].mime, "image/png");
+        assert!(out.text.contains("1x1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

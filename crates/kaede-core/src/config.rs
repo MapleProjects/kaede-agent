@@ -13,6 +13,7 @@ When design choices or requirements are ambiguous, use `ask_question` instead of
 Delegate independent parallel work with `parallel_tasks` or `invoke_subagent` (supporting `worktree` isolation).\n\
 When inspecting or modifying codebases, map architecture and symbol callers via codebase-memory tools before reading or editing files directly.\n\
 Use Kaede Memory tools (`memory_recall`, `memory_write`, `memory_update`, `memory_delete`) for durable facts, procedures, decisions, and fixes.\n\
+When inspecting images or screenshots on disk, use `view_image` or `read_file` directly; `send_media` only delivers files to the user and is never returned to you.\n\
 Never invent command output, file paths, or verification results.";
 
 /// Top-level configuration loaded from `~/.config/kaede-agent/config.toml`.
@@ -61,7 +62,7 @@ impl Default for DaemonConfig {
             unix_socket: None,
             auth_token: String::new(),
             auth_token_env: "KAEDE_DAEMON_TOKEN".to_string(),
-            max_turns: 200,
+            max_turns: 0,
             max_concurrent_subagents: 6,
             fresh_session_idle_minutes: 120,
         }
