@@ -1,16 +1,19 @@
 use crate::channels::{
-    format_question_text, parse_control_command, parse_question_reply, route_includes,
+    clip_inline_preview, format_channel_label, format_elapsed, format_question_text,
+    instant_from_rfc3339, parse_control_command, parse_question_reply, resolve_bound_peers,
+    resolve_session_target_arg, route_includes, short_tool_name, steps_progress_summary,
 };
 use crate::daemon::DaemonApp;
-use kaede_core::protocol::{ChannelKind, ControlCommand, ImageAttachment, ServerEvent, StepStatus};
+use kaede_core::protocol::{ChannelKind, ControlCommand, ImageAttachment, ServerEvent};
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::Command;
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc};
 
 pub async fn run_whatsapp_adapter(app: Arc<DaemonApp>) {
     let sock_path = app
@@ -68,6 +71,8 @@ pub async fn run_whatsapp_adapter(app: Arc<DaemonApp>) {
         tracing::info!(socket = %sock_path.display(), "connected to WhatsApp bridge");
         let (reader, mut writer) = stream.into_split();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+        let bg_sessions: Arc<Mutex<HashMap<String, HashSet<String>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let mut rx_events = app.events.subscribe();
 
         let writer_task = tokio::spawn(async move {
@@ -83,6 +88,7 @@ pub async fn run_whatsapp_adapter(app: Arc<DaemonApp>) {
 
         let ev_app = Arc::clone(&app);
         let ev_tx = out_tx.clone();
+        let ev_bg = Arc::clone(&bg_sessions);
         let ev_task = tokio::spawn(async move {
             loop {
                 let ev = match rx_events.recv().await {
@@ -106,18 +112,17 @@ pub async fn run_whatsapp_adapter(app: Arc<DaemonApp>) {
                         if !route_includes(&sess.route, ChannelKind::WhatsApp, channel) {
                             continue;
                         }
-                        let Some(jid) = resolve_target_jid(&ev_app, &session_id) else {
-                            continue;
-                        };
-                        if channel != ChannelKind::WhatsApp {
-                            let preview: String = user_text.chars().take(300).collect();
-                            let _ = ev_tx.send(json!({
-                                "type": "send_text",
-                                "jid": jid,
-                                "text": format!("[{channel}] {preview}")
-                            }));
+                        for jid in resolve_bound_wa_jids(&ev_app, &session_id) {
+                            if channel != ChannelKind::WhatsApp {
+                                let preview: String = user_text.chars().take(300).collect();
+                                let _ = ev_tx.send(json!({
+                                    "type": "send_text",
+                                    "jid": jid,
+                                    "text": format!("[{}] {preview}", format_channel_label(channel))
+                                }));
+                            }
+                            let _ = ev_tx.send(json!({ "type": "typing", "jid": jid }));
                         }
-                        let _ = ev_tx.send(json!({ "type": "typing", "jid": jid }));
                     }
                     ServerEvent::TurnRedirected {
                         session_id,
@@ -131,13 +136,13 @@ pub async fn run_whatsapp_adapter(app: Arc<DaemonApp>) {
                         if !route_includes(&sess.route, ChannelKind::WhatsApp, channel) {
                             continue;
                         }
-                        if let Some(jid) = resolve_target_jid(&ev_app, &session_id) {
+                        for jid in resolve_bound_wa_jids(&ev_app, &session_id) {
                             if channel != ChannelKind::WhatsApp {
                                 let preview: String = user_text.chars().take(300).collect();
                                 let _ = ev_tx.send(json!({
                                     "type": "send_text",
                                     "jid": jid,
-                                    "text": format!("[{channel}] {preview}")
+                                    "text": format!("[{}] {preview}", format_channel_label(channel))
                                 }));
                             }
                             let _ = ev_tx.send(json!({ "type": "typing", "jid": jid }));
@@ -150,12 +155,12 @@ pub async fn run_whatsapp_adapter(app: Arc<DaemonApp>) {
                         text,
                         ..
                     } => {
-                        if !route_includes(&route, ChannelKind::WhatsApp, source_channel) {
+                        if !route_includes(&route, ChannelKind::WhatsApp, source_channel)
+                            || text.trim().is_empty()
+                        {
                             continue;
                         }
-                        if let Some(jid) = resolve_target_jid(&ev_app, &session_id)
-                            && !text.trim().is_empty()
-                        {
+                        for jid in resolve_bound_wa_jids(&ev_app, &session_id) {
                             let _ = ev_tx.send(json!({
                                 "type": "send_text",
                                 "jid": jid,
@@ -171,26 +176,46 @@ pub async fn run_whatsapp_adapter(app: Arc<DaemonApp>) {
                         media,
                         ..
                     } => {
+                        let fg_jids = resolve_bound_wa_jids(&ev_app, &session_id);
+                        let bg_jids: Vec<String> = {
+                            let mut guard = ev_bg.lock().await;
+                            let mut out = Vec::new();
+                            for (jid, set) in guard.iter_mut() {
+                                if set.remove(&session_id) && !fg_jids.contains(jid) {
+                                    out.push(jid.clone());
+                                }
+                            }
+                            out
+                        };
                         if !route_includes(&route, ChannelKind::WhatsApp, source_channel) {
                             continue;
                         }
-                        let Some(jid) = resolve_target_jid(&ev_app, &session_id) else {
-                            continue;
-                        };
-                        if !final_text.trim().is_empty() {
+                        for jid in fg_jids {
+                            if !final_text.trim().is_empty() {
+                                let _ = ev_tx.send(json!({
+                                    "type": "send_text",
+                                    "jid": jid,
+                                    "text": final_text
+                                }));
+                            }
+                            for item in &media {
+                                let _ = ev_tx.send(json!({
+                                    "type": "send_media",
+                                    "jid": jid,
+                                    "path": item.path,
+                                    "kind": item.kind,
+                                    "caption": item.caption.as_deref().unwrap_or("")
+                                }));
+                            }
+                        }
+                        for jid in bg_jids {
+                            let preview = clip_inline_preview(&final_text, 160);
                             let _ = ev_tx.send(json!({
                                 "type": "send_text",
                                 "jid": jid,
-                                "text": final_text
-                            }));
-                        }
-                        for item in media {
-                            let _ = ev_tx.send(json!({
-                                "type": "send_media",
-                                "jid": jid,
-                                "path": item.path,
-                                "kind": item.kind,
-                                "caption": item.caption.unwrap_or_default()
+                                "text": format!(
+                                    "Tarea en segundo plano completada ({session_id}): {preview}\nUsa /resume {session_id} para verla completa."
+                                )
                             }));
                         }
                     }
@@ -198,11 +223,59 @@ pub async fn run_whatsapp_adapter(app: Arc<DaemonApp>) {
                         session_id,
                         question,
                     } => {
-                        if let Some(jid) = resolve_target_jid(&ev_app, &session_id) {
+                        let fg_jids = resolve_bound_wa_jids(&ev_app, &session_id);
+                        let bg_jids: Vec<String> = {
+                            let guard = ev_bg.lock().await;
+                            guard
+                                .iter()
+                                .filter(|(jid, set)| set.contains(&session_id) && !fg_jids.contains(jid))
+                                .map(|(jid, _)| jid.clone())
+                                .collect()
+                        };
+                        for jid in fg_jids {
                             let _ = ev_tx.send(json!({
                                 "type": "send_text",
                                 "jid": jid,
                                 "text": format_question_text(&question)
+                            }));
+                        }
+                        for jid in bg_jids {
+                            let _ = ev_tx.send(json!({
+                                "type": "send_text",
+                                "jid": jid,
+                                "text": format!(
+                                    "Pregunta pendiente en sesión en segundo plano ({session_id}). Usa /resume {session_id} para responder."
+                                )
+                            }));
+                        }
+                    }
+                    ServerEvent::Error {
+                        session_id,
+                        message,
+                    } => {
+                        let fg_jids = resolve_bound_wa_jids(&ev_app, &session_id);
+                        let bg_jids: Vec<String> = {
+                            let mut guard = ev_bg.lock().await;
+                            let mut out = Vec::new();
+                            for (jid, set) in guard.iter_mut() {
+                                if set.remove(&session_id) && !fg_jids.contains(jid) {
+                                    out.push(jid.clone());
+                                }
+                            }
+                            out
+                        };
+                        for jid in fg_jids {
+                            let _ = ev_tx.send(json!({
+                                "type": "send_text",
+                                "jid": jid,
+                                "text": format!("Error: {}", clip_inline_preview(&message, 320))
+                            }));
+                        }
+                        for jid in bg_jids {
+                            let _ = ev_tx.send(json!({
+                                "type": "send_text",
+                                "jid": jid,
+                                "text": format!("Error en tarea en segundo plano ({session_id}): {}", clip_inline_preview(&message, 200))
                             }));
                         }
                     }
@@ -233,17 +306,11 @@ pub async fn run_whatsapp_adapter(app: Arc<DaemonApp>) {
                         tracing::warn!(jid = %jid, "blocked unauthorized WhatsApp sender");
                         continue;
                     }
-                    let active_session = match app.resolve_peer_session(
-                        ChannelKind::WhatsApp,
-                        &jid,
-                        &app.cfg.channels.whatsapp.default_session,
-                    ) {
-                        Ok(s) => s,
-                        Err(err) => {
-                            tracing::warn!(error = %err, "failed to resolve whatsapp session");
-                            continue;
-                        }
-                    };
+                    let bound_session = app
+                        .store
+                        .get_channel_binding(ChannelKind::WhatsApp, &jid)
+                        .ok()
+                        .flatten();
 
                     let mut text = msg
                         .get("text")
@@ -273,21 +340,31 @@ pub async fn run_whatsapp_adapter(app: Arc<DaemonApp>) {
                         text = "Inspect the attached image.".to_string();
                     }
 
-                    if text == "/sessions" || text == "/resume" {
-                        let mut sections = vec![format_whatsapp_resume_view(&app, &active_session, "Sesión actual:").await];
+                    if text == "/sessions" || text == "/resume" || text == "/switch" || text == "/bind" {
+                        let mut sections = Vec::new();
+                        if let Some(ref cur) = bound_session {
+                            sections.push(format_whatsapp_resume_view(&app, cur, "Sesión actual:").await);
+                        }
+                        let active_runs = app.list_active_runs();
+                        let running_map: HashMap<&str, &kaede_core::protocol::ActiveRunInfo> = active_runs
+                            .iter()
+                            .map(|r| (r.session_id.as_str(), r))
+                            .collect();
                         if let Ok(list) = app.store.list_sessions() {
                             let mut lines = vec!["Sesiones disponibles (usa /resume <id|número>):".to_string()];
                             for (idx, s) in list.into_iter().take(12).enumerate() {
-                                let mark = if s.id == active_session { "* " } else { "" };
+                                let mark = match (bound_session.as_deref() == Some(s.id.as_str()), running_map.contains_key(s.id.as_str())) {
+                                    (true, true) => "[actual · activa] ",
+                                    (true, false) => "[actual] ",
+                                    (false, true) => "[en curso] ",
+                                    (false, false) => "",
+                                };
                                 let tasks = if s.steps.is_empty() {
                                     String::new()
                                 } else {
-                                    let done = s
-                                        .steps
-                                        .iter()
-                                        .filter(|st| matches!(st.status, StepStatus::Done | StepStatus::Skipped))
-                                        .count();
-                                    format!(", tareas {done}/{}", s.steps.len())
+                                    let (done, total_st, _) = steps_progress_summary(&s.steps);
+                                    let pct = (done * 100) / total_st.max(1);
+                                    format!(", plan {done}/{total_st} ({pct}%)")
                                 };
                                 lines.push(format!(
                                     "{}. {mark}{} ({} msgs{tasks}, {})",
@@ -306,43 +383,67 @@ pub async fn run_whatsapp_adapter(app: Arc<DaemonApp>) {
                         }));
                         continue;
                     }
-                    if let Some(arg) = text.strip_prefix("/resume ") {
+                    if let Some(arg) = text
+                        .strip_prefix("/resume ")
+                        .or_else(|| text.strip_prefix("/switch "))
+                        .or_else(|| text.strip_prefix("/attach "))
+                        .or_else(|| text.strip_prefix("/bind "))
+                    {
                         let arg = arg.trim();
                         if !arg.is_empty() {
-                            let target_id = if let Ok(idx) = arg.parse::<usize>()
-                                && idx >= 1
-                                && let Ok(list) = app.store.list_sessions()
-                                && let Some(chosen) = list.get(idx - 1)
-                            {
-                                chosen.id.clone()
-                            } else {
-                                arg.to_string()
-                            };
-                            match app
-                                .handle_command(
-                                    &active_session,
-                                    ControlCommand::SwitchSession {
-                                        session_id: target_id.clone(),
-                                    },
-                                    ChannelKind::WhatsApp,
-                                )
-                                .await
-                            {
-                                Ok(_) => {
-                                    let _ = app.store.set_channel_binding(
-                                        ChannelKind::WhatsApp,
-                                        &jid,
-                                        &target_id,
-                                        true,
-                                    );
-                                    let summary =
-                                        format_whatsapp_resume_view(&app, &target_id, "Sesión reanudada:")
+                            match resolve_session_target_arg(&app, arg) {
+                                Ok(target_id) => {
+                                    let prev_sid = bound_session.clone().unwrap_or_else(|| target_id.clone());
+                                    if prev_sid != target_id && app.is_session_running(&prev_sid).await {
+                                        bg_sessions
+                                            .lock()
+                                            .await
+                                            .entry(jid.clone())
+                                            .or_default()
+                                            .insert(prev_sid.clone());
+                                    }
+                                    match app
+                                        .handle_command(
+                                            &prev_sid,
+                                            ControlCommand::SwitchSession {
+                                                session_id: target_id.clone(),
+                                            },
+                                            ChannelKind::WhatsApp,
+                                        )
+                                        .await
+                                    {
+                                        Ok(_) => {
+                                            let _ = app.store.set_channel_binding(
+                                                ChannelKind::WhatsApp,
+                                                &jid,
+                                                &target_id,
+                                                true,
+                                            );
+                                            bg_sessions.lock().await.entry(jid.clone()).or_default().remove(&target_id);
+                                            let mut summary = format_whatsapp_resume_view(
+                                                &app,
+                                                &target_id,
+                                                "Sesión reanudada:",
+                                            )
                                             .await;
-                                    let _ = out_tx.send(json!({
-                                        "type": "send_text",
-                                        "jid": jid,
-                                        "text": summary
-                                    }));
+                                            if let Some(pq) = app.get_pending_question(&target_id).await {
+                                                summary.push_str("\n\n");
+                                                summary.push_str(&format_question_text(&pq));
+                                            }
+                                            let _ = out_tx.send(json!({
+                                                "type": "send_text",
+                                                "jid": jid,
+                                                "text": summary
+                                            }));
+                                        }
+                                        Err(err) => {
+                                            let _ = out_tx.send(json!({
+                                                "type": "send_text",
+                                                "jid": jid,
+                                                "text": format!("Error: {err:#}")
+                                            }));
+                                        }
+                                    }
                                 }
                                 Err(err) => {
                                     let _ = out_tx.send(json!({
@@ -355,6 +456,118 @@ pub async fn run_whatsapp_adapter(app: Arc<DaemonApp>) {
                             continue;
                         }
                     }
+                    if text == "/tasks" {
+                        let runs = app.list_active_runs();
+                        let mut sections = Vec::new();
+                        if let Some(ref cur) = bound_session {
+                            sections.push(format_whatsapp_resume_view(&app, cur, "Sesión actual:").await);
+                        }
+                        if runs.is_empty() {
+                            sections.push("No hay tareas activas en ejecución en el daemon.".to_string());
+                        } else {
+                            let mut lines = vec![format!("Ejecuciones vivas ({}):", runs.len())];
+                            for r in &runs {
+                                let elapsed = format_elapsed(instant_from_rfc3339(&r.started_at).elapsed());
+                                let progress = if r.total_steps > 0 {
+                                    let pct = (r.done_steps * 100) / r.total_steps.max(1);
+                                    format!(" · plan {}/{} ({pct}%)", r.done_steps, r.total_steps)
+                                } else {
+                                    String::new()
+                                };
+                                lines.push(format!(
+                                    "- {} ({}) · {} · {elapsed}{progress}",
+                                    r.title,
+                                    r.session_id,
+                                    format_channel_label(r.origin_channel)
+                                ));
+                            }
+                            lines.push("Usa /resume <id> para seguir o cambiar sin cancelar.".to_string());
+                            sections.push(lines.join("\n"));
+                        }
+                        let _ = out_tx.send(json!({
+                            "type": "send_text",
+                            "jid": jid,
+                            "text": sections.join("\n\n")
+                        }));
+                        continue;
+                    }
+                    if text.starts_with("/unbind") {
+                        bg_sessions.lock().await.remove(&jid);
+                        let _ = app.store.remove_channel_binding(ChannelKind::WhatsApp, &jid);
+                        let _ = out_tx.send(json!({
+                            "type": "send_text",
+                            "jid": jid,
+                            "text": "Sesión desvinculada. No recibirás mensajes de ninguna sesión hasta escribir o usar /resume."
+                        }));
+                        continue;
+                    }
+                    if text == "/new" || text.starts_with("/new ") {
+                        let prev_sid = bound_session.clone().unwrap_or_else(|| "main".to_string());
+                        let was_running = bound_session.is_some() && app.is_session_running(&prev_sid).await;
+                        if was_running {
+                            bg_sessions
+                                .lock()
+                                .await
+                                .entry(jid.clone())
+                                .or_default()
+                                .insert(prev_sid.clone());
+                        }
+                        let arg = text.strip_prefix("/new").map(str::trim).unwrap_or("");
+                        let cmd = ControlCommand::NewSession {
+                            session_id: (!arg.is_empty()).then(|| arg.to_string()),
+                            cwd: None,
+                        };
+                        match app.handle_command(&prev_sid, cmd, ChannelKind::WhatsApp).await {
+                            Ok(reply) => {
+                                let mut body = reply.clone();
+                                if let Some(start) = reply.find('\'')
+                                    && let Some(end) = reply[start + 1..].find('\'')
+                                {
+                                    let new_id = &reply[start + 1..start + 1 + end];
+                                    let _ = app.store.set_channel_binding(
+                                        ChannelKind::WhatsApp,
+                                        &jid,
+                                        new_id,
+                                        false,
+                                    );
+                                }
+                                if was_running {
+                                    body.push_str(&format!(
+                                        "\nLa sesión anterior ({prev_sid}) sigue ejecutándose en segundo plano. Usa /tasks o /resume {prev_sid}."
+                                    ));
+                                }
+                                let _ = out_tx.send(json!({
+                                    "type": "send_text",
+                                    "jid": jid,
+                                    "text": body
+                                }));
+                            }
+                            Err(err) => {
+                                let _ = out_tx.send(json!({
+                                    "type": "send_text",
+                                    "jid": jid,
+                                    "text": format!("Error: {err:#}")
+                                }));
+                            }
+                        }
+                        continue;
+                    }
+
+                    let active_session = match bound_session {
+                        Some(s) => s,
+                        None => match app.resolve_peer_session(
+                            ChannelKind::WhatsApp,
+                            &jid,
+                            &app.cfg.channels.whatsapp.default_session,
+                        ) {
+                            Ok(s) => s,
+                            Err(err) => {
+                                tracing::warn!(error = %err, "failed to resolve whatsapp session");
+                                continue;
+                            }
+                        },
+                    };
+
                     if let Some(q) = text.strip_prefix("/btw ") {
                         let q = q.trim();
                         if !q.is_empty() {
@@ -377,15 +590,6 @@ pub async fn run_whatsapp_adapter(app: Arc<DaemonApp>) {
                         }
                         continue;
                     }
-                    if text.starts_with("/unbind") {
-                        let _ = app.store.remove_channel_binding(ChannelKind::WhatsApp, &jid);
-                        let _ = out_tx.send(json!({
-                            "type": "send_text",
-                            "jid": jid,
-                            "text": "Sesión desvinculada. El próximo mensaje iniciará una sesión limpia."
-                        }));
-                        continue;
-                    }
 
                     if let Some(cmd) = parse_control_command(&text) {
                         match app
@@ -393,29 +597,13 @@ pub async fn run_whatsapp_adapter(app: Arc<DaemonApp>) {
                             .await
                         {
                             Ok(reply) => {
-                                match cmd {
-                                    ControlCommand::SwitchSession { session_id } => {
-                                        let _ = app.store.set_channel_binding(
-                                            ChannelKind::WhatsApp,
-                                            &jid,
-                                            &session_id,
-                                            true,
-                                        );
-                                    }
-                                    ControlCommand::NewSession { .. } => {
-                                        if let Some(start) = reply.find('\'')
-                                            && let Some(end) = reply[start + 1..].find('\'')
-                                        {
-                                            let new_id = &reply[start + 1..start + 1 + end];
-                                            let _ = app.store.set_channel_binding(
-                                                ChannelKind::WhatsApp,
-                                                &jid,
-                                                new_id,
-                                                false,
-                                            );
-                                        }
-                                    }
-                                    _ => {}
+                                if let ControlCommand::SwitchSession { session_id } = cmd {
+                                    let _ = app.store.set_channel_binding(
+                                        ChannelKind::WhatsApp,
+                                        &jid,
+                                        &session_id,
+                                        true,
+                                    );
                                 }
                                 let _ = out_tx.send(json!({
                                     "type": "send_text",
@@ -480,20 +668,8 @@ fn is_allowed_jid(app: &DaemonApp, jid: &str) -> bool {
         .any(|a| a == jid || a.split('@').next().unwrap_or(a) == clean)
 }
 
-fn resolve_target_jid(app: &DaemonApp, session_id: &str) -> Option<String> {
-    if let Ok(bindings) = app.store.list_bindings_for_session(session_id) {
-        for (ch, peer) in bindings {
-            if ch == "whatsapp" {
-                return Some(peer);
-            }
-        }
-    }
-    let home = app.cfg.channels.whatsapp.home_jid.trim();
-    if home.is_empty() {
-        None
-    } else {
-        Some(home.to_string())
-    }
+fn resolve_bound_wa_jids(app: &DaemonApp, session_id: &str) -> Vec<String> {
+    resolve_bound_peers(app, ChannelKind::WhatsApp, session_id)
 }
 
 async fn format_whatsapp_resume_view(app: &DaemonApp, sid: &str, header: &str) -> String {
@@ -502,20 +678,34 @@ async fn format_whatsapp_resume_view(app: &DaemonApp, sid: &str, header: &str) -
     };
     let subs = app.list_subagents_for_session(sid).await;
     let jobs = app.list_background_tasks_for_session(sid).await;
+    let active_snap = app.active_run_snapshot(sid);
     let mut lines = vec![format!(
         "{header}\n{} ({}) · {} msgs · {}",
         s.title, s.id, s.message_count, s.cwd
     )];
+    if let Some(ref snap) = active_snap {
+        let elapsed = format_elapsed(instant_from_rfc3339(&snap.started_at).elapsed());
+        let origin = snap
+            .origin_channel
+            .map(format_channel_label)
+            .unwrap_or("Sesión");
+        let tool_tag = snap
+            .active_tool_name
+            .as_deref()
+            .map(|t| format!(" · {}", short_tool_name(t)))
+            .unwrap_or_default();
+        lines.push(format!("En ejecución desde {origin} · {elapsed}{tool_tag}"));
+        if !snap.live_text.trim().is_empty() {
+            lines.push(format!("Borrador vivo: {}", clip_inline_preview(&snap.live_text, 220)));
+        }
+    }
     if !subs.is_empty() || !jobs.is_empty() {
         lines.push(format!("Activos: {} subagentes, {} procesos", subs.len(), jobs.len()));
     }
     if !s.steps.is_empty() {
-        let done = s
-            .steps
-            .iter()
-            .filter(|st| matches!(st.status, StepStatus::Done | StepStatus::Skipped))
-            .count();
-        lines.push(format!("Tareas ({done}/{}):", s.steps.len()));
+        let (done, total, _) = steps_progress_summary(&s.steps);
+        let pct = (done * 100) / total.max(1);
+        lines.push(format!("Tareas ({done}/{total} · {pct}%):"));
         for st in s.steps.iter().take(6) {
             lines.push(format!("  {} {}", st.status.symbol(), st.title));
         }

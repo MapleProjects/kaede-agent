@@ -1,15 +1,17 @@
 use crate::channels::{
     MAX_ATTACHMENT_BYTES, THINKING_VERBS, auto_read_text, clip_inline_preview, ext_from_mime,
-    extract_tool_command_preview, format_channel_label, format_elapsed, is_textual_mime,
-    load_persisted_cooldowns, parse_control_command, parse_question_reply, persist_cooldown,
-    route_includes, sanitize_file_name, short_tool_name, split_markdown_strict, tool_action_verb,
+    extract_tool_command_preview, format_channel_label, format_elapsed, instant_from_rfc3339,
+    is_textual_mime, load_persisted_cooldowns, parse_control_command, parse_question_reply,
+    persist_cooldown, resolve_bound_peers, resolve_session_target_arg, route_includes,
+    sanitize_file_name, short_tool_name, split_markdown_strict, steps_progress_summary,
+    tool_action_verb,
 };
 use crate::daemon::{DaemonApp, SubmitOutcome};
 use futures::{SinkExt, StreamExt};
 use kaede_core::config::DiscordConfig;
 use kaede_core::protocol::{
-    ChannelKind, ControlCommand, ImageAttachment, MediaDelivery, PendingQuestion, RouteTarget,
-    ServerEvent, StepItem, StepStatus, SubagentStatus,
+    ActiveRunInfo, ActiveRunSnapshot, ChannelKind, ControlCommand, ImageAttachment, MediaDelivery,
+    PendingQuestion, RouteTarget, ServerEvent, StepItem, StepStatus, SubagentStatus,
 };
 use reqwest::{Client, StatusCode, multipart};
 use serde_json::{Value, json};
@@ -327,9 +329,11 @@ enum Activity {
 
 struct ActiveDraft {
     session_id: String,
+    title: String,
     channel_id: String,
     message_id: Option<String>,
     last_pushed_text: String,
+    background: bool,
     buf: String,
     last_edit: Instant,
     started: Instant,
@@ -340,7 +344,7 @@ struct ActiveDraft {
     steps: Vec<StepItem>,
     recent_actions: Vec<(String, usize)>,
     tool_count: usize,
-    status_title: Option<&'static str>,
+    status_title: Option<String>,
     retry_note: Option<String>,
     tick: usize,
     dirty: bool,
@@ -365,6 +369,7 @@ struct DraftPushTarget {
     channel_id: String,
     message_id: Option<String>,
     preview: String,
+    components: Option<Value>,
 }
 
 #[derive(Clone)]
@@ -373,10 +378,19 @@ struct QuestionUi {
     selections: Vec<Vec<usize>>,
 }
 
+type DcDraftMap = Arc<Mutex<HashMap<(String, String), ActiveDraft>>>;
+type DcChannelSessions = Arc<Mutex<HashMap<String, String>>>;
+type DcQuestionMsgs = Arc<Mutex<HashMap<String, Vec<(String, String)>>>>;
+
 enum DiscordWork {
     SendText {
         channel_id: String,
         text: String,
+    },
+    SendComponents {
+        channel_id: String,
+        text: String,
+        components: Option<Value>,
     },
     SendTyping {
         channel_id: String,
@@ -385,8 +399,13 @@ enum DiscordWork {
         channel_id: String,
         question: PendingQuestion,
     },
+    ResolveQuestionUi {
+        messages: Vec<(String, String)>,
+        answer_summary: String,
+    },
     FlushDraft {
         run_id: String,
+        channel_id: Option<String>,
     },
     DeliverStepMessage {
         run_id: String,
@@ -485,9 +504,11 @@ pub async fn run_discord_adapter(app: Arc<DaemonApp>, token: String) {
         }
     }
 
-    let drafts: Arc<Mutex<HashMap<String, ActiveDraft>>> = Arc::new(Mutex::new(HashMap::new()));
+    let drafts: DcDraftMap = Arc::new(Mutex::new(HashMap::new()));
+    let channel_sessions: DcChannelSessions = Arc::new(Mutex::new(HashMap::new()));
     let question_uis: Arc<Mutex<HashMap<String, QuestionUi>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let question_messages: DcQuestionMsgs = Arc::new(Mutex::new(HashMap::new()));
     let thread_parents: Arc<Mutex<HashMap<String, String>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let app_id_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(initial_app_id));
@@ -501,21 +522,31 @@ pub async fn run_discord_adapter(app: Arc<DaemonApp>, token: String) {
             let mut ticker = tokio::time::interval(Duration::from_millis(1300));
             loop {
                 ticker.tick().await;
-                let to_flush: Vec<(String, String)> = {
+                let to_flush: Vec<(String, String, bool)> = {
                     let mut guard = tick_drafts.lock().await;
                     let mut list = Vec::new();
-                    for (rid, draft) in guard.iter_mut() {
-                        if draft.buf.is_empty() && draft.last_edit.elapsed() >= Duration::from_secs(5) {
+                    for ((rid, cid), draft) in guard.iter_mut() {
+                        let gap = if draft.background {
+                            Duration::from_secs(6)
+                        } else {
+                            Duration::from_secs(5)
+                        };
+                        if (draft.buf.is_empty() || draft.background) && draft.last_edit.elapsed() >= gap {
                             draft.tick = draft.tick.wrapping_add(1);
                             draft.dirty = true;
-                            list.push((rid.clone(), draft.channel_id.clone()));
+                            list.push((rid.clone(), cid.clone(), draft.background));
                         }
                     }
                     list
                 };
-                for (run_id, channel_id) in to_flush {
-                    let _ = tick_tx.send(DiscordWork::FlushDraft { run_id });
-                    let _ = tick_tx.send(DiscordWork::SendTyping { channel_id });
+                for (run_id, channel_id, background) in to_flush {
+                    let _ = tick_tx.send(DiscordWork::FlushDraft {
+                        run_id,
+                        channel_id: Some(channel_id.clone()),
+                    });
+                    if !background {
+                        let _ = tick_tx.send(DiscordWork::SendTyping { channel_id });
+                    }
                 }
             }
         });
@@ -525,7 +556,9 @@ pub async fn run_discord_adapter(app: Arc<DaemonApp>, token: String) {
     {
         let ev_app = Arc::clone(&app);
         let ev_drafts = Arc::clone(&drafts);
+        let ev_channels = Arc::clone(&channel_sessions);
         let ev_questions = Arc::clone(&question_uis);
+        let ev_qmsgs = Arc::clone(&question_messages);
         let tx = work_tx.clone();
         let edit_interval =
             Duration::from_millis(app.cfg.channels.discord.stream_edit_ms.max(700));
@@ -555,53 +588,68 @@ pub async fn run_discord_adapter(app: Arc<DaemonApp>, token: String) {
                         if !route_includes(&sess.route, ChannelKind::Discord, channel) {
                             continue;
                         }
-                        let Some(channel_id) = resolve_target_channel(&ev_app, &session_id) else {
+                        let channels = resolve_bound_dc_channels(&ev_app, &session_id);
+                        if channels.is_empty() {
                             continue;
-                        };
-                        if channel != ChannelKind::Discord {
-                            let preview = clip_inline_preview(&user_text, 240);
-                            let _ = tx.send(DiscordWork::SendText {
+                        }
+                        let active_map = ev_channels.lock().await.clone();
+                        for channel_id in channels {
+                            if active_map
+                                .get(&channel_id)
+                                .is_some_and(|bound| bound != &session_id)
+                            {
+                                continue;
+                            }
+                            if channel != ChannelKind::Discord {
+                                let preview = clip_inline_preview(&user_text, 240);
+                                let _ = tx.send(DiscordWork::SendText {
+                                    channel_id: channel_id.clone(),
+                                    text: format!(
+                                        "**[{}]** *{}*",
+                                        format_channel_label(channel),
+                                        preview
+                                    ),
+                                });
+                            }
+                            let _ = tx.send(DiscordWork::SendTyping {
                                 channel_id: channel_id.clone(),
-                                text: format!(
-                                    "**[{}]** *{}*",
-                                    format_channel_label(channel),
-                                    preview
-                                ),
+                            });
+                            let persisted_mid = ev_app
+                                .store
+                                .get_kv(&dc_progress_key(&session_id, &channel_id))
+                                .ok()
+                                .flatten()
+                                .filter(|v| !v.trim().is_empty());
+                            ev_drafts.lock().await.insert(
+                                (run_id.clone(), channel_id.clone()),
+                                ActiveDraft {
+                                    session_id: session_id.clone(),
+                                    title: sess.title.clone(),
+                                    channel_id: channel_id.clone(),
+                                    message_id: persisted_mid,
+                                    last_pushed_text: String::new(),
+                                    background: false,
+                                    buf: String::new(),
+                                    last_edit: Instant::now() - edit_interval,
+                                    started: Instant::now(),
+                                    activity: Activity::Thinking,
+                                    last_tool_name: None,
+                                    last_tool_command: None,
+                                    last_tool_running: false,
+                                    steps: sess.steps.clone(),
+                                    recent_actions: Vec::new(),
+                                    tool_count: 0,
+                                    status_title: None,
+                                    retry_note: None,
+                                    tick: 0,
+                                    dirty: true,
+                                },
+                            );
+                            let _ = tx.send(DiscordWork::FlushDraft {
+                                run_id: run_id.clone(),
+                                channel_id: Some(channel_id),
                             });
                         }
-                        let _ = tx.send(DiscordWork::SendTyping {
-                            channel_id: channel_id.clone(),
-                        });
-                        let persisted_mid = ev_app
-                            .store
-                            .get_kv(&dc_progress_key(&session_id, &channel_id))
-                            .ok()
-                            .flatten()
-                            .filter(|v| !v.trim().is_empty());
-                        ev_drafts.lock().await.insert(
-                            run_id.clone(),
-                            ActiveDraft {
-                                session_id,
-                                channel_id,
-                                message_id: persisted_mid,
-                                last_pushed_text: String::new(),
-                                buf: String::new(),
-                                last_edit: Instant::now() - edit_interval,
-                                started: Instant::now(),
-                                activity: Activity::Thinking,
-                                last_tool_name: None,
-                                last_tool_command: None,
-                                last_tool_running: false,
-                                steps: sess.steps,
-                                recent_actions: Vec::new(),
-                                tool_count: 0,
-                                status_title: None,
-                                retry_note: None,
-                                tick: 0,
-                                dirty: true,
-                            },
-                        );
-                        let _ = tx.send(DiscordWork::FlushDraft { run_id });
                     }
                     ServerEvent::TurnRedirected {
                         session_id,
@@ -616,70 +664,85 @@ pub async fn run_discord_adapter(app: Arc<DaemonApp>, token: String) {
                         if !route_includes(&sess.route, ChannelKind::Discord, channel) {
                             continue;
                         }
-                        if channel != ChannelKind::Discord
-                            && let Some(channel_id) = resolve_target_channel(&ev_app, &session_id)
-                        {
+                        if channel != ChannelKind::Discord {
                             let preview = clip_inline_preview(&user_text, 240);
-                            let _ = tx.send(DiscordWork::SendText {
-                                channel_id,
-                                text: format!(
-                                    "**[{}]** *{}*",
-                                    format_channel_label(channel),
-                                    preview
-                                ),
-                            });
-                        }
-                        let kicked = {
-                            let mut guard = ev_drafts.lock().await;
-                            if let Some(draft) = guard.get_mut(&run_id) {
-                                draft.buf.clear();
-                                draft.activity = Activity::Thinking;
-                                draft.last_tool_running = false;
-                                draft.status_title = Some("Redirigiendo");
-                                draft.retry_note = Some(clip_inline_preview(&user_text, 100));
-                                draft.dirty = true;
-                                true
-                            } else {
-                                false
+                            for channel_id in resolve_bound_dc_channels(&ev_app, &session_id) {
+                                let _ = tx.send(DiscordWork::SendText {
+                                    channel_id,
+                                    text: format!(
+                                        "**[{}]** *{}*",
+                                        format_channel_label(channel),
+                                        preview
+                                    ),
+                                });
                             }
-                        };
-                        if kicked {
-                            let _ = tx.send(DiscordWork::FlushDraft { run_id });
+                        }
+                        let mut kick_targets = Vec::new();
+                        {
+                            let mut guard = ev_drafts.lock().await;
+                            for ((rid, cid), draft) in guard.iter_mut() {
+                                if rid == &run_id {
+                                    draft.buf.clear();
+                                    draft.activity = Activity::Thinking;
+                                    draft.last_tool_running = false;
+                                    draft.status_title = Some("Redirigiendo".to_string());
+                                    draft.retry_note = Some(clip_inline_preview(&user_text, 100));
+                                    draft.dirty = true;
+                                    kick_targets.push((rid.clone(), cid.clone()));
+                                }
+                            }
+                        }
+                        for (rid, cid) in kick_targets {
+                            let _ = tx.send(DiscordWork::FlushDraft {
+                                run_id: rid,
+                                channel_id: Some(cid),
+                            });
                         }
                     }
                     ServerEvent::StepsUpdated { session_id, steps } => {
-                        let mut kick_ids = Vec::new();
+                        let mut kick_targets = Vec::new();
                         {
                             let mut guard = ev_drafts.lock().await;
-                            for (rid, draft) in guard.iter_mut() {
+                            for ((rid, cid), draft) in guard.iter_mut() {
                                 if draft.session_id == session_id {
                                     draft.steps = steps.clone();
                                     draft.dirty = true;
-                                    kick_ids.push(rid.clone());
+                                    kick_targets.push((rid.clone(), cid.clone()));
                                 }
                             }
                         }
-                        for run_id in kick_ids {
-                            let _ = tx.send(DiscordWork::FlushDraft { run_id });
+                        for (rid, cid) in kick_targets {
+                            let _ = tx.send(DiscordWork::FlushDraft {
+                                run_id: rid,
+                                channel_id: Some(cid),
+                            });
                         }
                     }
                     ServerEvent::TextDelta { run_id, delta, .. } => {
-                        let mut should_flush = false;
+                        let mut kick_targets = Vec::new();
                         {
                             let mut guard = ev_drafts.lock().await;
-                            if let Some(draft) = guard.get_mut(&run_id) {
-                                draft.buf.push_str(&delta);
-                                draft.activity = Activity::Writing;
-                                draft.status_title = None;
-                                draft.retry_note = None;
-                                draft.dirty = true;
-                                if draft.buf.len() >= 24 && draft.last_edit.elapsed() >= edit_interval {
-                                    should_flush = true;
+                            for ((rid, cid), draft) in guard.iter_mut() {
+                                if rid == &run_id {
+                                    draft.buf.push_str(&delta);
+                                    draft.activity = Activity::Writing;
+                                    draft.status_title = None;
+                                    draft.retry_note = None;
+                                    draft.dirty = true;
+                                    if !draft.background
+                                        && draft.buf.len() >= 24
+                                        && draft.last_edit.elapsed() >= edit_interval
+                                    {
+                                        kick_targets.push((rid.clone(), cid.clone()));
+                                    }
                                 }
                             }
                         }
-                        if should_flush {
-                            let _ = tx.send(DiscordWork::FlushDraft { run_id });
+                        for (rid, cid) in kick_targets {
+                            let _ = tx.send(DiscordWork::FlushDraft {
+                                run_id: rid,
+                                channel_id: Some(cid),
+                            });
                         }
                     }
                     ServerEvent::StepMessage {
@@ -691,11 +754,13 @@ pub async fn run_discord_adapter(app: Arc<DaemonApp>, token: String) {
                     } => {
                         {
                             let mut guard = ev_drafts.lock().await;
-                            if let Some(draft) = guard.get_mut(&run_id) {
-                                draft.buf.clear();
-                                draft.last_pushed_text.clear();
-                                draft.activity = Activity::Thinking;
-                                draft.dirty = true;
+                            for ((rid, _), draft) in guard.iter_mut() {
+                                if rid == &run_id {
+                                    draft.buf.clear();
+                                    draft.last_pushed_text.clear();
+                                    draft.activity = Activity::Thinking;
+                                    draft.dirty = true;
+                                }
                             }
                         }
                         let _ = tx.send(DiscordWork::DeliverStepMessage {
@@ -713,28 +778,38 @@ pub async fn run_discord_adapter(app: Arc<DaemonApp>, token: String) {
                         ..
                     } => {
                         let cmd = extract_tool_command_preview(&name, &preview);
-                        let mut kick = false;
+                        let mut kick_targets = Vec::new();
                         {
                             let mut guard = ev_drafts.lock().await;
-                            if let Some(draft) = guard.get_mut(&run_id) {
-                                draft.buf.clear();
-                                draft.last_tool_name = Some(name.clone());
-                                draft.last_tool_command = (!cmd.is_empty()).then_some(cmd);
-                                draft.last_tool_running = true;
-                                draft.activity = Activity::Tool {
-                                    name,
-                                    started: Instant::now(),
-                                };
-                                draft.status_title = None;
-                                draft.retry_note = None;
-                                draft.dirty = true;
-                                if draft.last_edit.elapsed() >= Duration::from_millis(900) {
-                                    kick = true;
+                            for ((rid, cid), draft) in guard.iter_mut() {
+                                if rid == &run_id {
+                                    draft.buf.clear();
+                                    draft.last_tool_name = Some(name.clone());
+                                    draft.last_tool_command = (!cmd.is_empty()).then_some(cmd.clone());
+                                    draft.last_tool_running = true;
+                                    draft.activity = Activity::Tool {
+                                        name: name.clone(),
+                                        started: Instant::now(),
+                                    };
+                                    draft.status_title = None;
+                                    draft.retry_note = None;
+                                    draft.dirty = true;
+                                    let min_gap = if draft.background {
+                                        Duration::from_millis(2500)
+                                    } else {
+                                        Duration::from_millis(900)
+                                    };
+                                    if draft.last_edit.elapsed() >= min_gap {
+                                        kick_targets.push((rid.clone(), cid.clone()));
+                                    }
                                 }
                             }
                         }
-                        if kick {
-                            let _ = tx.send(DiscordWork::FlushDraft { run_id });
+                        for (rid, cid) in kick_targets {
+                            let _ = tx.send(DiscordWork::FlushDraft {
+                                run_id: rid,
+                                channel_id: Some(cid),
+                            });
                         }
                     }
                     ServerEvent::Notice {
@@ -750,20 +825,23 @@ pub async fn run_discord_adapter(app: Arc<DaemonApp>, token: String) {
                             None
                         };
                         if let Some(title) = status_label {
-                            let mut kick_ids = Vec::new();
+                            let mut kick_targets = Vec::new();
                             {
                                 let mut guard = ev_drafts.lock().await;
-                                for (rid, draft) in guard.iter_mut() {
+                                for ((rid, cid), draft) in guard.iter_mut() {
                                     if draft.session_id == session_id {
-                                        draft.status_title = Some(title);
+                                        draft.status_title = Some(title.to_string());
                                         draft.retry_note = Some(message.clone());
                                         draft.dirty = true;
-                                        kick_ids.push(rid.clone());
+                                        kick_targets.push((rid.clone(), cid.clone()));
                                     }
                                 }
                             }
-                            for run_id in kick_ids {
-                                let _ = tx.send(DiscordWork::FlushDraft { run_id });
+                            for (rid, cid) in kick_targets {
+                                let _ = tx.send(DiscordWork::FlushDraft {
+                                    run_id: rid,
+                                    channel_id: Some(cid),
+                                });
                             }
                         }
                     }
@@ -777,18 +855,20 @@ pub async fn run_discord_adapter(app: Arc<DaemonApp>, token: String) {
                             format!("✗ {short}")
                         };
                         let mut guard = ev_drafts.lock().await;
-                        if let Some(draft) = guard.get_mut(&run_id) {
-                            draft.tool_count += 1;
-                            if let Some((_, c)) =
-                                draft.recent_actions.iter_mut().find(|(k, _)| k == &label)
-                            {
-                                *c += 1;
-                            } else {
-                                draft.recent_actions.push((label, 1));
+                        for ((rid, _), draft) in guard.iter_mut() {
+                            if rid == &run_id {
+                                draft.tool_count += 1;
+                                if let Some((_, c)) =
+                                    draft.recent_actions.iter_mut().find(|(k, _)| k == &label)
+                                {
+                                    *c += 1;
+                                } else {
+                                    draft.recent_actions.push((label.clone(), 1));
+                                }
+                                draft.activity = Activity::Thinking;
+                                draft.last_tool_running = false;
+                                draft.dirty = true;
                             }
-                            draft.activity = Activity::Thinking;
-                            draft.last_tool_running = false;
-                            draft.dirty = true;
                         }
                     }
                     ServerEvent::TurnComplete {
@@ -813,15 +893,51 @@ pub async fn run_discord_adapter(app: Arc<DaemonApp>, token: String) {
                         session_id,
                         question,
                     } => {
-                        if let Some(channel_id) = resolve_target_channel(&ev_app, &session_id) {
+                        let fg_channels = resolve_bound_dc_channels(&ev_app, &session_id);
+                        for channel_id in &fg_channels {
                             let _ = tx.send(DiscordWork::SendQuestion {
+                                channel_id: channel_id.clone(),
+                                question: question.clone(),
+                            });
+                        }
+                        let bg_channels: Vec<String> = {
+                            let guard = ev_drafts.lock().await;
+                            let mut seen = HashSet::new();
+                            guard
+                                .values()
+                                .filter(|d| {
+                                    d.session_id == session_id
+                                        && d.background
+                                        && !fg_channels.contains(&d.channel_id)
+                                        && seen.insert(d.channel_id.clone())
+                                })
+                                .map(|d| d.channel_id.clone())
+                                .collect()
+                        };
+                        for channel_id in bg_channels {
+                            let _ = tx.send(DiscordWork::SendComponents {
                                 channel_id,
-                                question,
+                                text: format!(
+                                    "**Pregunta pendiente en segundo plano**\nLa sesión `{session_id}` espera tu respuesta."
+                                ),
+                                components: Some(dc_resume_button_row(&session_id, "Ir a responder")),
                             });
                         }
                     }
-                    ServerEvent::QuestionResolved { question_id, .. } => {
+                    ServerEvent::QuestionResolved {
+                        question_id,
+                        answer_summary,
+                        ..
+                    } => {
                         ev_questions.lock().await.remove(&question_id);
+                        if let Some(messages) = ev_qmsgs.lock().await.remove(&question_id)
+                            && !messages.is_empty()
+                        {
+                            let _ = tx.send(DiscordWork::ResolveQuestionUi {
+                                messages,
+                                answer_summary,
+                            });
+                        }
                     }
                     ServerEvent::Error {
                         session_id,
@@ -845,6 +961,7 @@ pub async fn run_discord_adapter(app: Arc<DaemonApp>, token: String) {
         let out_token = clean_token.clone();
         let out_drafts = Arc::clone(&drafts);
         let out_questions = Arc::clone(&question_uis);
+        let out_qmsgs = Arc::clone(&question_messages);
         tokio::spawn(async move {
             while let Some(first) = work_rx.recv().await {
                 let mut batch = vec![first];
@@ -857,8 +974,9 @@ pub async fn run_discord_adapter(app: Arc<DaemonApp>, token: String) {
                 let mut deduped = Vec::with_capacity(batch.len());
                 for item in batch.into_iter().rev() {
                     match &item {
-                        DiscordWork::FlushDraft { run_id } => {
-                            if seen_flush.insert(run_id.clone()) {
+                        DiscordWork::FlushDraft { run_id, channel_id } => {
+                            let key = (run_id.clone(), channel_id.clone());
+                            if seen_flush.insert(key) {
                                 deduped.push(item);
                             }
                         }
@@ -882,6 +1000,24 @@ pub async fn run_discord_adapter(app: Arc<DaemonApp>, token: String) {
                                 let _ = dc_send_message(&out_http, &out_token, &out_app, &channel_id, &chunk, None).await;
                             }
                         }
+                        DiscordWork::SendComponents {
+                            channel_id,
+                            text,
+                            components,
+                        } => {
+                            if dc_cooldown_remaining(&channel_id).is_some() {
+                                continue;
+                            }
+                            let _ = dc_send_message(
+                                &out_http,
+                                &out_token,
+                                &out_app,
+                                &channel_id,
+                                &text,
+                                components,
+                            )
+                            .await;
+                        }
                         DiscordWork::SendTyping { channel_id } => {
                             if dc_cooldown_remaining(&channel_id).is_some() {
                                 continue;
@@ -892,7 +1028,7 @@ pub async fn run_discord_adapter(app: Arc<DaemonApp>, token: String) {
                             channel_id,
                             question,
                         } => {
-                            send_question_prompt(
+                            if let Some(mid) = send_question_prompt(
                                 &out_http,
                                 &out_token,
                                 &out_app,
@@ -900,31 +1036,71 @@ pub async fn run_discord_adapter(app: Arc<DaemonApp>, token: String) {
                                 &question,
                                 &out_questions,
                             )
-                            .await;
+                            .await
+                            {
+                                out_qmsgs
+                                    .lock()
+                                    .await
+                                    .entry(question.id.clone())
+                                    .or_default()
+                                    .push((channel_id, mid));
+                            }
                         }
-                        DiscordWork::FlushDraft { run_id } => {
-                            let target = {
+                        DiscordWork::ResolveQuestionUi {
+                            messages,
+                            answer_summary,
+                        } => {
+                            let content = format!(
+                                "**Respondido:** {}",
+                                clip_inline_preview(&answer_summary, 320)
+                            );
+                            for (cid, mid) in messages {
+                                let _ = dc_edit_message(
+                                    &out_http,
+                                    &out_token,
+                                    &out_app,
+                                    &cid,
+                                    &mid,
+                                    &content,
+                                    Some(json!([])),
+                                )
+                                .await;
+                            }
+                        }
+                        DiscordWork::FlushDraft { run_id, channel_id } => {
+                            let targets: Vec<DraftPushTarget> = {
                                 let mut guard = out_drafts.lock().await;
-                                guard.get_mut(&run_id).and_then(|draft| {
-                                    if !draft.dirty {
-                                        return None;
+                                let mut list = Vec::new();
+                                for ((rid, cid), draft) in guard.iter_mut() {
+                                    if rid != &run_id
+                                        || channel_id
+                                            .as_ref()
+                                            .is_some_and(|want| want != cid)
+                                        || !draft.dirty
+                                    {
+                                        continue;
                                     }
                                     let rendered = render_discord_preview(draft);
                                     if rendered == draft.last_pushed_text {
                                         draft.dirty = false;
-                                        return None;
+                                        continue;
                                     }
                                     draft.dirty = false;
                                     draft.last_edit = Instant::now();
-                                    Some(DraftPushTarget {
-                                        run_id: run_id.clone(),
+                                    let components = draft
+                                        .background
+                                        .then(|| dc_resume_button_row(&draft.session_id, "Volver"));
+                                    list.push(DraftPushTarget {
+                                        run_id: rid.clone(),
                                         channel_id: draft.channel_id.clone(),
                                         message_id: draft.message_id.clone(),
                                         preview: rendered,
-                                    })
-                                })
+                                        components,
+                                    });
+                                }
+                                list
                             };
-                            if let Some(target) = target {
+                            for target in targets {
                                 push_draft_preview(&out_http, &out_token, &out_app, &out_drafts, target)
                                     .await;
                             }
@@ -941,98 +1117,166 @@ pub async fn run_discord_adapter(app: Arc<DaemonApp>, token: String) {
                             {
                                 continue;
                             }
-                            let (channel_id, fallback_mid) = {
+                            let fg_targets: Vec<(String, Option<String>)> = {
                                 let mut guard = out_drafts.lock().await;
-                                if let Some(d) = guard.get_mut(&run_id) {
+                                let mut list = Vec::new();
+                                for ((rid, _), d) in guard.iter_mut() {
+                                    if rid != &run_id || d.background {
+                                        continue;
+                                    }
                                     if dc_cooldown_remaining(&d.channel_id).is_some() {
                                         continue;
                                     }
-                                    (Some(d.channel_id.clone()), d.message_id.take())
-                                } else {
-                                    (None, None)
+                                    list.push((d.channel_id.clone(), d.message_id.take()));
                                 }
+                                list
                             };
-                            let Some(channel_id) =
-                                channel_id.or_else(|| resolve_target_channel(&out_app, &session_id))
-                            else {
-                                continue;
+                            let targets = if !fg_targets.is_empty() {
+                                fg_targets
+                            } else {
+                                resolve_bound_dc_channels(&out_app, &session_id)
+                                    .into_iter()
+                                    .map(|cid| (cid, None))
+                                    .collect()
                             };
-                            if dc_cooldown_remaining(&channel_id).is_some() {
-                                continue;
-                            }
-                            let _ = out_app
-                                .store
-                                .delete_kv(&dc_progress_key(&session_id, &channel_id));
-                            deliver_final_text(
-                                &out_http,
-                                &out_token,
-                                &out_app,
-                                &channel_id,
-                                fallback_mid,
-                                &text,
-                            )
-                            .await;
-                            let next_target = {
-                                let mut guard = out_drafts.lock().await;
-                                guard
-                                    .get_mut(&run_id)
-                                    .filter(|d| d.buf.trim().is_empty())
-                                    .map(|d| {
-                                        d.tick = d.tick.wrapping_add(1);
-                                        d.dirty = false;
-                                        d.last_edit = Instant::now();
-                                        DraftPushTarget {
-                                            run_id: run_id.clone(),
-                                            channel_id: d.channel_id.clone(),
-                                            message_id: d.message_id.clone(),
-                                            preview: render_discord_preview(d),
-                                        }
-                                    })
-                            };
-                            if let Some(target) = next_target {
-                                push_draft_preview(&out_http, &out_token, &out_app, &out_drafts, target)
-                                    .await;
+                            for (channel_id, fallback_mid) in targets {
+                                if dc_cooldown_remaining(&channel_id).is_some() {
+                                    continue;
+                                }
+                                let _ = out_app
+                                    .store
+                                    .delete_kv(&dc_progress_key(&session_id, &channel_id));
+                                deliver_final_text(
+                                    &out_http,
+                                    &out_token,
+                                    &out_app,
+                                    &channel_id,
+                                    fallback_mid,
+                                    &text,
+                                )
+                                .await;
+                                let next_target = {
+                                    let mut guard = out_drafts.lock().await;
+                                    guard
+                                        .get_mut(&(run_id.clone(), channel_id.clone()))
+                                        .filter(|d| !d.background && d.buf.trim().is_empty())
+                                        .map(|d| {
+                                            d.tick = d.tick.wrapping_add(1);
+                                            d.dirty = false;
+                                            d.last_edit = Instant::now();
+                                            DraftPushTarget {
+                                                run_id: run_id.clone(),
+                                                channel_id: d.channel_id.clone(),
+                                                message_id: d.message_id.clone(),
+                                                preview: render_discord_preview(d),
+                                                components: None,
+                                            }
+                                        })
+                                };
+                                if let Some(target) = next_target {
+                                    push_draft_preview(&out_http, &out_token, &out_app, &out_drafts, target)
+                                        .await;
+                                }
                             }
                         }
                         DiscordWork::FailSession { session_id, error } => {
                             let removed = {
                                 let mut guard = out_drafts.lock().await;
-                                let rids: Vec<String> = guard
+                                let keys: Vec<(String, String)> = guard
                                     .iter()
                                     .filter(|(_, d)| d.session_id == session_id)
-                                    .map(|(rid, _)| rid.clone())
+                                    .map(|(k, _)| k.clone())
                                     .collect();
-                                rids.into_iter()
-                                    .filter_map(|rid| guard.remove(&rid))
+                                keys.into_iter()
+                                    .filter_map(|k| guard.remove(&k))
                                     .collect::<Vec<_>>()
                             };
-                            let channel_id = removed
-                                .first()
-                                .map(|d| d.channel_id.clone())
-                                .or_else(|| resolve_target_channel(&out_app, &session_id));
-                            let Some(channel_id) = channel_id else {
-                                continue;
-                            };
-                            let _ = out_app
-                                .store
-                                .delete_kv(&dc_progress_key(&session_id, &channel_id));
-                            let card = format_error_card_md(removed.first(), &error);
-                            if let Some(mid) = removed.first().and_then(|d| d.message_id.as_deref())
-                                && dc_edit_message(
-                                    &out_http,
-                                    &out_token,
-                                    &out_app,
-                                    &channel_id,
-                                    mid,
-                                    &card,
-                                    None,
-                                )
-                                .await
-                                .is_ok()
-                            {
-                                continue;
+                            let mut seen = HashSet::new();
+                            for d in &removed {
+                                seen.insert(d.channel_id.clone());
+                                let _ = out_app
+                                    .store
+                                    .delete_kv(&dc_progress_key(&session_id, &d.channel_id));
+                                if d.background {
+                                    let err_preview = clip_inline_preview(&error, 400);
+                                    let card = format!(
+                                        "**Error en segundo plano**\n**{}** (`{}`)\n```\n{err_preview}\n```",
+                                        clip_inline_preview(&d.title, 48),
+                                        d.session_id
+                                    );
+                                    let comps = Some(dc_resume_button_row(&d.session_id, "Revisar"));
+                                    if let Some(ref mid) = d.message_id
+                                        && dc_edit_message(
+                                            &out_http,
+                                            &out_token,
+                                            &out_app,
+                                            &d.channel_id,
+                                            mid,
+                                            &card,
+                                            comps.clone(),
+                                        )
+                                        .await
+                                        .is_ok()
+                                    {
+                                        continue;
+                                    }
+                                    let _ = dc_send_message(
+                                        &out_http,
+                                        &out_token,
+                                        &out_app,
+                                        &d.channel_id,
+                                        &card,
+                                        comps,
+                                    )
+                                    .await;
+                                } else {
+                                    let card = format_error_card_md(Some(d), &error);
+                                    if let Some(ref mid) = d.message_id
+                                        && dc_edit_message(
+                                            &out_http,
+                                            &out_token,
+                                            &out_app,
+                                            &d.channel_id,
+                                            mid,
+                                            &card,
+                                            Some(json!([])),
+                                        )
+                                        .await
+                                        .is_ok()
+                                    {
+                                        continue;
+                                    }
+                                    let _ = dc_send_message(
+                                        &out_http,
+                                        &out_token,
+                                        &out_app,
+                                        &d.channel_id,
+                                        &card,
+                                        None,
+                                    )
+                                    .await;
+                                }
                             }
-                            let _ = dc_send_message(&out_http, &out_token, &out_app, &channel_id, &card, None).await;
+                            if removed.is_empty() {
+                                for channel_id in resolve_bound_dc_channels(&out_app, &session_id) {
+                                    if !seen.insert(channel_id.clone()) {
+                                        continue;
+                                    }
+                                    let _ = out_app
+                                        .store
+                                        .delete_kv(&dc_progress_key(&session_id, &channel_id));
+                                    let card = format_error_card_md(None, &error);
+                                    let _ = dc_send_message(
+                                        &out_http,
+                                        &out_token,
+                                        &out_app,
+                                        &channel_id,
+                                        &card,
+                                        None,
+                                    )
+                                    .await;
+                                }
+                            }
                         }
                         DiscordWork::FinishTurn {
                             run_id,
@@ -1042,44 +1286,111 @@ pub async fn run_discord_adapter(app: Arc<DaemonApp>, token: String) {
                             final_text,
                             media,
                         } => {
-                            let draft = out_drafts.lock().await.remove(&run_id);
+                            let removed = {
+                                let mut guard = out_drafts.lock().await;
+                                let keys: Vec<(String, String)> = guard
+                                    .keys()
+                                    .filter(|(rid, _)| rid == &run_id)
+                                    .cloned()
+                                    .collect();
+                                keys.into_iter()
+                                    .filter_map(|k| guard.remove(&k))
+                                    .collect::<Vec<_>>()
+                            };
                             if !route_includes(&route, ChannelKind::Discord, source_channel) {
                                 continue;
                             }
-                            let channel_id = draft
-                                .as_ref()
-                                .map(|d| d.channel_id.clone())
-                                .or_else(|| resolve_target_channel(&out_app, &session_id));
-                            let Some(channel_id) = channel_id else {
-                                continue;
-                            };
-                            let _ = out_app
-                                .store
-                                .delete_kv(&dc_progress_key(&session_id, &channel_id));
                             let text = if final_text.trim().is_empty() {
                                 "El procesamiento terminó, pero no se generó ninguna respuesta."
                                     .to_string()
                             } else {
                                 final_text
                             };
-                            deliver_final_text(
-                                &out_http,
-                                &out_token,
-                                &out_app,
-                                &channel_id,
-                                draft.and_then(|d| d.message_id),
-                                &text,
-                            )
-                            .await;
-                            for item in media {
-                                let _ = dc_send_media_file(
-                                    &out_http,
-                                    &out_token,
-                                    &out_app,
-                                    &channel_id,
-                                    &item,
-                                )
-                                .await;
+                            let mut delivered = false;
+                            for d in removed {
+                                delivered = true;
+                                let _ = out_app
+                                    .store
+                                    .delete_kv(&dc_progress_key(&session_id, &d.channel_id));
+                                if d.background {
+                                    let snippet = clip_inline_preview(&text, 300);
+                                    let card = format!(
+                                        "**Tarea completada en segundo plano**\n**{}** (`{}`)\n> {snippet}",
+                                        clip_inline_preview(&d.title, 48),
+                                        session_id
+                                    );
+                                    let comps = Some(dc_resume_button_row(&session_id, "Ver resultado"));
+                                    if let Some(ref mid) = d.message_id
+                                        && dc_edit_message(
+                                            &out_http,
+                                            &out_token,
+                                            &out_app,
+                                            &d.channel_id,
+                                            mid,
+                                            &card,
+                                            comps.clone(),
+                                        )
+                                        .await
+                                        .is_ok()
+                                    {
+                                        continue;
+                                    }
+                                    let _ = dc_send_message(
+                                        &out_http,
+                                        &out_token,
+                                        &out_app,
+                                        &d.channel_id,
+                                        &card,
+                                        comps,
+                                    )
+                                    .await;
+                                } else {
+                                    deliver_final_text(
+                                        &out_http,
+                                        &out_token,
+                                        &out_app,
+                                        &d.channel_id,
+                                        d.message_id,
+                                        &text,
+                                    )
+                                    .await;
+                                    for item in &media {
+                                        let _ = dc_send_media_file(
+                                            &out_http,
+                                            &out_token,
+                                            &out_app,
+                                            &d.channel_id,
+                                            item,
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
+                            if !delivered {
+                                for channel_id in resolve_bound_dc_channels(&out_app, &session_id) {
+                                    let _ = out_app
+                                        .store
+                                        .delete_kv(&dc_progress_key(&session_id, &channel_id));
+                                    deliver_final_text(
+                                        &out_http,
+                                        &out_token,
+                                        &out_app,
+                                        &channel_id,
+                                        None,
+                                        &text,
+                                    )
+                                    .await;
+                                    for item in &media {
+                                        let _ = dc_send_media_file(
+                                            &out_http,
+                                            &out_token,
+                                            &out_app,
+                                            &channel_id,
+                                            item,
+                                        )
+                                        .await;
+                                    }
+                                }
                             }
                         }
                     }
@@ -1111,8 +1422,11 @@ pub async fn run_discord_adapter(app: Arc<DaemonApp>, token: String) {
             &ws_url,
             &mut resume_state,
             &app_id_slot,
+            &drafts,
+            &channel_sessions,
             &thread_parents,
             &question_uis,
+            &work_tx,
             &dedup,
             &slash_synced,
         )
@@ -1184,6 +1498,7 @@ async fn discover_gateway_url(http: &Client, token: &str) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 async fn run_gateway_connection(
     app: &Arc<DaemonApp>,
     http: &Client,
@@ -1191,8 +1506,11 @@ async fn run_gateway_connection(
     ws_url: &str,
     resume: &mut GatewayResumeState,
     app_id_slot: &Arc<Mutex<Option<String>>>,
+    drafts: &DcDraftMap,
+    channel_sessions: &DcChannelSessions,
     thread_parents: &Arc<Mutex<HashMap<String, String>>>,
     question_uis: &Arc<Mutex<HashMap<String, QuestionUi>>>,
+    work_tx: &mpsc::UnboundedSender<DiscordWork>,
     dedup: &Arc<Mutex<BoundedIdDedup>>,
     slash_synced: &Arc<std::sync::atomic::AtomicBool>,
 ) -> GatewayExit {
@@ -1315,8 +1633,11 @@ async fn run_gateway_connection(
                                     token,
                                     resume,
                                     app_id_slot,
+                                    drafts,
+                                    channel_sessions,
                                     thread_parents,
                                     question_uis,
+                                    work_tx,
                                     dedup,
                                     slash_synced,
                                 )
@@ -1380,6 +1701,7 @@ fn map_close_code(code: u16, reason: String) -> GatewayExit {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 async fn handle_dispatch_event(
     ev_type: &str,
     d: &Value,
@@ -1388,8 +1710,11 @@ async fn handle_dispatch_event(
     token: &str,
     resume: &mut GatewayResumeState,
     app_id_slot: &Arc<Mutex<Option<String>>>,
+    drafts: &DcDraftMap,
+    channel_sessions: &DcChannelSessions,
     thread_parents: &Arc<Mutex<HashMap<String, String>>>,
     question_uis: &Arc<Mutex<HashMap<String, QuestionUi>>>,
+    work_tx: &mpsc::UnboundedSender<DiscordWork>,
     dedup: &Arc<Mutex<BoundedIdDedup>>,
     slash_synced: &Arc<std::sync::atomic::AtomicBool>,
 ) {
@@ -1449,8 +1774,11 @@ async fn handle_dispatch_event(
             let http_c = http.clone();
             let token_c = token.to_string();
             let bot_id = resume.bot_user_id.clone();
+            let drafts_c = Arc::clone(drafts);
+            let channels_c = Arc::clone(channel_sessions);
             let parents_c = Arc::clone(thread_parents);
             let qu_c = Arc::clone(question_uis);
+            let tx_c = work_tx.clone();
             let dedup_c = Arc::clone(dedup);
             tokio::spawn(async move {
                 handle_message_create(
@@ -1458,8 +1786,11 @@ async fn handle_dispatch_event(
                     &http_c,
                     &token_c,
                     bot_id.as_deref(),
+                    &drafts_c,
+                    &channels_c,
                     &parents_c,
                     &qu_c,
+                    &tx_c,
                     &dedup_c,
                     &msg,
                 )
@@ -1472,16 +1803,22 @@ async fn handle_dispatch_event(
             let http_c = http.clone();
             let token_c = token.to_string();
             let aid_c = app_id_slot.lock().await.clone();
+            let drafts_c = Arc::clone(drafts);
+            let channels_c = Arc::clone(channel_sessions);
             let parents_c = Arc::clone(thread_parents);
             let qu_c = Arc::clone(question_uis);
+            let tx_c = work_tx.clone();
             tokio::spawn(async move {
                 handle_interaction_create(
                     &app_c,
                     &http_c,
                     &token_c,
                     aid_c.as_deref(),
+                    &drafts_c,
+                    &channels_c,
                     &parents_c,
                     &qu_c,
+                    &tx_c,
                     &inter,
                 )
                 .await;
@@ -1492,13 +1829,17 @@ async fn handle_dispatch_event(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 async fn handle_message_create(
     app: &Arc<DaemonApp>,
     http: &Client,
     token: &str,
     bot_user_id: Option<&str>,
+    drafts: &DcDraftMap,
+    channel_sessions: &DcChannelSessions,
     thread_parents: &Arc<Mutex<HashMap<String, String>>>,
     _question_uis: &Arc<Mutex<HashMap<String, QuestionUi>>>,
+    work_tx: &mpsc::UnboundedSender<DiscordWork>,
     dedup: &Arc<Mutex<BoundedIdDedup>>,
     msg: &Value,
 ) {
@@ -1592,35 +1933,62 @@ async fn handle_message_create(
         return;
     }
 
-    let active_session = match app.resolve_peer_session(
-        ChannelKind::Discord,
-        channel_id,
-        &app.cfg.channels.discord.default_session,
-    ) {
-        Ok(s) => s,
-        Err(err) => {
-            tracing::warn!(error = %err, "failed to resolve Discord session");
-            return;
-        }
-    };
+    let bound_session = app
+        .store
+        .get_channel_binding(ChannelKind::Discord, channel_id)
+        .ok()
+        .flatten();
+    if let Some(ref s) = bound_session {
+        channel_sessions
+            .lock()
+            .await
+            .insert(channel_id.to_string(), s.clone());
+    }
 
     if clean_text.starts_with('/') {
-        if let Some(reply_md) = handle_discord_slash_command(
+        if let Some((reply_md, components)) = handle_discord_slash_command(
             app,
             http,
             token,
+            drafts,
+            channel_sessions,
+            work_tx,
             channel_id,
-            &active_session,
+            bound_session.as_deref(),
             &clean_text,
         )
         .await
         {
-            for chunk in split_discord_chunks(&reply_md) {
-                let _ = dc_send_message(http, token, app, channel_id, &chunk, None).await;
+            let chunks = split_discord_chunks(&reply_md);
+            let last_idx = chunks.len().saturating_sub(1);
+            for (idx, chunk) in chunks.into_iter().enumerate() {
+                let comps = (idx == last_idx).then(|| components.clone()).flatten();
+                let _ = dc_send_message(http, token, app, channel_id, &chunk, comps).await;
             }
         }
         return;
     }
+
+    let active_session = match bound_session {
+        Some(s) => s,
+        None => match app.resolve_peer_session(
+            ChannelKind::Discord,
+            channel_id,
+            &app.cfg.channels.discord.default_session,
+        ) {
+            Ok(s) => {
+                channel_sessions
+                    .lock()
+                    .await
+                    .insert(channel_id.to_string(), s.clone());
+                s
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to resolve Discord session");
+                return;
+            }
+        },
+    };
 
     // Resolve any pending `ask_question` before queueing/steering a new turn.
     if let Some(pending) = app.get_pending_question(&active_session).await {
@@ -1711,13 +2079,17 @@ pub(crate) fn strip_bot_mention(text: &str, bot_user_id: Option<&str>) -> String
         .to_string()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_interaction_create(
     app: &Arc<DaemonApp>,
     http: &Client,
     token: &str,
     app_id: Option<&str>,
+    drafts: &DcDraftMap,
+    channel_sessions: &DcChannelSessions,
     thread_parents: &Arc<Mutex<HashMap<String, String>>>,
     question_uis: &Arc<Mutex<HashMap<String, QuestionUi>>>,
+    work_tx: &mpsc::UnboundedSender<DiscordWork>,
     inter: &Value,
 ) {
     let inter_id = inter.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -1792,42 +2164,62 @@ async fn handle_interaction_create(
             )
             .await;
 
-            let active_session = match app.resolve_peer_session(
-                ChannelKind::Discord,
-                cid,
-                &app.cfg.channels.discord.default_session,
-            ) {
-                Ok(s) => s,
-                Err(err) => {
-                    edit_interaction_followup(http, app_id, inter_token, &format!("Error: {err:#}"))
-                        .await;
-                    return;
-                }
-            };
+            let bound_session = app
+                .store
+                .get_channel_binding(ChannelKind::Discord, cid)
+                .ok()
+                .flatten();
+            if let Some(ref s) = bound_session {
+                channel_sessions
+                    .lock()
+                    .await
+                    .insert(cid.to_string(), s.clone());
+            }
 
             let reply = handle_discord_slash_command(
                 app,
                 http,
                 token,
+                drafts,
+                channel_sessions,
+                work_tx,
                 cid,
-                &active_session,
+                bound_session.as_deref(),
                 &full_text,
             )
-            .await
-            .unwrap_or_else(|| "Comando procesado.".to_string());
-            let first = split_discord_chunks(&reply)
+            .await;
+            let (text, components) = reply.unwrap_or_else(|| ("Comando procesado.".to_string(), None));
+            let first = split_discord_chunks(&text)
                 .into_iter()
                 .next()
                 .unwrap_or_else(|| "Listo.".to_string());
-            edit_interaction_followup(http, app_id, inter_token, &first).await;
+            edit_interaction_followup_with_components(http, app_id, inter_token, &first, components)
+                .await;
         }
-        // Message Component (Buttons for ask_question / resume quick actions)
+        // Message Component (Buttons for ask_question / resume / pagination)
         3 => {
             let custom_id = inter
                 .pointer("/data/custom_id")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            handle_component_click(app, http, inter_id, inter_token, question_uis, custom_id).await;
+            let orig_text = inter
+                .pointer("/message/content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            handle_component_click(
+                app,
+                http,
+                inter_id,
+                inter_token,
+                drafts,
+                channel_sessions,
+                question_uis,
+                work_tx,
+                channel_id.unwrap_or(""),
+                orig_text,
+                custom_id,
+            )
+            .await;
         }
         _ => {}
     }
@@ -1850,30 +2242,116 @@ fn extract_slash_option_text(options: Option<&Value>) -> String {
     parts.join(" ")
 }
 
-async fn edit_interaction_followup(
+async fn edit_interaction_followup_with_components(
     http: &Client,
     app_id: Option<&str>,
     inter_token: &str,
     content: &str,
+    components: Option<Value>,
 ) {
     let Some(aid) = app_id else { return };
     let url = format!("{DC_API_BASE}/webhooks/{aid}/{inter_token}/messages/@original");
     let clipped: String = content.chars().take(DISCORD_PREVIEW_MAX_CHARS).collect();
-    let _ = http
-        .patch(&url)
-        .json(&json!({ "content": clipped }))
-        .send()
-        .await;
+    let mut payload = json!({ "content": clipped });
+    if let Some(comps) = components {
+        payload["components"] = comps;
+    }
+    let _ = http.patch(&url).json(&payload).send().await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_component_click(
     app: &Arc<DaemonApp>,
     http: &Client,
     inter_id: &str,
     inter_token: &str,
+    drafts: &DcDraftMap,
+    channel_sessions: &DcChannelSessions,
     question_uis: &Arc<Mutex<HashMap<String, QuestionUi>>>,
+    work_tx: &mpsc::UnboundedSender<DiscordWork>,
+    channel_id: &str,
+    orig_text: &str,
     custom_id: &str,
 ) {
+    if let Some(raw_page) = custom_id.strip_prefix("resume_page:")
+        && !channel_id.is_empty()
+    {
+        let page = raw_page.trim().parse::<usize>().unwrap_or(0);
+        let active = app
+            .store
+            .get_channel_binding(ChannelKind::Discord, channel_id)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if let Some((text, comps)) = build_discord_sessions_picker(app, &active, false, page).await
+        {
+            let clipped: String = text.chars().take(DISCORD_PREVIEW_MAX_CHARS).collect();
+            let mut data = json!({ "content": clipped });
+            if let Some(c) = comps {
+                data["components"] = c;
+            } else {
+                data["components"] = json!([]);
+            }
+            let _ = dc_interaction_callback(
+                http,
+                inter_id,
+                inter_token,
+                json!({ "type": 7, "data": data }),
+            )
+            .await;
+            return;
+        }
+    }
+
+    if let Some(target_sid) = custom_id.strip_prefix("resume:")
+        && !channel_id.is_empty()
+    {
+        match attach_discord_session(
+            app,
+            drafts,
+            channel_sessions,
+            work_tx,
+            channel_id,
+            target_sid,
+        )
+        .await
+        {
+            Ok(summary) => {
+                let clipped: String = summary.chars().take(DISCORD_PREVIEW_MAX_CHARS).collect();
+                let resp_type = if orig_text.contains("Sesiones disponibles") {
+                    7
+                } else {
+                    4
+                };
+                let data = if resp_type == 7 {
+                    json!({ "content": clipped, "components": [] })
+                } else {
+                    json!({ "content": clipped })
+                };
+                let _ = dc_interaction_callback(
+                    http,
+                    inter_id,
+                    inter_token,
+                    json!({ "type": resp_type, "data": data }),
+                )
+                .await;
+            }
+            Err(err) => {
+                let _ = dc_interaction_callback(
+                    http,
+                    inter_id,
+                    inter_token,
+                    json!({
+                        "type": 4,
+                        "data": { "content": format!("Error: {err:#}"), "flags": 64 }
+                    }),
+                )
+                .await;
+            }
+        }
+        return;
+    }
+
     if let Some(rest) = custom_id.strip_prefix("q:") {
         let mut parts = rest.splitn(3, ':');
         if let (Some(qid), Some(qi_str), Some(oi_str)) = (parts.next(), parts.next(), parts.next())
@@ -2032,142 +2510,436 @@ async fn handle_component_click(
     .await;
 }
 
-/// Handle slash/text commands on Discord. Returns optional immediate markdown reply.
+fn resolve_bound_dc_channels(app: &DaemonApp, session_id: &str) -> Vec<String> {
+    resolve_bound_peers(app, ChannelKind::Discord, session_id)
+}
+
+fn dc_resume_button_row(session_id: &str, label: &str) -> Value {
+    json!([{
+        "type": 1,
+        "components": [{
+            "type": 2,
+            "style": 1,
+            "label": clip_inline_preview(label, 72),
+            "custom_id": format!("resume:{session_id}")
+        }]
+    }])
+}
+
+fn draft_from_active_run(
+    session_id: &str,
+    title: &str,
+    steps: Vec<StepItem>,
+    channel_id: &str,
+    snap: ActiveRunSnapshot,
+) -> ActiveDraft {
+    let started = instant_from_rfc3339(&snap.started_at);
+    let activity = if let Some(ref tool_name) = snap.active_tool_name {
+        let tool_started = snap
+            .active_tool_started_at
+            .as_deref()
+            .map(instant_from_rfc3339)
+            .unwrap_or(started);
+        Activity::Tool {
+            name: tool_name.clone(),
+            started: tool_started,
+        }
+    } else if !snap.live_text.is_empty() {
+        Activity::Writing
+    } else {
+        Activity::Thinking
+    };
+    let last_tool_running = snap.active_tool_name.is_some();
+    ActiveDraft {
+        session_id: session_id.to_string(),
+        title: title.to_string(),
+        channel_id: channel_id.to_string(),
+        message_id: None,
+        last_pushed_text: String::new(),
+        background: false,
+        buf: snap.live_text,
+        last_edit: Instant::now() - Duration::from_secs(2),
+        started,
+        activity,
+        last_tool_name: snap.active_tool_name,
+        last_tool_command: snap.active_tool_command,
+        last_tool_running,
+        steps,
+        recent_actions: snap.recent_actions,
+        tool_count: snap.tool_count,
+        status_title: snap.status_title,
+        retry_note: snap.retry_note,
+        tick: 0,
+        dirty: true,
+    }
+}
+
+async fn park_discord_channel_drafts(
+    drafts: &DcDraftMap,
+    work_tx: &mpsc::UnboundedSender<DiscordWork>,
+    channel_id: &str,
+    keep_session: Option<&str>,
+) -> usize {
+    let mut to_flush = Vec::new();
+    {
+        let mut guard = drafts.lock().await;
+        for ((rid, cid), d) in guard.iter_mut() {
+            if cid != channel_id {
+                continue;
+            }
+            if keep_session.is_some_and(|keep| keep == d.session_id) {
+                continue;
+            }
+            if !d.background {
+                d.background = true;
+                d.dirty = true;
+                to_flush.push(rid.clone());
+            }
+        }
+    }
+    let count = to_flush.len();
+    for run_id in to_flush {
+        let _ = work_tx.send(DiscordWork::FlushDraft {
+            run_id,
+            channel_id: Some(channel_id.to_string()),
+        });
+    }
+    count
+}
+
+async fn attach_discord_session(
+    app: &Arc<DaemonApp>,
+    drafts: &DcDraftMap,
+    channel_sessions: &DcChannelSessions,
+    work_tx: &mpsc::UnboundedSender<DiscordWork>,
+    channel_id: &str,
+    target_sid: &str,
+) -> anyhow::Result<String> {
+    let current_sid = app
+        .store
+        .get_channel_binding(ChannelKind::Discord, channel_id)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| target_sid.to_string());
+
+    let _ = app
+        .handle_command(
+            &current_sid,
+            ControlCommand::SwitchSession {
+                session_id: target_sid.to_string(),
+            },
+            ChannelKind::Discord,
+        )
+        .await?;
+
+    let _ = park_discord_channel_drafts(drafts, work_tx, channel_id, Some(target_sid)).await;
+    let _ = app
+        .store
+        .set_channel_binding(ChannelKind::Discord, channel_id, target_sid, true);
+    channel_sessions
+        .lock()
+        .await
+        .insert(channel_id.to_string(), target_sid.to_string());
+    let _ = app.store.delete_kv(&dc_progress_key(target_sid, channel_id));
+
+    let mut flush_run_id: Option<String> = None;
+    {
+        let mut guard = drafts.lock().await;
+        for ((rid, cid), d) in guard.iter_mut() {
+            if cid == channel_id && d.session_id == target_sid {
+                d.background = false;
+                d.message_id = None;
+                d.last_pushed_text.clear();
+                d.dirty = true;
+                flush_run_id = Some(rid.clone());
+            }
+        }
+    }
+    if flush_run_id.is_none()
+        && let Some(snap) = app.active_run_snapshot(target_sid)
+        && let Ok(Some(sess)) = app.store.get_session(target_sid)
+    {
+        let rid = snap.run_id.clone();
+        let hydrated = draft_from_active_run(target_sid, &sess.title, sess.steps, channel_id, snap);
+        drafts
+            .lock()
+            .await
+            .insert((rid.clone(), channel_id.to_string()), hydrated);
+        if app.is_run_active(target_sid, &rid) {
+            flush_run_id = Some(rid);
+        } else {
+            drafts
+                .lock()
+                .await
+                .remove(&(rid, channel_id.to_string()));
+        }
+    }
+    if let Some(run_id) = flush_run_id {
+        let _ = work_tx.send(DiscordWork::FlushDraft {
+            run_id,
+            channel_id: Some(channel_id.to_string()),
+        });
+    }
+    if let Some(pq) = app.get_pending_question(target_sid).await {
+        let _ = work_tx.send(DiscordWork::SendQuestion {
+            channel_id: channel_id.to_string(),
+            question: pq,
+        });
+    }
+
+    Ok(build_resume_summary_md(app, target_sid, true).await)
+}
+
+async fn build_discord_sessions_picker(
+    app: &DaemonApp,
+    active_session: &str,
+    show_current_context: bool,
+    page: usize,
+) -> Option<(String, Option<Value>)> {
+    const PER_PAGE: usize = 4;
+    let list = app.store.list_sessions().ok()?;
+    let active_runs = app.list_active_runs();
+    let running_map: HashMap<&str, &ActiveRunInfo> = active_runs
+        .iter()
+        .map(|r| (r.session_id.as_str(), r))
+        .collect();
+
+    let total = list.len();
+    let total_pages = total.div_ceil(PER_PAGE).max(1);
+    let page = page.min(total_pages - 1);
+    let start = page * PER_PAGE;
+    let end = (start + PER_PAGE).min(total);
+
+    let mut md = String::new();
+    if show_current_context && !active_session.is_empty() {
+        let current = build_resume_summary_md(app, active_session, false).await;
+        if !current.is_empty() {
+            md.push_str(&current);
+            md.push_str("\n\n---\n");
+        }
+    }
+    if total_pages > 1 {
+        let _ = writeln!(
+            md,
+            "**Sesiones disponibles** · página {}/{} de {total}",
+            page + 1,
+            total_pages
+        );
+    } else {
+        md.push_str("**Sesiones disponibles**\n");
+    }
+
+    let mut rows: Vec<Value> = Vec::new();
+    for (offset, s) in list[start..end].iter().enumerate() {
+        let idx = start + offset;
+        let run_info = running_map.get(s.id.as_str()).copied();
+        let mark = match (s.id == active_session, run_info) {
+            (true, Some(_)) => "[actual · activa] ",
+            (true, None) => "[actual] ",
+            (false, Some(_)) => "[en curso] ",
+            (false, None) => "",
+        };
+        let label = if s.title.trim().is_empty() {
+            &s.id
+        } else {
+            &s.title
+        };
+        let tasks = if s.steps.is_empty() {
+            String::new()
+        } else {
+            let (done, total_st, _) = steps_progress_summary(&s.steps);
+            let pct = (done * 100) / total_st.max(1);
+            format!(" · plan {done}/{total_st} ({pct}%)")
+        };
+        let run_tag = run_info
+            .map(|r| format!(" · {}", format_channel_label(r.origin_channel)))
+            .unwrap_or_default();
+        let _ = write!(
+            md,
+            "\n`{}.` {mark}**{}** (`{}` · {} msgs{tasks}{run_tag})",
+            idx + 1,
+            label,
+            s.id,
+            s.message_count
+        );
+        let btn_prefix = if run_info.is_some() { "[Activa] " } else { "" };
+        rows.push(json!({
+            "type": 1,
+            "components": [{
+                "type": 2,
+                "style": if s.id == active_session { 3 } else { 2 },
+                "label": clip_inline_preview(&format!("{}. {btn_prefix}{label}", idx + 1), 64),
+                "custom_id": format!("resume:{}", s.id)
+            }]
+        }));
+    }
+
+    if total_pages > 1 {
+        let mut nav = Vec::new();
+        if page > 0 {
+            nav.push(json!({
+                "type": 2,
+                "style": 2,
+                "label": "Anteriores",
+                "custom_id": format!("resume_page:{}", page - 1)
+            }));
+        }
+        if page + 1 < total_pages {
+            nav.push(json!({
+                "type": 2,
+                "style": 2,
+                "label": "Siguientes",
+                "custom_id": format!("resume_page:{}", page + 1)
+            }));
+        }
+        if !nav.is_empty() {
+            rows.push(json!({ "type": 1, "components": nav }));
+        }
+    }
+
+    md.push_str("\n\nUsa un botón o `/resume <id|número>`.");
+    let comps = (!rows.is_empty()).then(|| json!(rows));
+    Some((md, comps))
+}
+
+fn resolve_or_init_dc_session(
+    app: &DaemonApp,
+    channel_id: &str,
+    bound_session: Option<&str>,
+) -> anyhow::Result<String> {
+    if let Some(sid) = bound_session {
+        return Ok(sid.to_string());
+    }
+    app.resolve_peer_session(
+        ChannelKind::Discord,
+        channel_id,
+        &app.cfg.channels.discord.default_session,
+    )
+}
+
+/// Handle slash/text commands on Discord. Returns optional immediate markdown reply and buttons.
+#[allow(clippy::too_many_arguments)]
 async fn handle_discord_slash_command(
     app: &Arc<DaemonApp>,
     http: &Client,
     token: &str,
+    drafts: &DcDraftMap,
+    channel_sessions: &DcChannelSessions,
+    work_tx: &mpsc::UnboundedSender<DiscordWork>,
     channel_id: &str,
-    active_session: &str,
+    bound_session: Option<&str>,
     text: &str,
-) -> Option<String> {
+) -> Option<(String, Option<Value>)> {
     let trimmed = text.trim();
     let mut parts = trimmed.splitn(2, char::is_whitespace);
     let cmd = parts.next()?.to_lowercase();
     let arg = parts.next().map(str::trim).unwrap_or("");
 
     match cmd.as_str() {
-        "/start" | "/help" => Some(format_help_md()),
+        "/start" | "/help" => Some((format_help_md(), None)),
         "/sethome" => {
             let _ = app.store.set_kv(HOME_CHANNEL_KV_KEY, channel_id);
-            Some(format!(
-                "**Canal principal fijado:** `{channel_id}`\nLas notificaciones proactivas y tareas programadas se enviarán aquí."
+            Some((
+                format!(
+                    "**Canal principal fijado:** `{channel_id}`\nSolo los avisos explícitos dirigidos a este canal se enviarán aquí."
+                ),
+                None,
             ))
         }
-        "/status" => {
-            if let Ok(Some(s)) = app.store.get_session(active_session) {
-                let running = app.is_session_running(active_session).await;
-                let subs = app.list_subagents_for_session(active_session).await;
-                let jobs = app.list_background_tasks_for_session(active_session).await;
-                let ctx_win = app.cfg.prompt.context_window_tokens.max(1) as u64;
-                let active_ctx = s.usage.active_context_tokens();
-                let pct = ((active_ctx as f64 / ctx_win as f64) * 100.0).min(100.0);
-                let cache_rate = if s.usage.total_prompt_tokens() > 0 {
-                    format!(
-                        "{:.1}% (último {:.1}%)",
-                        s.usage.cache_hit_ratio() * 100.0,
-                        s.usage.last_cache_hit_ratio() * 100.0
-                    )
-                } else {
-                    "—".to_string()
-                };
-                let state = if running { "En ejecución" } else { "En espera" };
-                let title = if s.title.trim().is_empty() { &s.id } else { &s.title };
-                Some(format!(
-                    "**Estado actual**\n\
-                     • **Estado:** {state}\n\
-                     • **Sesión:** `{title}` (`{}`)\n\
-                     • **Modelo:** `{}`\n\
-                     • **Modo:** `{}` · **Ruta:** `{:?}`\n\
-                     • **Contexto:** `{active_ctx} / {ctx_win} tokens` (`{pct:.1}%` · caché `{cache_rate}`)\n\
-                     • **Subagentes / procesos:** `{}` subagentes · `{}` procesos\n\
-                     • **Directorio:** `{}`",
-                    s.id,
-                    s.model,
-                    s.mode.as_str(),
-                    s.route,
-                    subs.len(),
-                    jobs.len(),
-                    s.cwd
-                ))
-            } else {
-                Some("No se encontró la sesión activa.".to_string())
+        "/unbind" => {
+            drafts.lock().await.retain(|(_, cid), _| cid != channel_id);
+            channel_sessions.lock().await.remove(channel_id);
+            let _ = app
+                .store
+                .remove_channel_binding(ChannelKind::Discord, channel_id);
+            Some((
+                "**Sesión desvinculada.**\nNo recibirás mensajes de ninguna sesión hasta escribir un mensaje o usar `/resume`."
+                    .to_string(),
+                None,
+            ))
+        }
+        "/sessions" => build_discord_sessions_picker(app, bound_session.unwrap_or(""), false, 0)
+            .await
+            .or_else(|| Some(("No hay sesiones guardadas.".to_string(), None))),
+        "/resume" | "/session" | "/attach" | "/switch" | "/bind" if arg.is_empty() => {
+            build_discord_sessions_picker(app, bound_session.unwrap_or(""), true, 0)
+                .await
+                .or_else(|| Some(("No hay sesiones guardadas.".to_string(), None)))
+        }
+        "/resume" | "/session" | "/attach" | "/switch" | "/bind" => {
+            match resolve_session_target_arg(app, arg) {
+                Ok(target_id) => match attach_discord_session(
+                    app,
+                    drafts,
+                    channel_sessions,
+                    work_tx,
+                    channel_id,
+                    &target_id,
+                )
+                .await
+                {
+                    Ok(summary) => Some((summary, None)),
+                    Err(err) => Some((format!("**Error:** {err:#}"), None)),
+                },
+                Err(err) => Some((format!("**Error:** {err:#}"), None)),
             }
         }
-        "/sessions" | "/resume" if arg.is_empty() => {
-            let mut out = build_resume_summary_md(app, active_session, false).await;
-            if let Ok(list) = app.store.list_sessions() {
-                if !list.is_empty() {
-                    let _ = write!(
-                        out,
-                        "\n\n**Sesiones recientes (usa `/resume <id|n>`):**"
-                    );
-                    for (idx, s) in list.into_iter().take(12).enumerate() {
-                        let mark = if s.id == active_session { "* " } else { "" };
-                        let label = if s.title.trim().is_empty() { &s.id } else { &s.title };
-                        let tasks = if s.steps.is_empty() {
-                            String::new()
-                        } else {
-                            let done = s
-                                .steps
-                                .iter()
-                                .filter(|st| matches!(st.status, StepStatus::Done | StepStatus::Skipped))
-                                .count();
-                            format!(" · tareas {done}/{}", s.steps.len())
-                        };
-                        let _ = write!(
-                            out,
-                            "\n`{}.` {mark}**{label}** (`{}` · {} msgs{tasks})",
-                            idx + 1,
-                            s.id,
-                            s.message_count
-                        );
-                    }
-                }
-            }
-            Some(out)
-        }
-        "/resume" => {
-            let target_id = if let Ok(idx) = arg.parse::<usize>()
-                && idx >= 1
-                && let Ok(list) = app.store.list_sessions()
-                && let Some(chosen) = list.get(idx - 1)
-            {
-                chosen.id.clone()
-            } else {
-                arg.to_string()
-            };
+        "/new" => {
+            let parked = park_discord_channel_drafts(drafts, work_tx, channel_id, None).await;
+            let prev_sid = bound_session.unwrap_or("main");
+            let session_id = (!arg.is_empty()).then(|| arg.to_string());
             match app
                 .handle_command(
-                    active_session,
-                    ControlCommand::SwitchSession {
-                        session_id: target_id.clone(),
+                    prev_sid,
+                    ControlCommand::NewSession {
+                        session_id,
+                        cwd: None,
                     },
                     ChannelKind::Discord,
                 )
                 .await
             {
-                Ok(_) => {
-                    let _ = app
-                        .store
-                        .set_channel_binding(ChannelKind::Discord, channel_id, &target_id, true);
-                    Some(build_resume_summary_md(app, &target_id, true).await)
+                Ok(reply) => {
+                    let mut out = format!("**Nueva sesión iniciada**\n`{reply}`");
+                    if let Some(start) = reply.find('\'')
+                        && let Some(end) = reply[start + 1..].find('\'')
+                    {
+                        let new_id = &reply[start + 1..start + 1 + end];
+                        let _ = app.store.set_channel_binding(
+                            ChannelKind::Discord,
+                            channel_id,
+                            new_id,
+                            false,
+                        );
+                        channel_sessions
+                            .lock()
+                            .await
+                            .insert(channel_id.to_string(), new_id.to_string());
+                    }
+                    if parked > 0 {
+                        let _ = write!(
+                            out,
+                            "\n\n*{parked} tarea(s) anterior(es) continúan en segundo plano sin cancelarse. Usa `/tasks` o los botones para volver.*"
+                        );
+                    }
+                    Some((out, None))
                 }
-                Err(err) => Some(format!("**Error:** {err:#}")),
+                Err(err) => Some((format!("**Error:** {err:#}"), None)),
             }
         }
         "/tasks" => {
-            if let Ok(Some(s)) = app.store.get_session(active_session) {
-                let subs = app.list_subagents_for_session(active_session).await;
-                let jobs = app.list_background_tasks_for_session(active_session).await;
-                let mut md = format!("**Tareas y progreso activos**\n**Sesión:** `{}`", s.id);
+            let active_runs = app.list_active_runs();
+            let mut md = String::from("**Tareas y ejecuciones activas**");
+            let mut rows: Vec<Value> = Vec::new();
+
+            if let Some(active_sid) = bound_session
+                && let Ok(Some(s)) = app.store.get_session(active_sid)
+            {
+                let subs = app.list_subagents_for_session(active_sid).await;
+                let jobs = app.list_background_tasks_for_session(active_sid).await;
+                let _ = write!(md, "\n**Sesión actual:** **{}** (`{}`)", s.title, s.id);
                 if !s.steps.is_empty() {
-                    let total = s.steps.len();
-                    let done = s
-                        .steps
-                        .iter()
-                        .filter(|st| matches!(st.status, StepStatus::Done | StepStatus::Skipped))
-                        .count();
+                    let (done, total, _) = steps_progress_summary(&s.steps);
                     let pct = (done * 100) / total.max(1);
                     let filled = (done * 10) / total.max(1);
                     let bar = format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled));
@@ -2184,7 +2956,11 @@ async fn handle_discord_slash_command(
                             SubagentStatus::Waiting | SubagentStatus::Completed => "✓",
                             SubagentStatus::Failed | SubagentStatus::Killed => "✗",
                         };
-                        let wt = if sub.workspace == "worktree" { " [wt]" } else { "" };
+                        let wt = if sub.workspace == "worktree" {
+                            " [wt]"
+                        } else {
+                            ""
+                        };
                         let _ = write!(
                             md,
                             "\n• {sym} **{}** (`{}`){wt} — {:?}",
@@ -2204,31 +2980,134 @@ async fn handle_discord_slash_command(
                     }
                 }
                 if s.steps.is_empty() && subs.is_empty() && jobs.is_empty() {
-                    md.push_str("\nNo hay checklist ni tareas en ejecución.");
+                    md.push_str("\nSin checklist ni subprocesos en la sesión actual.");
                 }
-                Some(md)
             } else {
-                Some("No se encontró la sesión activa.".to_string())
+                md.push_str("\n*Canal sin sesión vinculada actualmente.*");
             }
+
+            if !active_runs.is_empty() {
+                let _ = write!(
+                    md,
+                    "\n\n**Ejecuciones vivas en el daemon ({}):**",
+                    active_runs.len()
+                );
+                for run in &active_runs {
+                    let is_current = bound_session == Some(run.session_id.as_str());
+                    let tag = if is_current { " [actual]" } else { "" };
+                    let elapsed = format_elapsed(instant_from_rfc3339(&run.started_at).elapsed());
+                    let step_info = if run.total_steps > 0 {
+                        let pct = (run.done_steps * 100) / run.total_steps.max(1);
+                        format!(" · plan {}/{} ({pct}%)", run.done_steps, run.total_steps)
+                    } else if let Some(tool) = run.active_tool.as_deref() {
+                        format!(" · {}", short_tool_name(tool))
+                    } else {
+                        String::new()
+                    };
+                    let _ = write!(
+                        md,
+                        "\n• **{}**{tag} (`{}`) · {} · {}{}",
+                        clip_inline_preview(&run.title, 44),
+                        run.session_id,
+                        format_channel_label(run.origin_channel),
+                        elapsed,
+                        step_info
+                    );
+                    if !is_current && rows.len() < 5 {
+                        rows.push(json!({
+                            "type": 1,
+                            "components": [{
+                                "type": 2,
+                                "style": 1,
+                                "label": clip_inline_preview(&format!("Seguir: {}", run.title), 60),
+                                "custom_id": format!("resume:{}", run.session_id)
+                            }]
+                        }));
+                    }
+                }
+            }
+
+            let comps = (!rows.is_empty()).then(|| json!(rows));
+            Some((md, comps))
         }
-        "/unbind" => {
-            let _ = app
-                .store
-                .remove_channel_binding(ChannelKind::Discord, channel_id);
-            Some("**Sesión desvinculada.**\nEl próximo mensaje iniciará una conversación nueva y limpia.".to_string())
+        "/status" => {
+            let Ok(active_session) = resolve_or_init_dc_session(app, channel_id, bound_session)
+            else {
+                return Some(("No se pudo resolver la sesión activa.".to_string(), None));
+            };
+            channel_sessions
+                .lock()
+                .await
+                .insert(channel_id.to_string(), active_session.clone());
+            if let Ok(Some(s)) = app.store.get_session(&active_session) {
+                let running = app.is_session_running(&active_session).await;
+                let subs = app.list_subagents_for_session(&active_session).await;
+                let jobs = app.list_background_tasks_for_session(&active_session).await;
+                let ctx_win = app.cfg.prompt.context_window_tokens.max(1) as u64;
+                let active_ctx = s.usage.active_context_tokens();
+                let pct = ((active_ctx as f64 / ctx_win as f64) * 100.0).min(100.0);
+                let cache_rate = if s.usage.total_prompt_tokens() > 0 {
+                    format!(
+                        "{:.1}% (último {:.1}%)",
+                        s.usage.cache_hit_ratio() * 100.0,
+                        s.usage.last_cache_hit_ratio() * 100.0
+                    )
+                } else {
+                    "—".to_string()
+                };
+                let state = if running { "En ejecución" } else { "En espera" };
+                let title = if s.title.trim().is_empty() {
+                    &s.id
+                } else {
+                    &s.title
+                };
+                Some((
+                    format!(
+                        "**Estado actual**\n\
+                         • **Estado:** {state}\n\
+                         • **Sesión:** `{title}` (`{}`)\n\
+                         • **Modelo:** `{}`\n\
+                         • **Modo:** `{}` · **Ruta:** `{:?}`\n\
+                         • **Contexto:** `{active_ctx} / {ctx_win} tokens` (`{pct:.1}%` · caché `{cache_rate}`)\n\
+                         • **Subagentes / procesos:** `{}` subagentes · `{}` procesos\n\
+                         • **Directorio:** `{}`",
+                        s.id,
+                        s.model,
+                        s.mode.as_str(),
+                        s.route,
+                        subs.len(),
+                        jobs.len(),
+                        s.cwd
+                    ),
+                    None,
+                ))
+            } else {
+                Some(("No se encontró la sesión activa.".to_string(), None))
+            }
         }
         "/btw" => {
             if arg.is_empty() {
-                return Some("Uso: `/btw <pregunta>`\nResponde aparte usando el contexto actual sin alterar el historial.".to_string());
+                return Some((
+                    "Uso: `/btw <pregunta>`\nResponde aparte usando el contexto actual sin alterar el historial."
+                        .to_string(),
+                    None,
+                ));
             }
+            let Ok(active_session) = resolve_or_init_dc_session(app, channel_id, bound_session)
+            else {
+                return Some(("No se pudo resolver la sesión.".to_string(), None));
+            };
+            channel_sessions
+                .lock()
+                .await
+                .insert(channel_id.to_string(), active_session.clone());
             let btw_app = Arc::clone(app);
             let btw_http = http.clone();
             let btw_token = token.to_string();
             let btw_cid = channel_id.to_string();
-            let btw_sid = active_session.to_string();
             let btw_q = arg.to_string();
             tokio::spawn(async move {
-                match btw_app.run_btw(&btw_sid, &btw_q).await {
+                match btw_app.run_btw(&active_session, &btw_q).await {
                     Ok(ans) => {
                         let body = format!("**/btw:** *{}*\n\n{}", btw_q, ans);
                         for chunk in split_discord_chunks(&body) {
@@ -2252,42 +3131,44 @@ async fn handle_discord_slash_command(
         }
         _ => {
             if let Some(parsed) = parse_control_command(trimmed) {
+                let Ok(active_session) = resolve_or_init_dc_session(app, channel_id, bound_session)
+                else {
+                    return Some(("No se pudo resolver la sesión activa.".to_string(), None));
+                };
+                channel_sessions
+                    .lock()
+                    .await
+                    .insert(channel_id.to_string(), active_session.clone());
                 match app
-                    .handle_command(active_session, parsed.clone(), ChannelKind::Discord)
+                    .handle_command(&active_session, parsed.clone(), ChannelKind::Discord)
                     .await
                 {
                     Ok(reply) => {
-                        match parsed {
-                            ControlCommand::SwitchSession { ref session_id } => {
-                                let _ = app.store.set_channel_binding(
-                                    ChannelKind::Discord,
-                                    channel_id,
-                                    session_id,
-                                    true,
-                                );
-                            }
-                            ControlCommand::NewSession { .. } => {
-                                if let Some(start) = reply.find('\'')
-                                    && let Some(end) = reply[start + 1..].find('\'')
-                                {
-                                    let new_id = &reply[start + 1..start + 1 + end];
-                                    let _ = app.store.set_channel_binding(
-                                        ChannelKind::Discord,
-                                        channel_id,
-                                        new_id,
-                                        false,
-                                    );
-                                }
-                            }
-                            _ => {}
+                        if let ControlCommand::SwitchSession { ref session_id } = parsed {
+                            return match attach_discord_session(
+                                app,
+                                drafts,
+                                channel_sessions,
+                                work_tx,
+                                channel_id,
+                                session_id,
+                            )
+                            .await
+                            {
+                                Ok(summary) => Some((summary, None)),
+                                Err(err) => Some((format!("**Error:** {err:#}"), None)),
+                            };
                         }
-                        Some(format_command_reply_md(&parsed, &reply))
+                        Some((format_command_reply_md(&parsed, &reply), None))
                     }
-                    Err(err) => Some(format!("**Error:** {err:#}")),
+                    Err(err) => Some((format!("**Error:** {err:#}"), None)),
                 }
             } else {
-                Some(format!(
-                    "Comando desconocido: `{cmd}`\nUsa `/help` para ver los comandos disponibles."
+                Some((
+                    format!(
+                        "Comando desconocido: `{cmd}`\nUsa `/help` para ver los comandos disponibles."
+                    ),
+                    None,
                 ))
             }
         }
@@ -2300,9 +3181,14 @@ async fn build_resume_summary_md(app: &DaemonApp, sid: &str, switched: bool) -> 
     };
     let subs = app.list_subagents_for_session(sid).await;
     let jobs = app.list_background_tasks_for_session(sid).await;
+    let active_snap = app.active_run_snapshot(sid);
     let msgs = app.store.get_messages(sid, Some(16)).unwrap_or_default();
     let heading = if switched {
-        "**Sesión reanudada**"
+        if active_snap.is_some() {
+            "**Sesión reanudada · En ejecución**"
+        } else {
+            "**Sesión reanudada**"
+        }
     } else {
         "**Sesión actual**"
     };
@@ -2314,13 +3200,26 @@ async fn build_resume_summary_md(app: &DaemonApp, sid: &str, switched: bool) -> 
         s.mode.as_str(),
         s.cwd
     );
+    if let Some(ref snap) = active_snap {
+        let elapsed = format_elapsed(instant_from_rfc3339(&snap.started_at).elapsed());
+        let origin = snap
+            .origin_channel
+            .map(format_channel_label)
+            .unwrap_or("Sesión");
+        let tool_tag = snap
+            .active_tool_name
+            .as_deref()
+            .map(|t| format!(" · herramienta `{}`", short_tool_name(t)))
+            .unwrap_or_default();
+        let _ = write!(
+            md,
+            "\n*Estado en vivo: activa desde {origin} · {elapsed}{tool_tag}*"
+        );
+    }
     if !s.steps.is_empty() {
-        let done = s
-            .steps
-            .iter()
-            .filter(|st| matches!(st.status, StepStatus::Done | StepStatus::Skipped))
-            .count();
-        let _ = write!(md, "\n\n**Tareas ({done}/{}):**", s.steps.len());
+        let (done, total, _) = steps_progress_summary(&s.steps);
+        let pct = (done * 100) / total.max(1);
+        let _ = write!(md, "\n\n**Tareas ({done}/{total} · {pct}%):**");
         for st in s.steps.iter().take(6) {
             let _ = write!(md, "\n• {} {}", st.status.symbol(), st.title);
         }
@@ -2400,32 +3299,48 @@ fn format_command_reply_md(cmd: &ControlCommand, raw_reply: &str) -> String {
     }
 }
 
-fn resolve_target_channel(app: &DaemonApp, session_id: &str) -> Option<String> {
-    if let Ok(bindings) = app.store.list_bindings_for_session(session_id) {
-        for (ch, peer) in bindings {
-            if ch == "discord" && !peer.trim().is_empty() {
-                return Some(peer);
-            }
-        }
-    }
-    if let Ok(Some(saved_home)) = app.store.get_kv(HOME_CHANNEL_KV_KEY)
-        && !saved_home.trim().is_empty()
-    {
-        return Some(saved_home.trim().to_string());
-    }
-    let home = DiscordConfig::normalize_id(&app.cfg.channels.discord.home_channel_id);
-    (!home.is_empty()).then_some(home)
-}
+// Strict session isolation: never fall back to home_channel_id or HOME_CHANNEL_KV_KEY.
 
 /// Render live progress draft in clean Discord Markdown without emojis.
+fn render_discord_background_preview(draft: &ActiveDraft) -> String {
+    let elapsed = format_elapsed(draft.started.elapsed());
+    let (done, total, active_step) = steps_progress_summary(&draft.steps);
+    let progress = if total > 0 {
+        let pct = (done * 100) / total;
+        if let Some(step) = active_step {
+            format!("Plan {done}/{total} ({pct}%) · {}", clip_inline_preview(step, 56))
+        } else {
+            format!("Plan {done}/{total} ({pct}%)")
+        }
+    } else if let Some(ref tool) = draft.last_tool_name {
+        if draft.last_tool_running {
+            format!("Ejecutando {}", short_tool_name(tool))
+        } else {
+            format!("Activo · {}", short_tool_name(tool))
+        }
+    } else if !draft.buf.trim().is_empty() {
+        "Escribiendo respuesta en segundo plano".to_string()
+    } else {
+        "Trabajando en segundo plano".to_string()
+    };
+    format!(
+        "**En segundo plano · {}**\n`{}` · *{elapsed}*\n> {progress}",
+        clip_inline_preview(&draft.title, 48),
+        draft.session_id
+    )
+}
+
 fn render_discord_preview(draft: &ActiveDraft) -> String {
+    if draft.background {
+        return render_discord_background_preview(draft);
+    }
     let badge = draft
         .step_badge()
         .map(|b| format!(" · {b}"))
         .unwrap_or_default();
     let elapsed = format_elapsed(draft.started.elapsed());
 
-    let mut action_line = if let Some(title) = draft.status_title {
+    let mut action_line = if let Some(ref title) = draft.status_title {
         format!("**{title}...**{badge} · {elapsed}")
     } else {
         match &draft.activity {
@@ -2569,12 +3484,13 @@ async fn push_draft_preview(
     http: &Client,
     token: &str,
     app: &DaemonApp,
-    drafts: &Arc<Mutex<HashMap<String, ActiveDraft>>>,
+    drafts: &DcDraftMap,
     target: DraftPushTarget,
 ) {
     if dc_cooldown_remaining(&target.channel_id).is_some() {
         return;
     }
+    let key = (target.run_id.clone(), target.channel_id.clone());
     if let Some(mid) = target.message_id {
         match dc_edit_message(
             http,
@@ -2583,12 +3499,12 @@ async fn push_draft_preview(
             &target.channel_id,
             &mid,
             &target.preview,
-            None,
+            target.components.clone(),
         )
         .await
         {
             Ok(()) => {
-                if let Some(d) = drafts.lock().await.get_mut(&target.run_id) {
+                if let Some(d) = drafts.lock().await.get_mut(&key) {
                     d.last_pushed_text = target.preview;
                 }
                 return;
@@ -2602,9 +3518,18 @@ async fn push_draft_preview(
             }
         }
     }
-    match dc_send_message(http, token, app, &target.channel_id, &target.preview, None).await {
+    match dc_send_message(
+        http,
+        token,
+        app,
+        &target.channel_id,
+        &target.preview,
+        target.components,
+    )
+    .await
+    {
         Ok(Some(new_id)) => {
-            if let Some(d) = drafts.lock().await.get_mut(&target.run_id) {
+            if let Some(d) = drafts.lock().await.get_mut(&key) {
                 let _ = app
                     .store
                     .set_kv(&dc_progress_key(&d.session_id, &d.channel_id), &new_id);
@@ -2744,14 +3669,17 @@ async fn send_question_prompt(
     channel_id: &str,
     q: &PendingQuestion,
     question_uis: &Arc<Mutex<HashMap<String, QuestionUi>>>,
-) {
+) -> Option<String> {
     let ui = QuestionUi {
         question: q.clone(),
         selections: vec![Vec::new(); q.questions.len()],
     };
     let (md, components) = render_discord_question(&ui);
     question_uis.lock().await.insert(q.id.clone(), ui);
-    let _ = dc_send_message(http, token, app, channel_id, &md, components).await;
+    dc_send_message(http, token, app, channel_id, &md, components)
+        .await
+        .ok()
+        .flatten()
 }
 
 async fn collect_discord_attachments(
@@ -3050,6 +3978,8 @@ async fn register_global_commands(http: &Client, token: &str, app_id: &str) {
     let defs = json!([
         { "name": "new", "description": "Iniciar una sesión limpia", "options": [{ "type": 3, "name": "id", "description": "ID opcional", "required": false }] },
         { "name": "resume", "description": "Ver o reanudar sesión", "options": [{ "type": 3, "name": "id", "description": "ID o número de lista", "required": false }] },
+        { "name": "sessions", "description": "Listar sesiones y ejecuciones activas" },
+        { "name": "unbind", "description": "Desvincular este canal de la sesión actual" },
         { "name": "status", "description": "Ver estado, modelo, contexto y caché" },
         { "name": "tasks", "description": "Ver checklist, subagentes y procesos activos" },
         { "name": "abort", "description": "Detener ejecución en curso" },
@@ -3260,9 +4190,11 @@ mod tests {
     fn discord_preview_has_no_emojis_and_stays_under_cap() {
         let draft = ActiveDraft {
             session_id: "dc-1".to_string(),
+            title: "Discord task".to_string(),
             channel_id: "99".to_string(),
             message_id: None,
             last_pushed_text: String::new(),
+            background: false,
             buf: "a".repeat(3000),
             last_edit: Instant::now(),
             started: Instant::now(),
@@ -3286,6 +4218,44 @@ mod tests {
         assert!(rendered.contains("Plan · 0/1"));
         assert!(rendered.contains("cargo test --workspace"));
         assert!(!rendered.contains('🤖'));
+    }
+
+    #[test]
+    fn hydrated_discord_draft_and_background_preview() {
+        let snap = ActiveRunSnapshot {
+            run_id: "run-dc-1".into(),
+            started_at: chrono::Utc::now().to_rfc3339(),
+            origin_channel: Some(ChannelKind::Tui),
+            active_tool_name: Some("bash".into()),
+            active_tool_command: Some("cargo build".into()),
+            active_tool_started_at: Some(chrono::Utc::now().to_rfc3339()),
+            live_text: String::new(),
+            live_reasoning: String::new(),
+            recent_actions: vec![("✓ read".into(), 1)],
+            tool_count: 1,
+            status_title: None,
+            retry_note: None,
+        };
+        let steps = vec![
+            StepItem {
+                title: "Paso 1".into(),
+                status: StepStatus::Done,
+            },
+            StepItem {
+                title: "Paso 2".into(),
+                status: StepStatus::InProgress,
+            },
+        ];
+        let mut d = draft_from_active_run("cli-dc", "Sync task", steps, "888", snap);
+        let fg = render_discord_preview(&d);
+        assert!(fg.contains("Plan · 1/2 (50%)"));
+        assert!(fg.contains("cargo build"));
+
+        d.background = true;
+        let bg = render_discord_preview(&d);
+        assert!(bg.contains("En segundo plano"));
+        assert!(bg.contains("Plan 1/2 (50%)"));
+        assert!(bg.contains("cli-dc"));
     }
 
     #[test]

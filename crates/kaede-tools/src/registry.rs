@@ -998,10 +998,34 @@ impl ToolRegistry {
                     })
                     .await?;
                 if res.duplicate {
-                    Ok(ToolOutput::ok(format!("Already stored, id={}", res.id)))
-                } else {
-                    Ok(ToolOutput::ok(format!("Stored {}, id={}", res.kind, res.id)))
+                    return Ok(ToolOutput::ok(format!("Already stored, id={}", res.id)));
                 }
+                let mut msg = format!("Stored {}, id={}", res.kind, res.id);
+                if let Some(ref old) = res.superseded {
+                    msg.push_str(&format!("\nSuperseded {old} (same subject, older)."));
+                }
+                // Surface the other near-duplicates so the caller can decide
+                // whether they are stale too, instead of silently accumulating.
+                let others: Vec<_> = res
+                    .candidates
+                    .iter()
+                    .filter(|c| !c.superseded)
+                    .collect();
+                if !others.is_empty() {
+                    msg.push_str("\nRelated memories already stored:");
+                    for c in others {
+                        let head: String = c.summary.chars().take(140).collect();
+                        msg.push_str(&format!(
+                            "\n  - {} [{}] sim={:.3}: {}",
+                            c.id, c.kind, c.score, head
+                        ));
+                    }
+                    msg.push_str(
+                        "\nIf any of those is now obsolete, call memory_write again with \
+                         supersedes_id set to its id.",
+                    );
+                }
+                Ok(ToolOutput::ok(msg))
             }
             "memory_update" => {
                 let pid = req_str(&args, "point_id")?.to_string();

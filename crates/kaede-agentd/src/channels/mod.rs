@@ -464,3 +464,99 @@ pub fn route_includes(route: &RouteTarget, target: ChannelKind, origin: ChannelK
         RouteTarget::TuiOnly => target == ChannelKind::Tui,
     }
 }
+
+/// Map a platform channel to its storage key in `channel_bindings`.
+pub fn channel_binding_key(channel: ChannelKind) -> Option<&'static str> {
+    match channel {
+        ChannelKind::Telegram => Some("telegram"),
+        ChannelKind::Discord => Some("discord"),
+        ChannelKind::WhatsApp => Some("whatsapp"),
+        _ => None,
+    }
+}
+
+/// Return ONLY the peers explicitly bound to `session_id` on `channel`.
+/// Never falls back to any `home_*` config or persistent KV default.
+pub fn resolve_bound_peers(
+    app: &crate::daemon::DaemonApp,
+    channel: ChannelKind,
+    session_id: &str,
+) -> Vec<String> {
+    let Some(expected) = channel_binding_key(channel) else {
+        return Vec::new();
+    };
+    let Ok(bindings) = app.store.list_bindings_for_session(session_id) else {
+        return Vec::new();
+    };
+    bindings
+        .into_iter()
+        .filter_map(|(ch, peer)| {
+            let trimmed = peer.trim();
+            (ch == expected && !trimmed.is_empty()).then(|| trimmed.to_string())
+        })
+        .collect()
+}
+
+/// Resolve a `/resume` target (1-based session list index or explicit session ID)
+/// without silently creating missing sessions on typos or out-of-range numbers.
+pub fn resolve_session_target_arg(
+    app: &crate::daemon::DaemonApp,
+    arg: &str,
+) -> anyhow::Result<String> {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("Indica el ID o número de sesión (usa /sessions para listar).");
+    }
+    if let Ok(idx) = trimmed.parse::<usize>()
+        && idx >= 1
+    {
+        let sessions = app.store.list_sessions()?;
+        if let Some(found) = sessions.get(idx - 1) {
+            return Ok(found.id.clone());
+        }
+        anyhow::bail!(
+            "No existe la sesión #{idx} (hay {} sesiones).",
+            sessions.len()
+        );
+    }
+    if let Some(found) = app.store.get_session(trimmed)? {
+        return Ok(found.id);
+    }
+    anyhow::bail!("No se encontró la sesión `{trimmed}`.")
+}
+
+/// Convert a past RFC3339 timestamp into an approximate `Instant` for elapsed timers.
+pub fn instant_from_rfc3339(ts: &str) -> Instant {
+    let now = Instant::now();
+    let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(ts) else {
+        return now;
+    };
+    let delta = chrono::Utc::now().signed_duration_since(parsed.with_timezone(&chrono::Utc));
+    if let Ok(dur) = delta.to_std() {
+        now.checked_sub(dur).unwrap_or(now)
+    } else {
+        now
+    }
+}
+
+/// Summarize completion progress across checklist steps: `(done, total, active_step_title)`.
+pub fn steps_progress_summary(
+    steps: &[kaede_core::protocol::StepItem],
+) -> (usize, usize, Option<&str>) {
+    let total = steps.len();
+    let done = steps
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.status,
+                kaede_core::protocol::StepStatus::Done
+                    | kaede_core::protocol::StepStatus::Skipped
+            )
+        })
+        .count();
+    let active = steps
+        .iter()
+        .find(|s| s.status == kaede_core::protocol::StepStatus::InProgress)
+        .map(|s| s.title.as_str());
+    (done, total, active)
+}

@@ -136,6 +136,19 @@ pub struct WriteRequest {
     pub source: Option<String>,
 }
 
+/// A memory that already covers the same ground as the one being written.
+/// Returned so the caller can decide to supersede it instead of silently
+/// accumulating a second, possibly contradictory, version.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WriteCandidate {
+    pub id: String,
+    pub kind: String,
+    pub score: f32,
+    pub summary: String,
+    /// True when the candidate was auto-superseded by this write.
+    pub superseded: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WriteResult {
     pub id: String,
@@ -143,6 +156,10 @@ pub struct WriteResult {
     pub duplicate: bool,
     pub superseded: Option<String>,
     pub entities: Vec<String>,
+    /// Near-duplicates found for this write, best first. Empty when nothing
+    /// similar exists. The first entry is the one auto-superseded, if any.
+    #[serde(default)]
+    pub candidates: Vec<WriteCandidate>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

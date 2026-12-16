@@ -1,6 +1,9 @@
 use crate::markdown::{render_diff, render_markdown};
 use anyhow::{Context, bail};
-use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEventKind, KeyModifiers,
+    MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -9,10 +12,11 @@ use futures::{SinkExt, StreamExt};
 use kaede_core::config::AgentConfig;
 use kaede_core::paths::KaedePaths;
 use kaede_core::protocol::{
-    BackgroundTaskInfo, ChannelKind, ClientFrame, ControlCommand, ImageAttachment, PendingQuestion,
-    RouteTarget, ServerEvent, SessionMode, SessionSummary, StepItem, StepStatus, SubagentInfo,
-    SubagentStatus,
+    ActiveRunInfo, BackgroundTaskInfo, ChannelKind, ClientFrame, ControlCommand, ImageAttachment,
+    PendingQuestion, RouteTarget, ServerEvent, SessionMode, SessionSummary, StepItem, StepStatus,
+    SubagentInfo, SubagentStatus,
 };
+use std::collections::HashSet;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -152,8 +156,15 @@ struct TuiState {
     show_reasoning: bool,
     show_tasks_panel: bool,
     steps: Vec<StepItem>,
+    /// Pasos inferidos de los eventos de tool, para que el panel muestre
+    /// progreso real aunque el modelo no llame a `update_steps`.
+    auto_steps: Vec<StepItem>,
+    /// Nombre de la tarea en curso, actualizado en vivo desde el primer tool.
+    live_task_title: Option<String>,
     subagents: Vec<SubagentInfo>,
     background_tasks: Vec<BackgroundTaskInfo>,
+    active_runs: Vec<ActiveRunInfo>,
+    known_sessions: HashSet<String>,
     input: String,
     cursor: usize,
     slash_idx: usize,
@@ -183,8 +194,12 @@ impl TuiState {
             show_reasoning: false,
             show_tasks_panel: true,
             steps: Vec::new(),
+            auto_steps: Vec::new(),
+            live_task_title: None,
             subagents: Vec::new(),
             background_tasks: Vec::new(),
+            active_runs: Vec::new(),
+            known_sessions: HashSet::new(),
             input: String::new(),
             cursor: 0,
             slash_idx: 0,
@@ -200,6 +215,18 @@ impl TuiState {
             tasks_modal: None,
             question_modal: None,
         }
+    }
+
+    /// Background running sessions initiated in console or previously opened/resumed in this TUI.
+    fn visible_background_runs(&self, active_session: &str) -> Vec<&ActiveRunInfo> {
+        self.active_runs
+            .iter()
+            .filter(|r| {
+                r.session_id != active_session
+                    && (self.known_sessions.contains(&r.session_id)
+                        || matches!(r.origin_channel, ChannelKind::Cli | ChannelKind::Tui))
+            })
+            .collect()
     }
 
     fn insert_char(&mut self, c: char) {
@@ -262,6 +289,62 @@ impl TuiState {
         self.history_idx = None;
     }
 
+    /// Registra un paso inferido del evento de tool.
+    ///
+    /// El modelo no siempre llama a `update_steps`, asi que el panel de tareas
+    /// se quedaba congelado. Aqui se construye un checklist vivo a partir de
+    /// los tools reales: cada tool nuevo abre un paso `InProgress`, y el
+    /// anterior se cierra como `Done`.
+    fn track_auto_step(&mut self, tool: &str, preview: &str) {
+        // Cierra el paso anterior si seguia abierto.
+        if let Some(last) = self.auto_steps.last_mut()
+            && last.status == StepStatus::InProgress
+        {
+            last.status = StepStatus::Done;
+        }
+        // El titulo de la tarea se fija con el primer tool util.
+        if self.live_task_title.is_none() {
+            self.live_task_title = Some(describe_tool_action(tool, preview));
+        }
+        self.auto_steps.push(StepItem {
+            title: describe_tool_action(tool, preview),
+            status: StepStatus::InProgress,
+        });
+        // Techo de 12 pasos: mas alla el panel deja de ser legible.
+        if self.auto_steps.len() > 12 {
+            let drain = self.auto_steps.len() - 12;
+            self.auto_steps.drain(..drain);
+        }
+    }
+
+    /// Cierra el paso abierto correspondiente a un tool que termino.
+    fn complete_auto_step(&mut self, _tool: &str, ok: bool) {
+        if let Some(last) = self.auto_steps.last_mut()
+            && last.status == StepStatus::InProgress
+        {
+            last.status = if ok {
+                StepStatus::Done
+            } else {
+                StepStatus::Failed
+            };
+        }
+    }
+
+    /// Pasos a mostrar: los del modelo si los hay, si no los inferidos.
+    fn effective_steps(&self) -> &[StepItem] {
+        if self.steps.is_empty() {
+            &self.auto_steps
+        } else {
+            &self.steps
+        }
+    }
+
+    /// Reinicia el tracking automatico al empezar un turno nuevo.
+    fn reset_auto_steps(&mut self) {
+        self.auto_steps.clear();
+        self.live_task_title = None;
+    }
+
     fn push(&mut self, kind: EntryKind, body: impl Into<String>) {
         self.entries.push(UiEntry {
             kind,
@@ -289,18 +372,22 @@ impl TuiState {
                 subagents,
                 background_tasks,
                 pending_question,
+                active_run,
+                active_runs,
             } => {
+                self.known_sessions.insert(session.id.clone());
                 *current_session = session.id.clone();
                 self.steps = session.steps.clone();
                 self.session = Some(session);
-                self.running = running;
-                self.active_tool = None;
+                self.running = running || active_run.is_some();
                 self.subagents = subagents;
                 self.background_tasks = background_tasks;
+                self.active_runs = active_runs;
                 self.question_modal = pending_question.map(QuestionModalState::new);
                 self.entries.clear();
                 self.live_reasoning.clear();
                 self.live_text.clear();
+                self.active_tool = None;
 
                 for m in messages {
                     match m.role.as_str() {
@@ -359,6 +446,29 @@ impl TuiState {
                         _ => {}
                     }
                 }
+
+                if let Some(live) = active_run {
+                    self.active_tool = live.active_tool_name.clone();
+                    self.live_reasoning = live.live_reasoning;
+                    self.live_text = live.live_text;
+                    if let Some(ref tool) = live.active_tool_name {
+                        let brief = live
+                            .active_tool_command
+                            .as_deref()
+                            .unwrap_or("running in live turn")
+                            .to_string();
+                        self.push(
+                            EntryKind::ToolStart {
+                                name: tool.clone(),
+                                call_id: format!("live-{}", live.run_id),
+                            },
+                            brief,
+                        );
+                    }
+                }
+            }
+            ServerEvent::ActiveRunsUpdated { runs } => {
+                self.active_runs = runs;
             }
             ServerEvent::SessionUpdated { session } => {
                 if session.id == *current_session {
@@ -414,18 +524,35 @@ impl TuiState {
                     self.question_modal = Some(QuestionModalState::new(question));
                 }
             }
-            ServerEvent::QuestionResolved { session_id, .. } => {
+            ServerEvent::QuestionResolved {
+                session_id,
+                answer_summary,
+                ..
+            } => {
                 if session_id == *current_session {
-                    self.question_modal = None;
+                    let was_open = self.question_modal.take().is_some();
+                    if was_open && !answer_summary.trim().is_empty() {
+                        self.push(
+                            EntryKind::Notice {
+                                level: "info".into(),
+                            },
+                            format!("Question answered: {answer_summary}"),
+                        );
+                    }
                 }
             }
             ServerEvent::TurnStart {
-                channel, user_text, ..
+                session_id,
+                channel,
+                user_text,
+                ..
             } => {
+                self.known_sessions.insert(session_id);
                 self.running = true;
                 self.active_tool = None;
                 self.live_reasoning.clear();
                 self.live_text.clear();
+                self.reset_auto_steps();
                 self.push(EntryKind::User { channel, images: 0 }, user_text);
             }
             ServerEvent::TurnRedirected {
@@ -464,6 +591,7 @@ impl TuiState {
                 ..
             } => {
                 self.active_tool = Some(name.clone());
+                self.track_auto_step(&name, &preview);
                 self.push(
                     EntryKind::ToolStart {
                         name: name.clone(),
@@ -481,6 +609,7 @@ impl TuiState {
                 ..
             } => {
                 self.active_tool = None;
+                self.complete_auto_step(&name, ok);
                 let mark = if ok {
                     format_bytes(bytes)
                 } else {
@@ -726,7 +855,7 @@ pub async fn run_tui(cfg: &AgentConfig, paths: &KaedePaths, opts: TuiOptions) ->
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -744,7 +873,11 @@ pub async fn run_tui(cfg: &AgentConfig, paths: &KaedePaths, opts: TuiOptions) ->
     .await;
 
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture
+    )?;
     terminal.show_cursor()?;
     res
 }
@@ -775,6 +908,7 @@ async fn tui_loop(
                     || state.steps.iter().any(|s| s.status == StepStatus::InProgress)
                     || state.subagents.iter().any(|s| s.status == SubagentStatus::Running)
                     || state.background_tasks.iter().any(|j| j.running)
+                    || !state.visible_background_runs(&current_session).is_empty()
                 {
                     state.spinner_tick = state.spinner_tick.wrapping_add(1);
                 }
@@ -812,6 +946,24 @@ async fn tui_loop(
                 let Some(Ok(term_ev)) = maybe_term else {
                     break;
                 };
+                // Rueda del mouse: desplaza el chat, nunca el historial de
+                // comandos. Sin captura de mouse el terminal traduce la rueda
+                // a flechas arriba/abajo, que el composer interpretaba como
+                // navegacion de historial.
+                if let Event::Mouse(m) = term_ev {
+                    match m.kind {
+                        MouseEventKind::ScrollUp => {
+                            state.scroll_from_bottom =
+                                state.scroll_from_bottom.saturating_add(3);
+                        }
+                        MouseEventKind::ScrollDown => {
+                            state.scroll_from_bottom =
+                                state.scroll_from_bottom.saturating_sub(3);
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
                 if let Event::Key(key) = term_ev {
                     if key.kind != KeyEventKind::Press {
                         continue;
@@ -954,35 +1106,71 @@ async fn tui_loop(
                     }
 
                     // Tasks & Agents Manager modal handling
-                    if let Some(ref mut tm) = state.tasks_modal {
-                        let total_items = state.subagents.len() + state.background_tasks.len();
-                        match key.code {
-                            KeyCode::Esc | KeyCode::Char('q') => state.tasks_modal = None,
-                            KeyCode::Up => tm.cursor = tm.cursor.saturating_sub(1),
-                            KeyCode::Down => {
-                                if tm.cursor + 1 < total_items {
-                                    tm.cursor += 1;
+                    if state.tasks_modal.is_some() {
+                        let bg_run_ids: Vec<String> = state
+                            .visible_background_runs(&current_session)
+                            .into_iter()
+                            .map(|r| r.session_id.clone())
+                            .collect();
+                        let bg_len = bg_run_ids.len();
+                        let total_items =
+                            bg_len + state.subagents.len() + state.background_tasks.len();
+                        let mut close_modal = false;
+                        if let Some(ref mut tm) = state.tasks_modal {
+                            match key.code {
+                                KeyCode::Esc | KeyCode::Char('q') => close_modal = true,
+                                KeyCode::Up => tm.cursor = tm.cursor.saturating_sub(1),
+                                KeyCode::Down => {
+                                    if tm.cursor + 1 < total_items {
+                                        tm.cursor += 1;
+                                    }
                                 }
-                            }
-                            KeyCode::Char('k') | KeyCode::Char('K') => {
-                                let idx = tm.cursor;
-                                if idx < state.subagents.len() {
-                                    let sub_id = state.subagents[idx].id.clone();
-                                    let _ = tx_out.send(ClientFrame::KillTask {
-                                        session_id: current_session.clone(),
-                                        kind: "subagent".to_string(),
-                                        id: sub_id,
-                                    });
-                                } else if idx - state.subagents.len() < state.background_tasks.len() {
-                                    let job_id = state.background_tasks[idx - state.subagents.len()].id.clone();
-                                    let _ = tx_out.send(ClientFrame::KillTask {
-                                        session_id: current_session.clone(),
-                                        kind: "job".to_string(),
-                                        id: job_id,
-                                    });
+                                KeyCode::Enter => {
+                                    if let Some(target_id) = bg_run_ids.get(tm.cursor).cloned() {
+                                        current_session = target_id.clone();
+                                        close_modal = true;
+                                        let _ = tx_out.send(ClientFrame::Subscribe {
+                                            session_id: target_id,
+                                        });
+                                    }
                                 }
+                                KeyCode::Char('k') | KeyCode::Char('K') => {
+                                    let idx = tm.cursor;
+                                    if let Some(sid) = bg_run_ids.get(idx).cloned() {
+                                        let _ = tx_out.send(ClientFrame::Command {
+                                            session_id: sid,
+                                            command: ControlCommand::Abort,
+                                            channel: ChannelKind::Tui,
+                                        });
+                                    } else {
+                                        let sub_idx = idx.saturating_sub(bg_len);
+                                        if sub_idx < state.subagents.len() {
+                                            let sub_id = state.subagents[sub_idx].id.clone();
+                                            let _ = tx_out.send(ClientFrame::KillTask {
+                                                session_id: current_session.clone(),
+                                                kind: "subagent".to_string(),
+                                                id: sub_id,
+                                            });
+                                        } else if sub_idx - state.subagents.len()
+                                            < state.background_tasks.len()
+                                        {
+                                            let job_id = state.background_tasks
+                                                [sub_idx - state.subagents.len()]
+                                            .id
+                                            .clone();
+                                            let _ = tx_out.send(ClientFrame::KillTask {
+                                                session_id: current_session.clone(),
+                                                kind: "job".to_string(),
+                                                id: job_id,
+                                            });
+                                        }
+                                    }
+                                }
+                                _ => {}
                             }
-                            _ => {}
+                        }
+                        if close_modal {
+                            state.tasks_modal = None;
                         }
                         continue;
                     }
@@ -1562,6 +1750,49 @@ fn parse_tui_command(text: &str, current_session: &mut String) -> Option<Control
     }
 }
 
+/// Calcula cuantas lineas visuales ocupa el texto del composer al ancho dado.
+///
+/// `str::lines().count()` solo cuenta los `\n` explicitos, asi que un parrafo
+/// largo escrito sin Enter se salia de la caja y el usuario dejaba de ver lo
+/// que estaba escribiendo. Aqui se simula el wrap por ancho de caracteres
+/// (el composer usa `Wrap { trim: false }`, que corta por ancho de celda).
+///
+/// Se reserva 3 celdas de margen por linea para el prefijo ` › ` y el borde.
+fn composer_visual_lines(input: &str, area_width: u16) -> u16 {
+    // Ancho util: el bloque tiene 2 columnas de borde y el prefijo ocupa 3.
+    let usable = area_width.saturating_sub(5).max(10) as usize;
+    let mut total = 0usize;
+    for line in input.split('\n') {
+        // Ancho en celdas del terminal, no en chars: los emoji y los
+        // caracteres CJK ocupan 2.
+        let width: usize = line.chars().map(char_cell_width).sum();
+        let wrapped = if width == 0 { 1 } else { width.div_ceil(usable) };
+        total += wrapped;
+    }
+    // Minimo 1 linea, maximo 12 para no comerse el chat en pantallas pequenas.
+    total.clamp(1, 12) as u16
+}
+
+/// Ancho en celdas de un caracter. Aproximacion suficiente para el wrap:
+/// los rangos anchos conocidos (CJK, emoji, presentacion) cuentan 2.
+fn char_cell_width(c: char) -> usize {
+    let cp = c as u32;
+    match cp {
+        0x1100..=0x115F
+        | 0x2E80..=0xA4CF
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE6F
+        | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x1F300..=0x1F64F
+        | 0x1F900..=0x1F9FF
+        | 0x1F680..=0x1F6FF
+        | 0x20000..=0x3FFFD => 2,
+        _ => 1,
+    }
+}
+
 fn render_ui(f: &mut ratatui::Frame, state: &TuiState, active_session: &str) {
     let area = f.area();
     let slash_matches = if state.picker.is_none()
@@ -1574,11 +1805,13 @@ fn render_ui(f: &mut ratatui::Frame, state: &TuiState, active_session: &str) {
         Vec::new()
     };
 
-    let input_lines = state.input.lines().count().clamp(1, 5) as u16;
+    let input_lines = composer_visual_lines(&state.input, area.width);
     let composer_h = input_lines + 2;
-    let show_active_strip = !state.steps.is_empty()
+    let has_bg_runs = !state.visible_background_runs(active_session).is_empty();
+    let show_active_strip = !state.effective_steps().is_empty()
         || !state.subagents.is_empty()
-        || !state.background_tasks.is_empty();
+        || !state.background_tasks.is_empty()
+        || has_bg_runs;
 
     let mut root_constraints = vec![Constraint::Length(2), Constraint::Min(6)];
     if !slash_matches.is_empty() {
@@ -1603,13 +1836,13 @@ fn render_ui(f: &mut ratatui::Frame, state: &TuiState, active_session: &str) {
             .constraints([Constraint::Min(54), Constraint::Length(38)])
             .split(body_area);
         render_feed(f, cols[0], state);
-        render_tasks_panel(f, cols[1], state);
+        render_tasks_panel(f, cols[1], state, active_session);
     } else if show_side_panel && show_active_strip {
         let rows = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(8), Constraint::Min(5)])
             .split(body_area);
-        render_tasks_panel(f, rows[0], state);
+        render_tasks_panel(f, rows[0], state, active_session);
         render_feed(f, rows[1], state);
     } else {
         render_feed(f, body_area, state);
@@ -1651,19 +1884,19 @@ fn render_ui(f: &mut ratatui::Frame, state: &TuiState, active_session: &str) {
 
     render_composer(f, root[next_slot], state);
     next_slot += 1;
-    render_bottom_statusline(f, root[next_slot], state);
+    render_bottom_statusline(f, root[next_slot], state, active_session);
 
     if state.context_modal.is_some() {
         render_context_modal(f, area, state);
     }
     if let Some(ref picker) = state.picker {
-        render_session_picker(f, area, picker, active_session);
+        render_session_picker(f, area, picker, &state.active_runs, active_session);
     }
     if let Some(ref dm) = state.diff_modal {
         render_diff_modal(f, area, dm);
     }
     if let Some(ref tm) = state.tasks_modal {
-        render_tasks_modal(f, area, state, tm);
+        render_tasks_modal(f, area, state, tm, active_session);
     }
     if let Some(ref qm) = state.question_modal {
         render_question_modal(f, area, qm);
@@ -1751,6 +1984,22 @@ fn render_header(f: &mut ratatui::Frame, area: Rect, state: &TuiState, active_se
         spans.push(Span::styled(
             session_label,
             Style::default().fg(Color::LightCyan),
+        ));
+    }
+    let bg_runs = state.visible_background_runs(active_session);
+    if !bg_runs.is_empty() {
+        let bg_label = if bg_runs.len() == 1 && bg_runs[0].total_steps > 0 {
+            let pct = (bg_runs[0].done_steps * 100) / bg_runs[0].total_steps.max(1);
+            format!("bg: {}/{} ({pct}%)", bg_runs[0].done_steps, bg_runs[0].total_steps)
+        } else {
+            format!("bg: {} active", bg_runs.len())
+        };
+        spans.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
+        spans.push(Span::styled(
+            bg_label,
+            Style::default()
+                .fg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
         ));
     }
 
@@ -1956,14 +2205,35 @@ fn render_feed(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
     f.render_widget(feed, area);
 }
 
-fn render_tasks_panel(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
+fn render_tasks_panel(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    state: &TuiState,
+    active_session: &str,
+) {
     let mut lines: Vec<Line<'static>> = Vec::new();
     let spin = SPINNER[state.spinner_tick % SPINNER.len()];
 
-    if !state.steps.is_empty() {
-        let total = state.steps.len();
-        let done = state
-            .steps
+    // Titulo vivo de la tarea: se actualiza con el primer tool del turno y
+    // refleja lo que el agente esta haciendo ahora mismo.
+    if let Some(ref title) = state.live_task_title {
+        let clip: String = title.chars().take(area.width.saturating_sub(6) as usize).collect();
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {spin} "), Style::default().fg(Color::Yellow)),
+            Span::styled(
+                clip,
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        lines.push(Line::from(""));
+    }
+
+    let steps = state.effective_steps();
+    if !steps.is_empty() {
+        let total = steps.len();
+        let done = steps
             .iter()
             .filter(|s| matches!(s.status, StepStatus::Done | StepStatus::Skipped))
             .count();
@@ -1984,7 +2254,7 @@ fn render_tasks_panel(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
         ]));
         lines.push(Line::from(""));
 
-        for st in &state.steps {
+        for st in steps {
             let (icon, col, txt_style) = match st.status {
                 StepStatus::Done => (
                     "✓".to_string(),
@@ -2086,6 +2356,42 @@ fn render_tasks_panel(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
         }
     }
 
+    let bg_runs = state.visible_background_runs(active_session);
+    if !bg_runs.is_empty() {
+        if !lines.is_empty() {
+            lines.push(Line::from(""));
+        }
+        lines.push(Line::from(Span::styled(
+            "Background Sessions (/tasks)",
+            Style::default()
+                .fg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for run in bg_runs.iter().take(5) {
+            let progress = if run.total_steps > 0 {
+                let pct = (run.done_steps * 100) / run.total_steps.max(1);
+                format!("{}/{} ({pct}%)", run.done_steps, run.total_steps)
+            } else if let Some(ref tool) = run.active_tool {
+                short_tool_name(tool)
+            } else {
+                "running".to_string()
+            };
+            let title_clip: String = run.title.chars().take(18).collect();
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {spin} "), Style::default().fg(Color::Magenta)),
+                Span::styled(title_clip, Style::default().fg(Color::White)),
+                Span::styled(format!(" [{progress}]"), Style::default().fg(Color::Yellow)),
+            ]));
+            if let Some(ref step) = run.active_step_title {
+                let st_clip: String = step.chars().take(28).collect();
+                lines.push(Line::from(Span::styled(
+                    format!("   {st_clip}"),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+        }
+    }
+
     if lines.is_empty() {
         lines.push(Line::from(Span::styled(
             "No active steps or background jobs.",
@@ -2158,6 +2464,9 @@ fn render_composer(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
 
     let composer = Paragraph::new(raw_lines)
         .wrap(Wrap { trim: false })
+        // Si el texto supera el alto visible, se ancla al final para que el
+        // cursor (que va al fondo) siga a la vista mientras se escribe.
+        .scroll((composer_scroll_offset(&state.input, area.width, area.height), 0))
         .block(
             Block::default()
                 .borders(Borders::ALL)
@@ -2168,7 +2477,22 @@ fn render_composer(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
     f.render_widget(composer, area);
 }
 
-fn render_bottom_statusline(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
+/// Desplazamiento vertical del composer para que el cursor quede visible.
+///
+/// Cuando el texto ocupa mas lineas que el alto disponible, hay que anclar la
+/// vista al final; si no, el usuario escribe a ciegas fuera de la caja.
+fn composer_scroll_offset(input: &str, area_width: u16, area_height: u16) -> u16 {
+    let visible = area_height.saturating_sub(2).max(1);
+    let total = composer_visual_lines(input, area_width);
+    total.saturating_sub(visible)
+}
+
+fn render_bottom_statusline(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    state: &TuiState,
+    active_session: &str,
+) {
     let spin = SPINNER[state.spinner_tick % SPINNER.len()];
     let mut parts: Vec<Span<'static>> = vec![Span::raw(" ")];
 
@@ -2231,15 +2555,15 @@ fn render_bottom_statusline(f: &mut ratatui::Frame, area: Rect, state: &TuiState
         }
     }
 
-    if !state.steps.is_empty() {
-        let done = state
-            .steps
+    let steps = state.effective_steps();
+    if !steps.is_empty() {
+        let done = steps
             .iter()
             .filter(|s| matches!(s.status, StepStatus::Done | StepStatus::Skipped))
             .count();
         parts.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
         parts.push(Span::styled(
-            format!("steps {done}/{}", state.steps.len()),
+            format!("steps {done}/{}", steps.len()),
             Style::default().fg(Color::Cyan),
         ));
     }
@@ -2265,6 +2589,19 @@ fn render_bottom_statusline(f: &mut ratatui::Frame, area: Rect, state: &TuiState
         parts.push(Span::styled(
             format!("{running_jobs} bg"),
             Style::default().fg(Color::Green),
+        ));
+    }
+    let bg_sessions = state.visible_background_runs(active_session).len();
+    if bg_sessions > 0 {
+        parts.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
+        parts.push(Span::styled(
+            format!(
+                "{bg_sessions} bg session{}",
+                if bg_sessions == 1 { "" } else { "s" }
+            ),
+            Style::default()
+                .fg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
         ));
     }
 
@@ -2300,6 +2637,45 @@ fn format_bytes(b: usize) -> String {
         format!("{:.1} KB", b as f64 / 1024.0)
     } else {
         format!("{b} B")
+    }
+}
+
+/// Describe en lenguaje natural que hace un tool, para el checklist vivo.
+///
+/// Se usa el nombre del tool mas una pista del argumento principal, de forma
+/// que el panel muestre "Leer daemon.rs" en vez de "read_file".
+fn describe_tool_action(tool: &str, preview: &str) -> String {
+    let brief = format_tool_arg_brief(tool, preview);
+    let short: String = brief.chars().take(48).collect();
+    let verb = match tool {
+        "read_file" => "Leer",
+        "write_file" => "Escribir",
+        "edit_file" => "Editar",
+        "bash" => "Ejecutar",
+        "grep_search" | "search_code" => "Buscar",
+        "find_files" => "Listar",
+        "web_fetch" => "Descargar",
+        "view_image" => "Ver imagen",
+        "memory_recall" => "Recordar",
+        "memory_write" => "Guardar memoria",
+        "update_steps" => "Actualizar plan",
+        "invoke_subagent" | "parallel_tasks" => "Delegar",
+        "get_architecture" => "Analizar arquitectura",
+        "search_graph" => "Buscar en grafo",
+        "trace_path" => "Trazar llamadas",
+        "get_code_snippet" => "Leer símbolo",
+        "query_graph" => "Consultar grafo",
+        "index_repository" => "Indexar repo",
+        "tool_search" => "Buscar tool",
+        "tool_call_mcp" => "Llamar MCP",
+        "ask_question" => "Preguntar",
+        "send_media" => "Enviar archivo",
+        _ => return if short.is_empty() { tool.to_string() } else { format!("{tool}: {short}") },
+    };
+    if short.is_empty() {
+        verb.to_string()
+    } else {
+        format!("{verb} {short}")
     }
 }
 
@@ -2704,6 +3080,7 @@ fn render_session_picker(
     f: &mut ratatui::Frame,
     area: Rect,
     picker: &SessionPickerState,
+    active_runs: &[ActiveRunInfo],
     active_session: &str,
 ) {
     let popup_area = centered_rect(80, 68, area);
@@ -2728,7 +3105,7 @@ fn render_session_picker(
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(Color::Cyan))
-            .title(" Resume Session — view messages & continue tasks (Enter resume • N new • Esc close) "),
+            .title(" Resume Session — live attach without interrupting (Enter resume • N new • Esc close) "),
     );
     f.render_widget(filter_box, rows[0]);
 
@@ -2738,7 +3115,9 @@ fn render_session_picker(
         .enumerate()
         .map(|(idx, s)| {
             let is_sel = idx == picker.selected;
+            let live_run = active_runs.iter().find(|r| r.session_id == s.id);
             let active_mark = if s.id == active_session { "* " } else { "  " };
+            let run_tag = if live_run.is_some() { "[RUN] " } else { "      " };
             let task_tag = if s.steps.is_empty() {
                 "-".to_string()
             } else {
@@ -2747,19 +3126,22 @@ fn render_session_picker(
                     .iter()
                     .filter(|st| matches!(st.status, StepStatus::Done | StepStatus::Skipped))
                     .count();
-                format!("{done}/{}", s.steps.len())
+                let pct = (done * 100) / s.steps.len().max(1);
+                format!("{done}/{} ({pct}%)", s.steps.len())
             };
             let style = if is_sel {
                 Style::default()
                     .bg(Color::Rgb(35, 58, 74))
                     .fg(Color::White)
                     .add_modifier(Modifier::BOLD)
+            } else if live_run.is_some() {
+                Style::default().fg(Color::Yellow)
             } else {
                 Style::default().fg(Color::Gray)
             };
             ListItem::new(Line::from(Span::styled(
                 format!(
-                    "{active_mark}{:<20} │ msgs={:<3} │ tasks={:<5} │ [{}] │ {}",
+                    "{active_mark}{run_tag}{:<18} │ msgs={:<3} │ tasks={:<10} │ [{}] │ {}",
                     s.id,
                     s.message_count,
                     task_tag,
@@ -2780,8 +3162,20 @@ fn render_session_picker(
     f.render_widget(modal, rows[1]);
 
     let preview_lines = if let Some(sel) = filtered.get(picker.selected) {
+        let live_note = active_runs
+            .iter()
+            .find(|r| r.session_id == sel.id)
+            .map(|r| {
+                let tool = r
+                    .active_tool
+                    .as_deref()
+                    .map(short_tool_name)
+                    .unwrap_or_else(|| "thinking".into());
+                format!(" │ LIVE ({:?}): tool={tool}", r.origin_channel)
+            })
+            .unwrap_or_default();
         let task_line = if sel.steps.is_empty() {
-            "Tasks: none — Enter loads current messages into this view.".to_string()
+            "Tasks: none — Enter attaches to this view cleanly.".to_string()
         } else {
             let summary: Vec<String> = sel
                 .steps
@@ -2793,7 +3187,7 @@ fn render_session_picker(
         };
         vec![
             Line::from(Span::styled(
-                format!("cwd: {}  (title: {})", sel.cwd, sel.title),
+                format!("cwd: {}  (title: {}){live_note}", sel.cwd, sel.title),
                 Style::default().fg(Color::Gray),
             )),
             Line::from(Span::styled(task_line, Style::default().fg(Color::Yellow))),
@@ -2836,10 +3230,54 @@ fn render_tasks_modal(
     area: Rect,
     state: &TuiState,
     tm: &TasksModalState,
+    active_session: &str,
 ) {
     let popup_area = centered_rect(78, 66, area);
     f.render_widget(Clear, popup_area);
     let mut lines = Vec::new();
+    let mut idx = 0usize;
+
+    let bg_runs = state.visible_background_runs(active_session);
+    if !bg_runs.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "Background Active Sessions (Enter switch • K abort)",
+            Style::default()
+                .fg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for run in bg_runs {
+            let sel = idx == tm.cursor;
+            let style = if sel {
+                Style::default()
+                    .bg(Color::Rgb(35, 58, 74))
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::Gray)
+            };
+            let pct_str = if run.total_steps > 0 {
+                let pct = (run.done_steps * 100) / run.total_steps.max(1);
+                format!("{}/{} ({pct}%)", run.done_steps, run.total_steps)
+            } else {
+                "running".to_string()
+            };
+            let step_str = run
+                .active_step_title
+                .as_deref()
+                .or(run.active_tool.as_deref())
+                .unwrap_or("working");
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  [session] {} ({}) • {pct_str} • {step_str}",
+                    run.title, run.session_id
+                ),
+                style,
+            )));
+            idx += 1;
+        }
+        lines.push(Line::from(""));
+    }
+
     lines.push(Line::from(Span::styled(
         "Checklist Steps",
         Style::default()
@@ -2864,7 +3302,6 @@ fn render_tasks_modal(
             .fg(Color::Cyan)
             .add_modifier(Modifier::BOLD),
     )));
-    let mut idx = 0usize;
     for sub in &state.subagents {
         let sel = idx == tm.cursor;
         let style = if sel {
@@ -2917,7 +3354,7 @@ fn render_tasks_modal(
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(Color::Cyan))
-                .title(" Tasks & Subagents Manager (K kill • q/Esc close) "),
+                .title(" Tasks & Subagents Manager (Enter switch • K kill/abort • q/Esc close) "),
         );
     f.render_widget(modal, popup_area);
 }
@@ -3028,6 +3465,98 @@ mod tests {
     use super::*;
 
     #[test]
+    fn composer_grows_with_wrapped_text() {
+        // Texto corto: una linea.
+        assert_eq!(composer_visual_lines("hola", 80), 1);
+        // Texto largo sin Enter: debe envolver y crecer, no quedarse en 1.
+        let long = "a".repeat(300);
+        let lines = composer_visual_lines(&long, 80);
+        assert!(lines > 1, "el composer no crecio: {lines}");
+        // Con saltos de linea explicitos tambien cuenta.
+        assert_eq!(composer_visual_lines("a\nb\nc", 80), 3);
+        // Techo de 12 para no comerse el chat.
+        let huge = "a".repeat(5000);
+        assert_eq!(composer_visual_lines(&huge, 80), 12);
+    }
+
+    #[test]
+    fn composer_counts_wide_chars_as_two_cells() {
+        // 40 caracteres CJK = 80 celdas, debe envolver en ancho 80.
+        let cjk = "漢".repeat(40);
+        assert!(composer_visual_lines(&cjk, 80) >= 2);
+        // Los emoji tambien ocupan 2.
+        assert_eq!(char_cell_width('漢'), 2);
+        assert_eq!(char_cell_width('😀'), 2);
+        assert_eq!(char_cell_width('a'), 1);
+    }
+
+    #[test]
+    fn composer_scroll_anchors_to_bottom_when_overflowing() {
+        let long = "a".repeat(2000);
+        // Con alto 6 (4 visibles) y texto que ocupa 12, hay que desplazar 8.
+        let off = composer_scroll_offset(&long, 80, 6);
+        assert!(off > 0, "no se desplazo: {off}");
+        // Texto corto: sin desplazamiento.
+        assert_eq!(composer_scroll_offset("hola", 80, 6), 0);
+    }
+
+    #[test]
+    fn describe_tool_action_uses_spanish_verbs() {
+        assert_eq!(
+            describe_tool_action("read_file", r#"{"path":"src/main.rs"}"#),
+            "Leer src/main.rs"
+        );
+        assert_eq!(
+            describe_tool_action("bash", r#"{"command":"cargo build"}"#),
+            "Ejecutar cargo build"
+        );
+        // Tool desconocido: cae al nombre con su argumento.
+        assert!(describe_tool_action("custom_tool", r#"{"path":"x"}"#).contains("custom_tool"));
+    }
+
+    #[test]
+    fn auto_steps_track_tool_lifecycle() {
+        let mut st = TuiState::new(1_048_576);
+        assert!(st.effective_steps().is_empty());
+
+        st.track_auto_step("read_file", r#"{"path":"a.rs"}"#);
+        assert_eq!(st.effective_steps().len(), 1);
+        assert_eq!(st.effective_steps()[0].status, StepStatus::InProgress);
+        assert_eq!(st.live_task_title.as_deref(), Some("Leer a.rs"));
+
+        st.complete_auto_step("read_file", true);
+        assert_eq!(st.effective_steps()[0].status, StepStatus::Done);
+
+        // Un segundo tool abre otro paso y cierra el anterior.
+        st.track_auto_step("bash", r#"{"command":"ls"}"#);
+        assert_eq!(st.effective_steps().len(), 2);
+        assert_eq!(st.effective_steps()[1].status, StepStatus::InProgress);
+
+        // Un fallo marca Failed.
+        st.complete_auto_step("bash", false);
+        assert_eq!(st.effective_steps()[1].status, StepStatus::Failed);
+
+        // El reset limpia todo al empezar turno.
+        st.reset_auto_steps();
+        assert!(st.effective_steps().is_empty());
+        assert!(st.live_task_title.is_none());
+    }
+
+    #[test]
+    fn explicit_steps_take_precedence_over_auto_steps() {
+        let mut st = TuiState::new(1_048_576);
+        st.track_auto_step("read_file", r#"{"path":"a.rs"}"#);
+        assert_eq!(st.effective_steps().len(), 1);
+        // Si el modelo llama a update_steps, mandan los suyos.
+        st.steps = vec![StepItem {
+            title: "Paso del modelo".to_string(),
+            status: StepStatus::InProgress,
+        }];
+        assert_eq!(st.effective_steps().len(), 1);
+        assert_eq!(st.effective_steps()[0].title, "Paso del modelo");
+    }
+
+    #[test]
     fn formats_tokens_and_tool_briefs() {
         assert_eq!(format_tokens(436), "436");
         assert_eq!(format_tokens(17_500), "17.5k");
@@ -3087,5 +3616,101 @@ mod tests {
         assert_eq!(failed, 1);
         assert!(preflight);
         assert_eq!(counts.len(), 2);
+    }
+
+    #[test]
+    fn snapshot_hydrates_live_run_and_isolates_foreign_background_runs() {
+        use kaede_core::protocol::{ActiveRunSnapshot, UsageMetrics};
+        let mut st = TuiState::new(32_000);
+        let mut current = String::new();
+        let mut open_picker = false;
+
+        let summary = SessionSummary {
+            id: "s-cli-1".into(),
+            title: "Task CLI".into(),
+            cwd: "/tmp".into(),
+            mode: SessionMode::Build,
+            model: "m".into(),
+            route: RouteTarget::All,
+            steps: vec![],
+            usage: UsageMetrics::default(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            message_count: 1,
+        };
+        st.apply_event(
+            ServerEvent::Snapshot {
+                session: summary,
+                messages: vec![],
+                running: true,
+                subagents: vec![],
+                background_tasks: vec![],
+                pending_question: None,
+                active_run: Some(ActiveRunSnapshot {
+                    run_id: "r1".into(),
+                    started_at: "2026-01-01T00:00:00Z".into(),
+                    origin_channel: Some(ChannelKind::Tui),
+                    active_tool_name: Some("bash".into()),
+                    active_tool_command: Some("cargo test".into()),
+                    active_tool_started_at: Some("2026-01-01T00:00:05Z".into()),
+                    live_text: "partial output".into(),
+                    live_reasoning: "thinking".into(),
+                    recent_actions: vec![],
+                    tool_count: 1,
+                    status_title: None,
+                    retry_note: None,
+                }),
+                active_runs: vec![
+                    ActiveRunInfo {
+                        session_id: "s-cli-1".into(),
+                        run_id: "r1".into(),
+                        title: "Task CLI".into(),
+                        origin_channel: ChannelKind::Tui,
+                        active_channel: ChannelKind::Tui,
+                        done_steps: 1,
+                        total_steps: 2,
+                        active_step_title: Some("Step".into()),
+                        active_tool: Some("bash".into()),
+                        started_at: "2026-01-01T00:00:00Z".into(),
+                    },
+                    ActiveRunInfo {
+                        session_id: "s-cli-bg".into(),
+                        run_id: "r2".into(),
+                        title: "Other CLI".into(),
+                        origin_channel: ChannelKind::Cli,
+                        active_channel: ChannelKind::Cli,
+                        done_steps: 0,
+                        total_steps: 2,
+                        active_step_title: None,
+                        active_tool: None,
+                        started_at: "2026-01-01T00:00:00Z".into(),
+                    },
+                    ActiveRunInfo {
+                        session_id: "s-tg-private".into(),
+                        run_id: "r3".into(),
+                        title: "TG Only".into(),
+                        origin_channel: ChannelKind::Telegram,
+                        active_channel: ChannelKind::Telegram,
+                        done_steps: 0,
+                        total_steps: 1,
+                        active_step_title: None,
+                        active_tool: None,
+                        started_at: "2026-01-01T00:00:00Z".into(),
+                    },
+                ],
+            },
+            &mut current,
+            &mut open_picker,
+        );
+
+        assert_eq!(current, "s-cli-1");
+        assert!(st.running);
+        assert_eq!(st.active_tool.as_deref(), Some("bash"));
+        assert_eq!(st.live_text, "partial output");
+        assert_eq!(st.live_reasoning, "thinking");
+
+        let bg = st.visible_background_runs(&current);
+        assert_eq!(bg.len(), 1);
+        assert_eq!(bg[0].session_id, "s-cli-bg");
     }
 }

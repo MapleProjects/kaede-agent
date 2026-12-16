@@ -351,6 +351,50 @@ pub struct SessionSummary {
     pub updated_at: String,
 }
 
+/// Real-time in-memory state of an in-flight turn for seamless `/resume` hydration across platforms.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ActiveRunSnapshot {
+    pub run_id: String,
+    pub started_at: String,
+    #[serde(default)]
+    pub origin_channel: Option<ChannelKind>,
+    #[serde(default)]
+    pub active_tool_name: Option<String>,
+    #[serde(default)]
+    pub active_tool_command: Option<String>,
+    #[serde(default)]
+    pub active_tool_started_at: Option<String>,
+    #[serde(default)]
+    pub live_text: String,
+    #[serde(default)]
+    pub live_reasoning: String,
+    #[serde(default)]
+    pub recent_actions: Vec<(String, usize)>,
+    #[serde(default)]
+    pub tool_count: usize,
+    #[serde(default)]
+    pub status_title: Option<String>,
+    #[serde(default)]
+    pub retry_note: Option<String>,
+}
+
+/// Lightweight live summary of a currently running session in the daemon.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveRunInfo {
+    pub session_id: String,
+    pub run_id: String,
+    pub title: String,
+    pub origin_channel: ChannelKind,
+    pub active_channel: ChannelKind,
+    pub done_steps: usize,
+    pub total_steps: usize,
+    #[serde(default)]
+    pub active_step_title: Option<String>,
+    #[serde(default)]
+    pub active_tool: Option<String>,
+    pub started_at: String,
+}
+
 /// Persistent message stored in SQLite WAL.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredMessage {
@@ -498,6 +542,13 @@ pub enum ServerEvent {
         background_tasks: Vec<BackgroundTaskInfo>,
         #[serde(default)]
         pending_question: Option<PendingQuestion>,
+        #[serde(default)]
+        active_run: Option<ActiveRunSnapshot>,
+        #[serde(default)]
+        active_runs: Vec<ActiveRunInfo>,
+    },
+    ActiveRunsUpdated {
+        runs: Vec<ActiveRunInfo>,
     },
     SessionsList {
         sessions: Vec<SessionSummary>,

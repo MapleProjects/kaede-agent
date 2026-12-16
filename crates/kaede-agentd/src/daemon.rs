@@ -1,4 +1,7 @@
-use crate::channels::{discord, telegram, whatsapp};
+use crate::channels::{
+    clip_inline_preview, discord, extract_tool_command_preview, short_tool_name, telegram,
+    whatsapp,
+};
 use crate::ws;
 use anyhow::Context;
 use async_trait::async_trait;
@@ -6,9 +9,10 @@ use chrono::{DateTime, Utc};
 use kaede_core::config::AgentConfig;
 use kaede_core::paths::KaedePaths;
 use kaede_core::protocol::{
-    BackgroundTaskInfo, ChannelKind, ControlCommand, ImageAttachment, InterruptedSession,
-    MediaDelivery, PendingQuestion, QuestionSpec, ServerEvent, SessionMode, SessionSummary,
-    StepItem, StepStatus, StoredMessage, SubagentInfo, SubagentStatus, UsageMetrics,
+    ActiveRunInfo, ActiveRunSnapshot, BackgroundTaskInfo, ChannelKind, ControlCommand,
+    ImageAttachment, InterruptedSession, MediaDelivery, PendingQuestion, QuestionSpec,
+    ServerEvent, SessionMode, SessionSummary, StepItem, StepStatus, StoredMessage, SubagentInfo,
+    SubagentStatus, UsageMetrics,
 };
 use kaede_core::store::{ScheduledJob, StateStore};
 use kaede_llm::{
@@ -75,10 +79,38 @@ struct PendingSteerItem {
     cwd_override: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct LiveRunState {
+    live_text: String,
+    live_reasoning: String,
+    active_tool_name: Option<String>,
+    active_tool_command: Option<String>,
+    active_tool_started_at: Option<String>,
+    recent_actions: Vec<(String, usize)>,
+    tool_count: usize,
+    status_title: Option<String>,
+    retry_note: Option<String>,
+}
+
+fn push_capped_tail(buf: &mut String, delta: &str, max_chars: usize) {
+    buf.push_str(delta);
+    let count = buf.chars().count();
+    if count > max_chars {
+        let drop_n = count - max_chars;
+        if let Some((idx, _)) = buf.char_indices().nth(drop_n) {
+            buf.drain(..idx);
+        }
+    }
+}
+
 struct ActiveRunControl {
     run_id: String,
+    origin_channel: ChannelKind,
+    active_channel: std::sync::Mutex<ChannelKind>,
+    started_at: String,
     phase: std::sync::Mutex<RunPhase>,
     pending_steer: std::sync::Mutex<Vec<PendingSteerItem>>,
+    live: std::sync::Mutex<LiveRunState>,
     hard_abort: Arc<AtomicBool>,
     redirect_signal: CancelSignal,
     tool_yield_signal: CancelSignal,
@@ -86,11 +118,15 @@ struct ActiveRunControl {
 }
 
 impl ActiveRunControl {
-    fn new(run_id: String, hard_abort: Arc<AtomicBool>) -> Self {
+    fn new(run_id: String, origin_channel: ChannelKind, hard_abort: Arc<AtomicBool>) -> Self {
         Self {
             run_id,
+            origin_channel,
+            active_channel: std::sync::Mutex::new(origin_channel),
+            started_at: Utc::now().to_rfc3339(),
             phase: std::sync::Mutex::new(RunPhase::Initializing),
             pending_steer: std::sync::Mutex::new(Vec::new()),
+            live: std::sync::Mutex::new(LiveRunState::default()),
             hard_abort,
             redirect_signal: CancelSignal::new(),
             tool_yield_signal: CancelSignal::new(),
@@ -104,6 +140,86 @@ impl ActiveRunControl {
 
     fn phase(&self) -> RunPhase {
         *self.phase.lock().unwrap()
+    }
+
+    fn set_active_channel(&self, channel: ChannelKind) {
+        *self.active_channel.lock().unwrap() = channel;
+    }
+
+    fn active_channel(&self) -> ChannelKind {
+        *self.active_channel.lock().unwrap()
+    }
+
+    fn append_reasoning(&self, delta: &str) {
+        let mut live = self.live.lock().unwrap();
+        push_capped_tail(&mut live.live_reasoning, delta, 16_000);
+    }
+
+    fn append_text(&self, delta: &str) {
+        let mut live = self.live.lock().unwrap();
+        push_capped_tail(&mut live.live_text, delta, 32_000);
+        live.status_title = None;
+        live.retry_note = None;
+    }
+
+    fn set_notice(&self, title: &str, note: String) {
+        let mut live = self.live.lock().unwrap();
+        live.status_title = Some(title.to_string());
+        live.retry_note = Some(note);
+    }
+
+    fn clear_step_buffers(&self) {
+        let mut live = self.live.lock().unwrap();
+        live.live_text.clear();
+        live.live_reasoning.clear();
+    }
+
+    fn set_tool_start(&self, name: &str, preview: &str) {
+        let cmd = extract_tool_command_preview(name, preview);
+        let mut live = self.live.lock().unwrap();
+        live.live_text.clear();
+        live.active_tool_name = Some(name.to_string());
+        live.active_tool_command = (!cmd.is_empty()).then_some(cmd);
+        live.active_tool_started_at = Some(Utc::now().to_rfc3339());
+        live.status_title = None;
+        live.retry_note = None;
+    }
+
+    fn record_tool_result(&self, name: &str, ok: bool) {
+        let short = short_tool_name(name);
+        let label = if ok {
+            format!("✓ {short}")
+        } else {
+            format!("✗ {short}")
+        };
+        let mut live = self.live.lock().unwrap();
+        live.tool_count += 1;
+        if let Some((_, c)) = live.recent_actions.iter_mut().find(|(k, _)| k == &label) {
+            *c += 1;
+        } else {
+            live.recent_actions.push((label, 1));
+        }
+        live.active_tool_name = None;
+        live.active_tool_command = None;
+        live.active_tool_started_at = None;
+    }
+
+    fn snapshot(&self) -> ActiveRunSnapshot {
+        let live = self.live.lock().unwrap();
+        ActiveRunSnapshot {
+            run_id: self.run_id.clone(),
+            started_at: self.started_at.clone(),
+            origin_channel: Some(self.origin_channel),
+            active_tool_name: live.active_tool_name.clone(),
+            active_tool_command: live.active_tool_command.clone(),
+            active_tool_started_at: live.active_tool_started_at.clone(),
+            live_text: live.live_text.clone(),
+            live_reasoning: live.live_reasoning.clone(),
+            recent_actions: live.recent_actions.clone(),
+            tool_count: live.tool_count,
+            status_title: live.status_title.clone(),
+            retry_note: live.retry_note.clone(),
+        }
     }
 
     fn enqueue_steer(&self, item: PendingSteerItem) {
@@ -121,19 +237,26 @@ impl ActiveRunControl {
 
 /// Ensures `active_runs` never leaks an entry even on early error returns.
 struct ActiveRunGuard {
-    active_runs: Arc<std::sync::Mutex<HashMap<String, Arc<ActiveRunControl>>>>,
+    app: Arc<DaemonApp>,
     session_id: String,
     run_id: String,
 }
 
 impl Drop for ActiveRunGuard {
     fn drop(&mut self) {
-        let mut map = self.active_runs.lock().unwrap();
-        if map
-            .get(&self.session_id)
-            .is_some_and(|c| c.run_id == self.run_id)
-        {
-            map.remove(&self.session_id);
+        let removed = {
+            let mut map = self.app.active_runs.lock().unwrap();
+            if map
+                .get(&self.session_id)
+                .is_some_and(|c| c.run_id == self.run_id)
+            {
+                map.remove(&self.session_id).is_some()
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.app.emit_active_runs();
         }
     }
 }
@@ -341,6 +464,68 @@ impl DaemonApp {
         let _ = self.events.send(event);
     }
 
+    pub fn active_run_snapshot(&self, session_id: &str) -> Option<ActiveRunSnapshot> {
+        let ctrl = self.active_runs.lock().unwrap().get(session_id).cloned();
+        ctrl.map(|c| c.snapshot())
+    }
+
+    pub fn is_run_active(&self, session_id: &str, run_id: &str) -> bool {
+        self.active_runs
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .is_some_and(|c| c.run_id == run_id)
+    }
+
+    pub fn list_active_runs(&self) -> Vec<ActiveRunInfo> {
+        let entries: Vec<(String, Arc<ActiveRunControl>)> = {
+            let map = self.active_runs.lock().unwrap();
+            map.iter()
+                .map(|(sid, ctrl)| (sid.clone(), Arc::clone(ctrl)))
+                .collect()
+        };
+        let mut out = Vec::with_capacity(entries.len());
+        for (sid, ctrl) in entries {
+            let sess = self.store.get_session(&sid).ok().flatten();
+            let title = sess
+                .as_ref()
+                .map(|s| s.title.clone())
+                .unwrap_or_else(|| sid.clone());
+            let steps = sess.map(|s| s.steps).unwrap_or_default();
+            let total_steps = steps.len();
+            let done_steps = steps
+                .iter()
+                .filter(|st| matches!(st.status, StepStatus::Done | StepStatus::Skipped))
+                .count();
+            let active_step_title = steps
+                .iter()
+                .find(|st| st.status == StepStatus::InProgress)
+                .or_else(|| steps.iter().find(|st| st.status == StepStatus::Pending))
+                .map(|st| st.title.clone());
+            let active_tool = ctrl.live.lock().unwrap().active_tool_name.clone();
+            out.push(ActiveRunInfo {
+                session_id: sid,
+                run_id: ctrl.run_id.clone(),
+                title,
+                origin_channel: ctrl.origin_channel,
+                active_channel: ctrl.active_channel(),
+                done_steps,
+                total_steps,
+                active_step_title,
+                active_tool,
+                started_at: ctrl.started_at.clone(),
+            });
+        }
+        out.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+        out
+    }
+
+    pub fn emit_active_runs(&self) {
+        self.emit(ServerEvent::ActiveRunsUpdated {
+            runs: self.list_active_runs(),
+        });
+    }
+
     pub fn ensure_session(&self, session_id: &str, cwd: Option<&str>) -> anyhow::Result<SessionSummary> {
         let fallback_cwd = cwd
             .map(str::to_string)
@@ -438,6 +623,162 @@ impl DaemonApp {
             .await
     }
 
+    /// Espera a que terminen las tareas en segundo plano de la sesion.
+    ///
+    /// Devuelve `true` si habia tareas y ya terminaron, en cuyo caso el turno
+    /// debe reabrirse para que el modelo lea sus salidas. Devuelve `false` si
+    /// no habia nada que esperar.
+    ///
+    /// Mientras espera no se gastan tokens: solo se sondea el estado de los
+    /// jobs y, cada `background_nudge_secs`, se emite un aviso de progreso para
+    /// que el usuario sepa que el agente sigue vivo. Es el equivalente al
+    /// `background_task_idle_nudge` de Antigravity: el turno no termina hasta
+    /// que el trabajo de fondo acaba, aunque tarde una hora.
+    async fn await_background_jobs(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        ctrl: &ActiveRunControl,
+        final_text: &mut String,
+    ) -> bool {
+        let mut tasks = self.list_background_tasks_for_session(session_id).await;
+        if !tasks.iter().any(|t| t.running) {
+            return false;
+        }
+
+        let max_wait = self.cfg.daemon.background_wait_max_secs;
+        let nudge_every = self.cfg.daemon.background_nudge_secs;
+        let started = std::time::Instant::now();
+        let mut last_nudge = std::time::Instant::now();
+
+        ctrl.set_phase(RunPhase::ExecutingTools);
+        ctrl.set_notice(
+            "Esperando tareas",
+            format!("{} tarea(s) en segundo plano", tasks.iter().filter(|t| t.running).count()),
+        );
+
+        loop {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+
+            // El usuario puede abortar o mandar un mensaje nuevo mientras se
+            // espera: en ambos casos se corta la espera sin bloquear el turno.
+            if ctrl.has_pending_steer() {
+                break;
+            }
+
+            tasks = self.list_background_tasks_for_session(session_id).await;
+            let running: Vec<&BackgroundTaskInfo> = tasks.iter().filter(|t| t.running).collect();
+            if running.is_empty() {
+                break;
+            }
+
+            if max_wait > 0 && started.elapsed().as_secs() >= max_wait {
+                self.emit(ServerEvent::Notice {
+                    session_id: session_id.to_string(),
+                    level: "warn".to_string(),
+                    message: format!(
+                        "Se agoto la espera de {max_wait}s con {} tarea(s) aun en curso; el turno continua sin sus resultados.",
+                        running.len()
+                    ),
+                });
+                return false;
+            }
+
+            if nudge_every > 0 && last_nudge.elapsed().as_secs() >= nudge_every {
+                last_nudge = std::time::Instant::now();
+                let elapsed = started.elapsed().as_secs();
+                let names: Vec<String> = running
+                    .iter()
+                    .take(3)
+                    .map(|t| {
+                        let cmd: String = t.command.chars().take(40).collect();
+                        cmd
+                    })
+                    .collect();
+                let msg = format!(
+                    "Esperando {} tarea(s) en segundo plano ({elapsed}s): {}",
+                    running.len(),
+                    names.join(", ")
+                );
+                ctrl.set_notice("Esperando tareas", msg.clone());
+                self.emit(ServerEvent::Notice {
+                    session_id: session_id.to_string(),
+                    level: "info".to_string(),
+                    message: msg,
+                });
+                self.emit(ServerEvent::BackgroundTaskUpdated {
+                    session_id: session_id.to_string(),
+                    tasks: tasks.clone(),
+                });
+            }
+        }
+
+        // Se recoge la salida de cada job terminado y se inyecta como contexto
+        // para que el modelo la procese en el siguiente paso.
+        let finished: Vec<&BackgroundTaskInfo> = tasks.iter().filter(|t| !t.running).collect();
+        if finished.is_empty() {
+            return false;
+        }
+
+        let mut report = String::from(
+            "[Tareas en segundo plano terminadas. Procesa estos resultados antes de responder.]\n",
+        );
+        let jobs = self.tool_registry().await.jobs().clone();
+        for t in finished.iter().take(8) {
+            let cmd: String = t.command.chars().take(120).collect();
+            report.push_str(&format!(
+                "\n- job `{}` (`{}`) exit={}\n",
+                t.id,
+                cmd,
+                t.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "?".into())
+            ));
+            // La salida se pide al JobManager: BackgroundTaskInfo no la lleva.
+            if let Ok(raw) = jobs.status(&t.id).await
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                && let Some(tail) = val.get("output_tail").and_then(|v| v.as_str())
+                && !tail.trim().is_empty()
+            {
+                report.push_str(tail);
+                report.push('\n');
+            }
+        }
+
+        // El texto final previo se conserva como mensaje intermedio para no
+        // perder lo que el agente ya habia dicho.
+        if !final_text.trim().is_empty() {
+            let route = self
+                .store
+                .get_session(session_id)
+                .ok()
+                .flatten()
+                .map(|s| s.route)
+                .unwrap_or(kaede_core::protocol::RouteTarget::All);
+            ctrl.clear_step_buffers();
+            self.emit(ServerEvent::StepMessage {
+                session_id: session_id.to_string(),
+                run_id: run_id.to_string(),
+                source_channel: ctrl.active_channel(),
+                route,
+                text: final_text.clone(),
+            });
+        }
+
+        let _ = self.store.append_message(
+            session_id,
+            "user",
+            &report,
+            "",
+            &[],
+            None,
+            None,
+            &[],
+            None,
+            ChannelKind::System,
+        );
+        final_text.clear();
+        true
+    }
+
     pub async fn kill_background_job(
         &self,
         session_id: &str,
@@ -494,19 +835,6 @@ impl DaemonApp {
         match command {
             ControlCommand::SwitchSession { session_id: target } => {
                 let s = self.ensure_session(&target, None)?;
-                let msgs = self.store.get_messages(&target, Some(80))?;
-                let running = self.is_session_running(&target).await;
-                let subagents = self.list_subagents_for_session(&target).await;
-                let background_tasks = self.list_background_tasks_for_session(&target).await;
-                let pending_question = self.get_pending_question(&target).await;
-                self.emit(ServerEvent::Snapshot {
-                    session: s.clone(),
-                    messages: msgs,
-                    running,
-                    subagents,
-                    background_tasks,
-                    pending_question,
-                });
                 Ok(format!("Switched to session '{}' (cwd={})", s.id, s.cwd))
             }
             ControlCommand::NewSession { session_id: new_id, cwd } => {
@@ -514,7 +842,7 @@ impl DaemonApp {
                     ChannelKind::Telegram => "tg",
                     ChannelKind::Discord => "dc",
                     ChannelKind::WhatsApp => "wa",
-                    ChannelKind::Cli => "cli",
+                    ChannelKind::Cli | ChannelKind::Tui => "cli",
                     _ => "s",
                 };
                 let fallback_cwd = cwd.unwrap_or_else(|| {
@@ -537,14 +865,6 @@ impl DaemonApp {
                     )?
                 };
                 self.emit(ServerEvent::SessionUpdated { session: s.clone() });
-                self.emit(ServerEvent::Snapshot {
-                    session: s.clone(),
-                    messages: Vec::new(),
-                    running: false,
-                    subagents: Vec::new(),
-                    background_tasks: Vec::new(),
-                    pending_question: None,
-                });
                 Ok(format!("Created session '{}' (cwd={})", s.id, s.cwd))
             }
             ControlCommand::Rewind { turns } => {
@@ -562,6 +882,8 @@ impl DaemonApp {
                     subagents,
                     background_tasks,
                     pending_question,
+                    active_run: self.active_run_snapshot(session_id),
+                    active_runs: self.list_active_runs(),
                 });
                 let tail = preview
                     .map(|p| format!(" (rolled back to \"{p}\")"))
@@ -948,6 +1270,7 @@ impl DaemonApp {
             } else {
                 format!("Recibido ({channel}): redirigiendo turno en curso...")
             };
+            ctrl.set_notice("Mensaje recibido", notice_msg.clone());
             self.emit(ServerEvent::Notice {
                 session_id: session_id.to_string(),
                 level: "info".to_string(),
@@ -1066,6 +1389,9 @@ impl DaemonApp {
         seen_tool_calls.clear();
         ctrl.redirect_signal.reset();
         ctrl.tool_yield_signal.reset();
+        ctrl.set_active_channel(steer_channel);
+        ctrl.clear_step_buffers();
+        ctrl.set_notice("Redirigiendo", clip_inline_preview(&combined_text, 100));
 
         self.emit(ServerEvent::TurnRedirected {
             session_id: session_id.to_string(),
@@ -1074,6 +1400,7 @@ impl DaemonApp {
             user_text: combined_text,
             timestamp: Utc::now().to_rfc3339(),
         });
+        self.emit_active_runs();
 
         Ok(steer_channel)
     }
@@ -1114,13 +1441,17 @@ impl DaemonApp {
         }
 
         let run_id = Uuid::new_v4().to_string()[..8].to_string();
-        let ctrl = Arc::new(ActiveRunControl::new(run_id.clone(), Arc::clone(&abort)));
+        let ctrl = Arc::new(ActiveRunControl::new(
+            run_id.clone(),
+            channel,
+            Arc::clone(&abort),
+        ));
         self.active_runs
             .lock()
             .unwrap()
             .insert(session_id.to_string(), Arc::clone(&ctrl));
         let _active_guard = ActiveRunGuard {
-            active_runs: Arc::clone(&self.active_runs),
+            app: Arc::clone(self),
             session_id: session_id.to_string(),
             run_id: run_id.clone(),
         };
@@ -1132,6 +1463,7 @@ impl DaemonApp {
             user_text: user_text.to_string(),
             timestamp: Utc::now().to_rfc3339(),
         });
+        self.emit_active_runs();
 
         let _ = self.store.repair_dangling_tool_calls(session_id);
         if self.store.tail_role(session_id).ok().flatten().as_deref() == Some("user") {
@@ -1189,7 +1521,7 @@ impl DaemonApp {
         let cwd_path = PathBuf::from(&session.cwd);
 
         let mut turn_usage = UsageMetrics::default();
-        let final_text: String;
+        let mut final_text: String;
         let mut collected_media: Vec<MediaDelivery> = Vec::new();
         let mut seen_tool_calls: HashSet<String> = HashSet::new();
         let mut used_tools = false;
@@ -1246,10 +1578,12 @@ impl DaemonApp {
             let events_tx = self.events.clone();
             let sid_clone = session_id.to_string();
             let rid_clone = run_id.clone();
+            let ctrl_fwd = Arc::clone(&ctrl);
             let forwarder = tokio::spawn(async move {
                 while let Some(ev) = obs_rx.recv().await {
                     match ev {
                         StreamObserver::Reasoning(delta) => {
+                            ctrl_fwd.append_reasoning(&delta);
                             let _ = events_tx.send(ServerEvent::ReasoningDelta {
                                 session_id: sid_clone.clone(),
                                 run_id: rid_clone.clone(),
@@ -1257,6 +1591,7 @@ impl DaemonApp {
                             });
                         }
                         StreamObserver::Text(delta) => {
+                            ctrl_fwd.append_text(&delta);
                             let _ = events_tx.send(ServerEvent::TextDelta {
                                 session_id: sid_clone.clone(),
                                 run_id: rid_clone.clone(),
@@ -1269,12 +1604,14 @@ impl DaemonApp {
                             wait_secs,
                             reason,
                         } => {
+                            let msg = format!(
+                                "Reintentando proveedor ({attempt}/{max_attempts}) en {wait_secs}s: {reason}"
+                            );
+                            ctrl_fwd.set_notice("Reconexión", msg.clone());
                             let _ = events_tx.send(ServerEvent::Notice {
                                 session_id: sid_clone.clone(),
                                 level: "warn".into(),
-                                message: format!(
-                                    "Reintentando proveedor ({attempt}/{max_attempts}) en {wait_secs}s: {reason}"
-                                ),
+                                message: msg,
                             });
                         }
                     }
@@ -1379,21 +1716,26 @@ impl DaemonApp {
 
             if completion.tool_calls.is_empty() {
                 // Atomically check leftover steer vs unregistering active run so zero race messages drop.
-                let leftover = {
+                let (leftover, removed_run) = {
                     let mut runs = self.active_runs.lock().unwrap();
                     let pending = ctrl.drain_steer();
                     if pending.is_empty() || abort.load(Ordering::SeqCst) {
-                        if runs
+                        let removed = if runs
                             .get(session_id)
                             .is_some_and(|c| c.run_id == ctrl.run_id)
                         {
-                            runs.remove(session_id);
-                        }
-                        Vec::new()
+                            runs.remove(session_id).is_some()
+                        } else {
+                            false
+                        };
+                        (Vec::new(), removed)
                     } else {
-                        pending
+                        (pending, false)
                     }
                 };
+                if removed_run {
+                    self.emit_active_runs();
+                }
                 if !leftover.is_empty() {
                     if !completion.content.trim().is_empty() {
                         let route = self
@@ -1401,6 +1743,7 @@ impl DaemonApp {
                             .get_session(session_id)?
                             .map(|s| s.route)
                             .unwrap_or_else(|| session.route.clone());
+                        ctrl.clear_step_buffers();
                         self.emit(ServerEvent::StepMessage {
                             session_id: session_id.to_string(),
                             run_id: run_id.clone(),
@@ -1421,7 +1764,26 @@ impl DaemonApp {
                         .await?;
                     continue;
                 }
-                final_text = completion.content;
+                final_text = if completion.content.trim().is_empty() {
+                    describe_empty_completion(&completion, step)
+                } else {
+                    completion.content
+                };
+                // Antes de cerrar el turno, esperar a las tareas en segundo
+                // plano. Si no, el agente responde y el resultado del job
+                // llega cuando ya nadie lo lee (el sintoma que reporto el
+                // usuario). Patron equivalente al background_task_idle_nudge
+                // de Antigravity.
+                if self.cfg.daemon.wait_for_background_jobs {
+                    let waited = self
+                        .await_background_jobs(session_id, &run_id, &ctrl, &mut final_text)
+                        .await;
+                    if waited {
+                        // Hubo tareas: se reabre el turno para que el modelo
+                        // procese sus salidas con contexto fresco.
+                        continue;
+                    }
+                }
                 break;
             }
 
@@ -1431,6 +1793,7 @@ impl DaemonApp {
                     .get_session(session_id)?
                     .map(|s| s.route)
                     .unwrap_or_else(|| session.route.clone());
+                ctrl.clear_step_buffers();
                 self.emit(ServerEvent::StepMessage {
                     session_id: session_id.to_string(),
                     run_id: run_id.clone(),
@@ -1475,6 +1838,7 @@ impl DaemonApp {
                 }
                 let max_prev = if tc.name == "bash" { 320 } else { 200 };
                 let preview: String = tc.arguments.chars().take(max_prev).collect();
+                ctrl.set_tool_start(&tc.name, &preview);
                 self.emit(ServerEvent::ToolStart {
                     session_id: session_id.to_string(),
                     run_id: run_id.clone(),
@@ -1482,6 +1846,7 @@ impl DaemonApp {
                     name: tc.name.clone(),
                     preview,
                 });
+                self.emit_active_runs();
 
                 let sig = format!("{}:{}", tc.name, tc.arguments);
                 let skip_dedup = matches!(
@@ -1531,6 +1896,7 @@ impl DaemonApp {
 
                 collected_media.extend(out.media.clone());
                 let res_preview: String = out.text.chars().take(160).collect();
+                ctrl.record_tool_result(&tc.name, out.ok);
                 self.emit(ServerEvent::ToolResult {
                     session_id: session_id.to_string(),
                     run_id: run_id.clone(),
@@ -1541,6 +1907,7 @@ impl DaemonApp {
                     bytes: out.text.len(),
                     diff: out.diff.clone(),
                 });
+                self.emit_active_runs();
 
                 self.store.append_message(
                     session_id,
@@ -1778,7 +2145,6 @@ impl DaemonApp {
         history: &[StoredMessage],
         max_inline_images: usize,
     ) -> Vec<ChatMessage> {
-        let last_user_idx = history.iter().rposition(|m| m.role == "user").unwrap_or(0);
         let inline_threshold_idx = if max_inline_images == 0 {
             usize::MAX
         } else {
@@ -1869,11 +2235,10 @@ impl DaemonApp {
             out.push(ChatMessage {
                 role: msg.role.clone(),
                 content,
-                reasoning_content: if idx > last_user_idx && !msg.reasoning.is_empty() {
-                    Some(msg.reasoning.clone())
-                } else {
-                    None
-                },
+                // El chain-of-thought NO se reenvia al proveedor: infla el payload
+                // (41k tokens de reasoning en un solo turno) y realimenta bucles
+                // degenerados. Solo se persiste localmente para depuracion.
+                reasoning_content: None,
                 tool_calls: api_tool_calls,
                 tool_call_id: msg.tool_call_id.as_deref().map(collapse_repeated_call_id),
                 name: msg.tool_name.clone(),
@@ -2376,6 +2741,7 @@ impl AgentCallbacks for DaemonApp {
         if let Some(updated) = self.store.get_session(session_id)? {
             self.emit(ServerEvent::SessionUpdated { session: updated });
         }
+        self.emit_active_runs();
         let done = steps
             .iter()
             .filter(|s| matches!(s.status, kaede_core::protocol::StepStatus::Done))
@@ -2711,6 +3077,7 @@ impl AgentCallbacks for DaemonApp {
         if let Some(updated) = self.store.get_session(session_id)? {
             self.emit(ServerEvent::SessionUpdated { session: updated });
         }
+        self.emit_active_runs();
         Ok(format!("Session renamed to '{clean}'"))
     }
 
@@ -2896,6 +3263,51 @@ fn ensure_matching_tool_responses(msgs: Vec<ChatMessage>) -> Vec<ChatMessage> {
 }
 
 /// Collapses repeated tool call IDs caused by legacy SSE delta concatenation bug.
+/// Explica por que un turno acabo sin texto visible, en vez de devolver una
+/// cadena vacia que el canal traduce a "no se genero ninguna respuesta".
+///
+/// El caso tipico es un modelo que se queda razonando en bucle hasta agotar
+/// `max_tokens`: `content` vacio, `reasoning` enorme y `finish_reason` de
+/// longitud. Sin este diagnostico el usuario solo ve un mensaje generico y no
+/// hay forma de saber que paso.
+fn describe_empty_completion(completion: &kaede_llm::CompletionResult, step: usize) -> String {
+    let reasoning_chars = completion.reasoning.chars().count();
+    let finish = completion.finish_reason.trim();
+    let mut lines = vec!["El turno terminó sin respuesta visible.".to_string()];
+    lines.push(format!(
+        "Paso {step} · finish_reason: {} · razonamiento: {} caracteres · tokens de salida: {}",
+        if finish.is_empty() { "(vacío)" } else { finish },
+        reasoning_chars,
+        completion.usage.output_tokens
+    ));
+    if finish == "degenerate_reasoning" {
+        lines.push(
+            "Causa: el modelo entró en un bucle de razonamiento (repite las mismas frases) y agotó el presupuesto de salida sin emitir texto ni llamar herramientas. El turno se cortó automáticamente."
+                .to_string(),
+        );
+        lines.push(
+            "Sugerencia: reformula el pedido en pasos más pequeños, o pide explícitamente que empiece a escribir el archivo en vez de planificarlo."
+                .to_string(),
+        );
+    } else if finish == "length" {
+        lines.push(
+            "Causa: se agotó max_tokens antes de producir contenido. Sube max_tokens o divide la tarea."
+                .to_string(),
+        );
+    } else if reasoning_chars > 2_000 {
+        lines.push(
+            "Causa probable: el razonamiento consumió el presupuesto de salida. Reduce el alcance del pedido."
+                .to_string(),
+        );
+    } else {
+        lines.push(
+            "Causa: el proveedor devolvió una respuesta vacía. Reintenta o cambia de modelo."
+                .to_string(),
+        );
+    }
+    lines.join("\n")
+}
+
 fn collapse_repeated_call_id(id: &str) -> String {
     if id.len() <= 64 || !id.is_ascii() {
         return id.to_string();
@@ -3111,6 +3523,32 @@ mod tests {
     }
 
     #[test]
+    fn empty_completion_reports_real_cause_instead_of_blank() {
+        let res = kaede_llm::CompletionResult {
+            finish_reason: "degenerate_reasoning".to_string(),
+            reasoning: "x".repeat(28_000),
+            usage: kaede_core::protocol::UsageMetrics {
+                output_tokens: 66_642,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let msg = describe_empty_completion(&res, 7);
+        assert!(msg.contains("bucle de razonamiento"));
+        assert!(msg.contains("66642"));
+        assert!(msg.contains("Paso 7"));
+
+        let len = kaede_llm::CompletionResult {
+            finish_reason: "length".to_string(),
+            ..Default::default()
+        };
+        assert!(describe_empty_completion(&len, 1).contains("max_tokens"));
+
+        let blank = kaede_llm::CompletionResult::default();
+        assert!(describe_empty_completion(&blank, 1).contains("respuesta vacía"));
+    }
+
+    #[test]
     fn collapse_repeated_call_id_shrinks_legacy_bloat() {
         let unit = "call_00_DG0rBGmd3kDyaXJK8TGE4433";
         let bloated = unit.repeat(180);
@@ -3296,6 +3734,9 @@ mod tests {
         cfg.provider.model = "mock-model".to_string();
         cfg.channels.telegram.enabled = false;
         cfg.channels.whatsapp.enabled = false;
+        // Este test verifica el yield de un bash en foreground; la espera de
+        // jobs en segundo plano bloquearia el turno y no es lo que se prueba.
+        cfg.daemon.wait_for_background_jobs = false;
 
         let paths = test_paths(&root);
 
@@ -3466,5 +3907,121 @@ mod tests {
             assert!(!is_safe_auto_index_repo(&home));
         }
         assert!(is_safe_auto_index_repo(Path::new(env!("CARGO_MANIFEST_DIR"))));
+    }
+
+    #[tokio::test]
+    async fn strict_channel_isolation_ignores_home_fallbacks_and_resolves_only_bound_peers() {
+        let root = std::env::temp_dir().join(format!("kaede-iso-{}", Uuid::new_v4()));
+        let mut cfg = AgentConfig::default();
+        cfg.memory.enabled = false;
+        cfg.channels.telegram.home_chat_id = Some(1491147811);
+        cfg.channels.discord.home_channel_id = "dc-home".to_string();
+        cfg.channels.whatsapp.home_jid = "51999@s.whatsapp.net".to_string();
+
+        let app = DaemonApp::initialize(cfg, test_paths(&root)).await.unwrap();
+        let _ = app.store.set_kv("discord_home_channel", "dc-home");
+        app.store
+            .ensure_session("cli-s1", "CLI Task", &root.display().to_string(), "m")
+            .unwrap();
+        app.store
+            .ensure_session("tg-s1", "TG Task", &root.display().to_string(), "m")
+            .unwrap();
+        app.store
+            .set_channel_binding(ChannelKind::Telegram, "1491147811", "tg-s1", true)
+            .unwrap();
+
+        assert!(crate::channels::resolve_bound_peers(&app, ChannelKind::Telegram, "cli-s1").is_empty());
+        assert!(crate::channels::resolve_bound_peers(&app, ChannelKind::Discord, "cli-s1").is_empty());
+        assert!(crate::channels::resolve_bound_peers(&app, ChannelKind::WhatsApp, "cli-s1").is_empty());
+
+        assert_eq!(
+            crate::channels::resolve_bound_peers(&app, ChannelKind::Telegram, "tg-s1"),
+            vec!["1491147811".to_string()]
+        );
+        assert!(crate::channels::resolve_bound_peers(&app, ChannelKind::Discord, "tg-s1").is_empty());
+
+        // Simulate explicit /resume cli-s1 on Telegram
+        assert_eq!(
+            crate::channels::resolve_session_target_arg(&app, "cli-s1").unwrap(),
+            "cli-s1"
+        );
+        assert!(crate::channels::resolve_session_target_arg(&app, "no-existe").is_err());
+        assert!(app.store.get_session("no-existe").unwrap().is_none());
+
+        app.store
+            .set_channel_binding(ChannelKind::Telegram, "1491147811", "cli-s1", true)
+            .unwrap();
+        assert_eq!(
+            crate::channels::resolve_bound_peers(&app, ChannelKind::Telegram, "cli-s1"),
+            vec!["1491147811".to_string()]
+        );
+        assert!(crate::channels::resolve_bound_peers(&app, ChannelKind::Telegram, "tg-s1").is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn switch_session_is_non_interrupting_and_does_not_broadcast_global_snapshot() {
+        let root = std::env::temp_dir().join(format!("kaede-live-resume-{}", Uuid::new_v4()));
+        let mut cfg = AgentConfig::default();
+        cfg.memory.enabled = false;
+        let app = DaemonApp::initialize(cfg, test_paths(&root)).await.unwrap();
+        app.store
+            .ensure_session("cli-live", "CLI Live", &root.display().to_string(), "m")
+            .unwrap();
+        app.store
+            .ensure_session("tg-other", "TG Other", &root.display().to_string(), "m")
+            .unwrap();
+
+        let ctrl = Arc::new(ActiveRunControl::new(
+            "run-live-1".to_string(),
+            ChannelKind::Tui,
+            Arc::new(AtomicBool::new(false)),
+        ));
+        *ctrl.live.lock().unwrap() = LiveRunState {
+            active_tool_name: Some("bash".to_string()),
+            active_tool_command: Some("cargo test".to_string()),
+            active_tool_started_at: Some(chrono::Utc::now().to_rfc3339()),
+            live_text: "50% complete".to_string(),
+            live_reasoning: String::new(),
+            recent_actions: vec![("✓ read".to_string(), 2)],
+            tool_count: 2,
+            status_title: None,
+            retry_note: None,
+        };
+        app.active_runs
+            .lock()
+            .unwrap()
+            .insert("cli-live".to_string(), ctrl);
+
+        let mut ev_rx = app.events.subscribe();
+        let _ = app
+            .handle_command(
+                "tg-other",
+                ControlCommand::SwitchSession {
+                    session_id: "cli-live".to_string(),
+                },
+                ChannelKind::Telegram,
+            )
+            .await
+            .unwrap();
+
+        while let Ok(ev) = ev_rx.try_recv() {
+            assert!(
+                !matches!(ev, ServerEvent::Snapshot { .. }),
+                "SwitchSession must never broadcast global Snapshot"
+            );
+        }
+
+        let snap = app.active_run_snapshot("cli-live").unwrap();
+        assert_eq!(snap.run_id, "run-live-1");
+        assert_eq!(snap.live_text, "50% complete");
+        assert_eq!(snap.tool_count, 2);
+        assert!(app.is_run_active("cli-live", "run-live-1"));
+
+        let runs = app.list_active_runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].session_id, "cli-live");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

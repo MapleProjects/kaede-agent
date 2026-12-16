@@ -7,7 +7,7 @@ use crate::entities::{
 use crate::ids::{content_hash, point_id_for};
 use crate::types::{
     BackendFilter, BackendPoint, DeleteHit, DeleteRequest, MemoryKind, MemoryStats, RecallHit,
-    RecallRequest, UpdateRequest, WriteRequest, WriteResult,
+    RecallRequest, UpdateRequest, WriteCandidate, WriteRequest, WriteResult,
 };
 use anyhow::bail;
 use chrono::Utc;
@@ -33,8 +33,28 @@ const EXACT_BONUS: f32 = 0.08;
 const ENTITY_SLOT_MIN_BASE: f32 = 0.33;
 const SWAP_GAP: f32 = 0.12;
 const SWAP_TIE: f32 = 0.01;
+/// Score required to *retire* an existing memory automatically. Destructive,
+/// so it stays high.
 const SUPERSEDE_THRESHOLD: f32 = 0.92;
+/// Score required to merely *report* a related memory back to the caller.
+/// Non-destructive, so it can be lower: the caller decides what to do.
+const CANDIDATE_THRESHOLD: f32 = 0.85;
 const COMPACT_THRESHOLD: f32 = 0.88;
+/// Kinds eligible for automatic supersede on write. `procedure` is deliberately
+/// excluded: procedures are complements, several can legitimately coexist.
+const SUPERSEDE_KINDS: [&str; 3] = ["fact", "problem", "decision"];
+/// Entity-set overlap (Jaccard) required to consider two memories the same
+/// subject. Exact equality was too strict: memories about the same thing often
+/// carry slightly different entity lists, so they never got compared at all.
+const SUPERSEDE_ENTITY_JACCARD: f32 = 0.60;
+/// Title-token overlap (Jaccard) required by the offline compactor. Tuned
+/// against a hand-labelled sample: 0.70 keeps precision at 100%.
+const COMPACT_TITLE_JACCARD: f32 = 0.70;
+/// Titles shorter than this are too generic ("Maple Sound Control") to prove
+/// two memories are the same subject, so they are never auto-merged.
+const COMPACT_MIN_TITLE_TOKENS: usize = 5;
+/// How many near-duplicates to report back on write.
+const CANDIDATE_LIMIT: usize = 3;
 const PREFLIGHT_SCORE_NO_ENTITY: f32 = 0.40;
 const PREFLIGHT_SCORE_ENTITY: f32 = 0.37;
 const PREFLIGHT_BASE_ENTITY: f32 = 0.33;
@@ -50,6 +70,150 @@ static EXACT_PATH_OR_FILE: LazyLock<Regex> = LazyLock::new(|| {
     ))
     .unwrap()
 });
+
+// --- Guards used by the offline compactor -----------------------------------
+// Each guard answers "are these two memories really the same subject, or just
+// lexically similar?". Without them the compactor merged distinct releases,
+// distinct ports and distinct hardware revisions.
+
+/// Semantic versions like `2.66`, `v1.0.11`, `1.20.1`.
+static GUARD_VERSION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bv?\d+\.\d+(?:\.\d+)*\b").unwrap());
+/// `port 8080`
+static GUARD_PORT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\bport\s+(\d{2,5})\b").unwrap());
+/// `07/12/2026`
+static GUARD_DATE_SLASH: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b\d{1,2}/\d{1,2}/\d{2,4}\b").unwrap());
+/// `2026-11-03`
+static GUARD_DATE_ISO: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b\d{4}-\d{2}-\d{2}\b").unwrap());
+/// `129.213.203.181`
+static GUARD_IP: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b").unwrap());
+/// Git commit shas.
+static GUARD_SHA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b[0-9a-f]{7,40}\b").unwrap());
+/// `Relation: A --[rel]--> B`
+static GUARD_RELATION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)Relation:\s*(\S+)\s*--\[([^\]]*)\]-->\s*(\S+)").unwrap()
+});
+/// Explicit undo language.
+static GUARD_REVERT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(revert|reversi[oó]n|deshaciendo|deshacer|rollback)\w*").unwrap()
+});
+/// Explicit apply language.
+static GUARD_APPLY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(activad|habilitad|instalad|configurad|migrad|migraci[oó]n|subid|aumentad)\w*",
+    )
+    .unwrap()
+});
+
+/// The subject of a memory: its summary up to the first strong separator, but
+/// only when that prefix is long enough to be meaningful. A short prefix like
+/// `FIX APLICADO` is a label, not a subject, so the whole line is used instead.
+fn memory_title(summary: &str, text: &str) -> String {
+    let raw = if summary.trim().is_empty() {
+        text
+    } else {
+        summary
+    };
+    let flat = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    for sep in [":", " - ", " — "] {
+        if let Some(i) = flat.find(sep)
+            && i > 10
+            && i < 160
+        {
+            let head = &flat[..i];
+            if head.split_whitespace().count() >= 4 {
+                return head.trim().to_string();
+            }
+        }
+    }
+    flat.chars().take(160).collect::<String>().trim().to_string()
+}
+
+fn title_tokens(title: &str) -> HashSet<String> {
+    title
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_lowercase())
+        .collect()
+}
+
+fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f32 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.intersection(b).count() as f32;
+    let union = a.union(b).count() as f32;
+    inter / union
+}
+
+/// Numbers that identify the *subject* of a memory (version, port, date, IP).
+/// Two memories whose subjects carry different values are different instances,
+/// not duplicates: `Release v2.0.2` vs `Release v2.0.1`.
+fn subject_numbers(title: &str) -> [HashSet<String>; 4] {
+    let grab = |re: &Regex| -> HashSet<String> {
+        re.find_iter(title).map(|m| m.as_str().to_string()).collect()
+    };
+    let mut dates = grab(&GUARD_DATE_SLASH);
+    dates.extend(grab(&GUARD_DATE_ISO));
+    [grab(&GUARD_VERSION), grab(&GUARD_PORT), dates, grab(&GUARD_IP)]
+}
+
+/// Whether `a` is the more current of the two memories.
+///
+/// `created_at` is the fallback, but it is not trustworthy on its own: bulk
+/// imports stamp many rows with the same timestamp, and the row order then
+/// decides arbitrarily. Equal timestamps fall back to body length, so the more
+/// complete record is the one that survives.
+fn a_is_newer(order: MergeOrder, ci: &str, cj: &str, len_i: usize, len_j: usize) -> bool {
+    match order {
+        MergeOrder::ANewer => true,
+        MergeOrder::BNewer => false,
+        MergeOrder::ByTimestamp => {
+            if ci == cj {
+                len_i >= len_j
+            } else {
+                ci > cj
+            }
+        }
+    }
+}
+
+/// Commit-like tokens in `text`. `GUARD_SHA` alone also matches long runs of
+/// digits, which are usually phone numbers or IDs, so require at least one
+/// letter a-f: a real abbreviated commit almost always has one.
+fn commit_shas(text: &str) -> HashSet<String> {
+    GUARD_SHA
+        .find_iter(text)
+        .map(|m| m.as_str())
+        .filter(|s| s.bytes().any(|b| b.is_ascii_alphabetic()))
+        .map(str::to_string)
+        .collect()
+}
+
+fn relation_of(text: &str) -> Option<(String, String, String)> {
+    GUARD_RELATION.captures(text).map(|c| {
+        (
+            c[1].to_lowercase(),
+            c[2].to_lowercase(),
+            c[3].to_lowercase(),
+        )
+    })
+}
+
+/// Which of two memories describes the more current state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MergeOrder {
+    /// `a` describes the newer state.
+    ANewer,
+    /// `b` describes the newer state.
+    BNewer,
+    /// No semantic signal; fall back to `created_at`.
+    ByTimestamp,
+}
 
 fn identifier_terms(query: &str) -> Vec<String> {
     let mut terms = Vec::new();
@@ -476,6 +640,7 @@ impl KaedeMemory {
                 duplicate: true,
                 superseded: None,
                 entities: Vec::new(),
+                candidates: Vec::new(),
             });
         }
 
@@ -532,11 +697,21 @@ impl KaedeMemory {
             .embed_one(&embed_input, EmbedKind::Document)
             .await?;
 
+        // Look for memories that already cover this ground. They are always
+        // reported back so the caller can see what it is about to shadow; they
+        // are only auto-superseded for kinds where a newer statement genuinely
+        // replaces the older one.
+        let mut candidates = self
+            .find_candidates(&vector, &kind, &entities, &scope, req.project.as_deref())
+            .await?;
+
         let mut supersedes_id = req.supersedes_id.clone();
-        if kind == "fact" && supersedes_id.is_none() && !entities.is_empty() {
-            supersedes_id = self
-                .find_similar_fact(&vector, &entities, &scope, req.project.as_deref())
-                .await?;
+        if supersedes_id.is_none() && SUPERSEDE_KINDS.contains(&kind.as_str()) {
+            // Only retire on a strong match; weaker ones are reported instead.
+            supersedes_id = candidates
+                .first()
+                .filter(|c| c.score >= SUPERSEDE_THRESHOLD)
+                .map(|c| c.id.clone());
         }
 
         self.backend
@@ -545,6 +720,11 @@ impl KaedeMemory {
 
         if let Some(ref old_id) = supersedes_id {
             let _ = self.supersede(old_id, &point_id).await;
+            for c in candidates.iter_mut() {
+                if &c.id == old_id {
+                    c.superseded = true;
+                }
+            }
         }
         for spec in &req.links {
             if let Some((rel, to_id)) = spec.split_once(':') {
@@ -565,6 +745,7 @@ impl KaedeMemory {
             duplicate: false,
             superseded: supersedes_id,
             entities,
+            candidates,
         })
     }
 
@@ -748,11 +929,143 @@ impl KaedeMemory {
         Ok(hits)
     }
 
-    /// Offline maintenance: supersede duplicate active facts/problems (>= 0.88) sharing entity and scope.
-    pub async fn compact_offline(&self, dry_run: bool) -> anyhow::Result<Vec<(String, String, f32)>> {
+    /// Text used for guard checks: summary first, then the body.
+    fn payload_text(p: &BackendPoint) -> String {
+        let summary = p
+            .payload
+            .get("summary")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let text = p
+            .payload
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        format!("{summary}\n{text}")
+    }
+
+    /// Decide whether two memories are the same subject and the older one
+    /// should be superseded by the newer. Returns the reason and the direction
+    /// when they should be merged, `None` when they are distinct (or
+    /// complementary) and must be left alone.
+    ///
+    /// Lexical similarity alone is not evidence: two valid memories about the
+    /// same project score just as high as a genuine duplicate. Every guard here
+    /// exists because it caught a real false positive.
+    fn compact_verdict(
+        a: &BackendPoint,
+        b: &BackendPoint,
+        sim: f32,
+        ea: &HashSet<String>,
+        eb: &HashSet<String>,
+    ) -> Option<(&'static str, MergeOrder)> {
+        let ta = Self::payload_text(a);
+        let tb = Self::payload_text(b);
+
+        // A relation and its inverse describe the same edge from both ends.
+        if let (Some(ra), Some(rb)) = (relation_of(&ta), relation_of(&tb)) {
+            if ra.0 == rb.2 && ra.2 == rb.0 {
+                return None;
+            }
+            // Same predicate and target, subject differs only by a typo.
+            if ra.1 == rb.1 && ra.2 == rb.2 && ra.0 != rb.0 {
+                return Some(("relation_typo", MergeOrder::ByTimestamp));
+            }
+        }
+
+        let title_a = memory_title(
+            a.payload.get("summary").and_then(|v| v.as_str()).unwrap_or_default(),
+            a.payload.get("text").and_then(|v| v.as_str()).unwrap_or_default(),
+        );
+        let title_b = memory_title(
+            b.payload.get("summary").and_then(|v| v.as_str()).unwrap_or_default(),
+            b.payload.get("text").and_then(|v| v.as_str()).unwrap_or_default(),
+        );
+
+        let ja = title_tokens(&title_a);
+        let jb = title_tokens(&title_b);
+        let j = jaccard(&ja, &jb);
+        let eov = jaccard(ea, eb);
+
+        // One memory undoes what the other applied: the newer one wins. This is
+        // checked before the subject-number guard because a revert always
+        // carries a different date than the change it undoes, and that
+        // difference is the signal, not a reason to keep both.
+        // Direction comes from the content, never from `created_at`: bulk
+        // imports stamp rows in arbitrary order, so the timestamp can point at
+        // the stale memory. The one that undoes the other is the newer one.
+        let a_undoes = GUARD_REVERT.is_match(&ta) && GUARD_APPLY.is_match(&tb);
+        let b_undoes = GUARD_REVERT.is_match(&tb) && GUARD_APPLY.is_match(&ta);
+        if a_undoes || b_undoes {
+            if j >= 0.40 || eov >= 0.60 {
+                let order = if a_undoes {
+                    MergeOrder::ANewer
+                } else {
+                    MergeOrder::BNewer
+                };
+                return Some(("contradiction", order));
+            }
+        }
+
+        // Different version / port / date / IP in the subject means different
+        // instances: `Release v2.0.2` and `Release v2.0.1` are both valid.
+        let na = subject_numbers(&title_a);
+        let nb = subject_numbers(&title_b);
+        for (x, y) in na.iter().zip(nb.iter()) {
+            if !x.is_empty() && !y.is_empty() && x != y {
+                return None;
+            }
+        }
+
+        // Diverging version sets in the body mean different releases of the
+        // same project, not a restatement of one.
+        if j >= 0.55 {
+            let va: HashSet<String> = GUARD_VERSION
+                .find_iter(&ta)
+                .map(|m| m.as_str().to_string())
+                .collect();
+            let vb: HashSet<String> = GUARD_VERSION
+                .find_iter(&tb)
+                .map(|m| m.as_str().to_string())
+                .collect();
+            if !va.is_empty() && !vb.is_empty() && !va.is_subset(&vb) && !vb.is_subset(&va) {
+                return None;
+            }
+        }
+
+        // Different commits are different changes to the same project.
+        let sa = commit_shas(&ta);
+        let sb = commit_shas(&tb);
+        if !sa.is_empty() && !sb.is_empty() && sa.is_disjoint(&sb) {
+            return None;
+        }
+
+        // A short title ("Maple Sound Control") cannot prove two memories share
+        // a subject, so those always go to manual review.
+        if ja.len() < COMPACT_MIN_TITLE_TOKENS || jb.len() < COMPACT_MIN_TITLE_TOKENS {
+            return None;
+        }
+        if sim >= 0.95 && j >= 0.75 {
+            return Some(("near_identical", MergeOrder::ByTimestamp));
+        }
+        if sim >= COMPACT_THRESHOLD && j >= COMPACT_TITLE_JACCARD {
+            return Some(("same_subject", MergeOrder::ByTimestamp));
+        }
+        None
+    }
+
+    /// Offline maintenance: supersede duplicate active memories that share a
+    /// subject and scope. Returns `(older_id, newer_id, similarity, reason)`.
+    ///
+    /// Conservative by design: it only merges pairs that clear every guard in
+    /// `compact_verdict`. Anything ambiguous is left for manual review.
+    pub async fn compact_offline(
+        &self,
+        dry_run: bool,
+    ) -> anyhow::Result<Vec<(String, String, f32, String)>> {
         self.ensure_ready().await?;
         let filter = BackendFilter {
-            kinds: vec!["fact".into(), "problem".into()],
+            kinds: vec!["fact".into(), "problem".into(), "decision".into()],
             status: Some("active".into()),
             must_not_superseded: true,
             must_not_deprecated: true,
@@ -772,6 +1085,12 @@ impl KaedeMemory {
             offset = next;
         }
 
+        // Precompute entity sets once; the pair loop is O(n^2).
+        let entity_sets: Vec<HashSet<String>> = all
+            .iter()
+            .map(|p| Self::entity_set(&p.payload))
+            .collect();
+
         let mut merged = Vec::new();
         let mut already_superseded = HashSet::new();
         for i in 0..all.len() {
@@ -784,10 +1103,6 @@ impl KaedeMemory {
                 .get("scope")
                 .and_then(|v| v.as_str())
                 .unwrap_or("global");
-            let ei = Self::entity_set(&all[i].payload);
-            if ei.is_empty() {
-                continue;
-            }
 
             for j in (i + 1)..all.len() {
                 if already_superseded.contains(&all[j].id) {
@@ -802,31 +1117,52 @@ impl KaedeMemory {
                 if si != sj {
                     continue;
                 }
-                if ei != Self::entity_set(&all[j].payload) {
+                let sim = Self::cosine(vi, vj);
+                // Gate at the reporting threshold, not the merge threshold: the
+                // contradiction guard carries its own evidence (explicit undo
+                // language plus entity overlap) and legitimately fires a little
+                // below the plain-duplicate cutoff. The duplicate branches
+                // inside `compact_verdict` still require COMPACT_THRESHOLD.
+                if sim < CANDIDATE_THRESHOLD {
                     continue;
                 }
-                let sim = Self::cosine(vi, vj);
-                if sim >= COMPACT_THRESHOLD {
-                    let ci = all[i]
-                        .payload
-                        .get("created_at")
+                let Some((reason, order)) =
+                    Self::compact_verdict(&all[i], &all[j], sim, &entity_sets[i], &entity_sets[j])
+                else {
+                    continue;
+                };
+                let ci = all[i]
+                    .payload
+                    .get("created_at")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let cj = all[j]
+                    .payload
+                    .get("created_at")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let body_len = |p: &BackendPoint| {
+                    p.payload
+                        .get("text")
                         .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let cj = all[j]
-                        .payload
-                        .get("created_at")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let (older, newer) = if ci <= cj {
-                        (&all[i].id, &all[j].id)
-                    } else {
-                        (&all[j].id, &all[i].id)
-                    };
-                    already_superseded.insert(older.clone());
-                    merged.push((older.clone(), newer.clone(), sim));
-                    if !dry_run {
-                        let _ = self.supersede(older, newer).await;
-                    }
+                        .map(str::len)
+                        .unwrap_or(0)
+                };
+                let (older, newer) = if a_is_newer(
+                    order,
+                    ci,
+                    cj,
+                    body_len(&all[i]),
+                    body_len(&all[j]),
+                ) {
+                    (&all[j].id, &all[i].id)
+                } else {
+                    (&all[i].id, &all[j].id)
+                };
+                already_superseded.insert(older.clone());
+                merged.push((older.clone(), newer.clone(), sim, reason.to_string()));
+                if !dry_run {
+                    let _ = self.supersede(older, newer).await;
                 }
             }
         }
@@ -872,15 +1208,23 @@ impl KaedeMemory {
         Ok(points.into_iter().next().map(|p| p.id))
     }
 
-    async fn find_similar_fact(
+    /// Near-duplicates of a memory about to be written, best first.
+    ///
+    /// Searches within the same kind and scope. A candidate qualifies when its
+    /// cosine score clears `SUPERSEDE_THRESHOLD` and its entity set overlaps
+    /// the new memory's by at least `SUPERSEDE_ENTITY_JACCARD`. Exact entity
+    /// equality used to be required, which meant memories about the same thing
+    /// with slightly different entity lists were never compared at all.
+    async fn find_candidates(
         &self,
         vector: &[f32],
+        kind: &str,
         entities: &[String],
         scope: &str,
         project: Option<&str>,
-    ) -> anyhow::Result<Option<String>> {
+    ) -> anyhow::Result<Vec<WriteCandidate>> {
         let filter = BackendFilter {
-            kinds: vec!["fact".to_string()],
+            kinds: vec![kind.to_string()],
             scope: Some(scope.to_string()),
             project: project.map(str::to_string),
             project_is_empty: project.is_none(),
@@ -889,22 +1233,47 @@ impl KaedeMemory {
             must_not_deprecated: true,
             ..Default::default()
         };
-        let wanted: HashSet<&str> = entities.iter().map(String::as_str).collect();
+        let wanted: HashSet<String> = entities.iter().map(|e| normalize_entity(e)).collect();
+        let mut out = Vec::new();
         for p in self
             .backend
-            .query_points(&self.cfg.collection, vector, Some(&filter), 3, None)
+            .query_points(&self.cfg.collection, vector, Some(&filter), CANDIDATE_LIMIT, None)
             .await?
         {
-            if p.score < SUPERSEDE_THRESHOLD {
+            if p.score < CANDIDATE_THRESHOLD {
                 continue;
             }
             let prev = Self::entity_set(&p.payload);
-            let prev_refs: HashSet<&str> = prev.iter().map(String::as_str).collect();
-            if prev_refs == wanted {
-                return Ok(Some(p.id));
+            // With no entities on either side there is nothing to corroborate
+            // the match, so a bare cosine score is not enough to act on.
+            if wanted.is_empty() || prev.is_empty() {
+                continue;
             }
+            if jaccard(&wanted, &prev) < SUPERSEDE_ENTITY_JACCARD {
+                continue;
+            }
+            let summary = p
+                .payload
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            out.push(WriteCandidate {
+                id: p.id,
+                kind: p
+                    .payload
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(kind)
+                    .to_string(),
+                score: p.score,
+                summary,
+                superseded: false,
+            });
         }
-        Ok(None)
+        out.sort_by(|a, b| b.score.total_cmp(&a.score));
+        out.truncate(CANDIDATE_LIMIT);
+        Ok(out)
     }
 
     async fn supersede(&self, old_id: &str, new_id: &str) -> anyhow::Result<()> {
@@ -1364,5 +1733,341 @@ mod tests {
         assert_eq!(deleted.len(), 1);
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    fn point(id: &str, kind: &str, summary: &str, text: &str, ents: &[&str]) -> BackendPoint {
+        let mut payload = Map::new();
+        payload.insert("kind".into(), json!(kind));
+        payload.insert("summary".into(), json!(summary));
+        payload.insert("text".into(), json!(text));
+        payload.insert("entities".into(), json!(ents));
+        BackendPoint {
+            id: id.to_string(),
+            score: 0.0,
+            vector: None,
+            payload,
+        }
+    }
+
+    fn ents(list: &[&str]) -> HashSet<String> {
+        list.iter().map(|e| normalize_entity(e)).collect()
+    }
+
+    #[test]
+    fn title_skips_short_labels_and_keeps_real_subjects() {
+        // A short prefix is a label, not a subject: keep the whole line.
+        assert_eq!(
+            memory_title("FIX APLICADO: rueda de volumen muerta a 4%", ""),
+            "FIX APLICADO: rueda de volumen muerta a 4%"
+        );
+        // A long prefix is the subject.
+        assert_eq!(
+            memory_title("Fix Caelestia no inicia (2026-08-22): quickshell-git se rompe", ""),
+            "Fix Caelestia no inicia (2026-08-22)"
+        );
+    }
+
+    #[test]
+    fn compactor_merges_true_duplicates() {
+        let a = point(
+            "a",
+            "fact",
+            "Fix Caelestia no inicia (2026-08-22)",
+            "quickshell-git se rompe tras cada update de qt6-base",
+            &["quickshell-rebuild"],
+        );
+        let b = point(
+            "b",
+            "fact",
+            "Fix Caelestia no inicia (2026-08-22)",
+            "quickshell-git se rompe tras cada update de qt6-base",
+            &["quickshell-rebuild"],
+        );
+        assert_eq!(
+            KaedeMemory::compact_verdict(&a, &b, 0.99, &ents(&["quickshell-rebuild"]), &ents(&["quickshell-rebuild"])),
+            Some(("near_identical", MergeOrder::ByTimestamp))
+        );
+    }
+
+    #[test]
+    fn compactor_refuses_distinct_versions() {
+        // Cataclysm 2.66 vs 3.16: different releases, both valid.
+        let a = point(
+            "a",
+            "problem",
+            "Resolucion de crash de renderizado en Cataclysm (2026-08-27)",
+            "Cataclysm 2.66 con LionfishAPI 3.0 rompe Deepling_Model",
+            &["minecraft-lionfishapi-fix"],
+        );
+        let b = point(
+            "b",
+            "problem",
+            "Resolucion de crash de renderizado Deepling_Model en Cataclysm 3.16 (2026-08-27)",
+            "Cataclysm 3.16 usa LionfishAPI 2.8",
+            &["minecraft-lionfish2.8-cataclysm3.16-fix"],
+        );
+        assert_eq!(
+            KaedeMemory::compact_verdict(&a, &b, 0.91, &ents(&["minecraft-lionfishapi-fix"]), &ents(&["minecraft-lionfish2.8-cataclysm3.16-fix"])),
+            None
+        );
+    }
+
+    #[test]
+    fn compactor_refuses_distinct_ports() {
+        let a = point(
+            "a",
+            "fact",
+            "Enabled incoming traffic for port 8080 in UFW firewall",
+            "allowing access from anywhere on the local network",
+            &["ufw"],
+        );
+        let b = point(
+            "b",
+            "fact",
+            "Enabled incoming traffic for port 44585 in UFW firewall",
+            "allowing access from anywhere on the local network",
+            &["ufw"],
+        );
+        assert_eq!(
+            KaedeMemory::compact_verdict(&a, &b, 0.96, &ents(&["ufw"]), &ents(&["ufw"])),
+            None
+        );
+    }
+
+    #[test]
+    fn compactor_refuses_inverse_relations() {
+        let a = point("a", "fact", "Relation: SambaShare --[connects]--> WindowsVM", "", &[]);
+        let b = point("b", "fact", "Relation: WindowsVM --[connects_to]--> SambaShare", "", &[]);
+        assert_eq!(
+            KaedeMemory::compact_verdict(&a, &b, 0.99, &HashSet::new(), &HashSet::new()),
+            None
+        );
+    }
+
+    #[test]
+    fn compactor_merges_relation_typo() {
+        let a = point("a", "fact", "Relation: Erick --[has_tutor_thesis]--> William Trelles", "", &[]);
+        let b = point("b", "fact", "Relation: Rick --[has_tutor_thesis]--> William Trelles", "", &[]);
+        assert_eq!(
+            KaedeMemory::compact_verdict(&a, &b, 0.91, &HashSet::new(), &HashSet::new()),
+            Some(("relation_typo", MergeOrder::ByTimestamp))
+        );
+    }
+
+    #[test]
+    fn compactor_flags_revert_as_contradiction() {
+        let a = point(
+            "a",
+            "decision",
+            "Migracion a proton-cachyos-slr (2026-11-08)",
+            "Instalado desde el repo cachyos, reemplazando dwproton como runner global",
+            &["proton"],
+        );
+        let b = point(
+            "b",
+            "decision",
+            "Reversion a dwproton como runner principal del sistema (2026-11-11)",
+            "deshaciendo la migracion a proton-cachyos-slr del mismo dia",
+            &["proton"],
+        );
+        assert_eq!(
+            KaedeMemory::compact_verdict(&a, &b, 0.94, &ents(&["proton"]), &ents(&["proton"])),
+            Some(("contradiction", MergeOrder::BNewer))
+        );
+    }
+
+    #[test]
+    fn compactor_refuses_generic_titles() {
+        // "Maple Sound Control" is too short to prove a shared subject.
+        let a = point(
+            "a",
+            "fact",
+            "Maple Sound Control",
+            "Se elimino el control de CHATMIX y se corrigio el trazado vertical de los faders",
+            &["maple-sound-control"],
+        );
+        let b = point(
+            "b",
+            "fact",
+            "Maple Sound Control",
+            "Se elimino el indicador de Custom/PRESETS y se implemento auto-redimensionamiento",
+            &["maple-sound-control"],
+        );
+        assert_eq!(
+            KaedeMemory::compact_verdict(&a, &b, 0.90, &ents(&["maple-sound-control"]), &ents(&["maple-sound-control"])),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn write_reports_candidates_and_supersedes_problems() {
+        let tmp = std::env::temp_dir().join(format!("kaede-mem-{}.db", Uuid::new_v4()));
+        let cfg = MemoryConfig {
+            backend: "embedded".into(),
+            embed_provider: "lexical".into(),
+            embed_dim: 256,
+            ..Default::default()
+        };
+        let backend = Arc::new(EmbeddedBackend::open(&tmp).unwrap());
+        let embedder = Arc::new(LexicalEmbedder::new(256));
+        let mem = KaedeMemory::with_components(cfg, backend, embedder);
+
+        let mk = |text: &str, summary: &str| WriteRequest {
+            kind: "problem".into(),
+            text: text.into(),
+            summary: Some(summary.into()),
+            scope: "global".into(),
+            project: None,
+            tags: vec![],
+            entities: vec!["audio-out".into(), "AK820".into(), "vol_step".into()],
+            links: vec![],
+            supersedes_id: None,
+            source: None,
+        };
+
+        let first = mem
+            .write_node(mk(
+                "vol_step redondeaba a entero y la rueda quedaba muerta en 4% al bajar",
+                "Rueda de volumen muerta por redondeo entero en vol_step",
+            ))
+            .await
+            .unwrap();
+        assert!(first.candidates.is_empty(), "nothing to compare against yet");
+
+        // A second problem about the same subject must be reported, and because
+        // `problem` is a supersede kind, the older one is retired automatically.
+        let second = mem
+            .write_node(mk(
+                "vol_step redondeaba a entero y la rueda quedaba muerta en 4% al subir",
+                "Rueda de volumen muerta por redondeo entero en vol_step",
+            ))
+            .await
+            .unwrap();
+        assert!(!second.duplicate);
+        assert_eq!(second.superseded.as_deref(), Some(first.id.as_str()));
+        assert_eq!(second.candidates.len(), 1);
+        assert_eq!(second.candidates[0].id, first.id);
+        assert!(second.candidates[0].superseded);
+
+        // Procedures are complements: several can coexist, so nothing is retired.
+        let p1 = mem
+            .write_node(WriteRequest {
+                kind: "procedure".into(),
+                text: "Procedimiento de debloat Android con ADB paso a paso y verificacion".into(),
+                summary: Some("Debloat Android con ADB".into()),
+                scope: "global".into(),
+                project: None,
+                tags: vec![],
+                entities: vec!["adb".into(), "android".into()],
+                links: vec![],
+                supersedes_id: None,
+                source: None,
+            })
+            .await
+            .unwrap();
+        let p2 = mem
+            .write_node(WriteRequest {
+                kind: "procedure".into(),
+                text: "Procedimiento de debloat Android con ADB y verificacion posterior".into(),
+                summary: Some("Debloat Android con ADB".into()),
+                scope: "global".into(),
+                project: None,
+                tags: vec![],
+                entities: vec!["adb".into(), "android".into()],
+                links: vec![],
+                supersedes_id: None,
+                source: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            p2.superseded.is_none(),
+            "procedures must never be auto-superseded"
+        );
+        assert_eq!(p2.candidates.len(), 1, "but they are still reported");
+        assert_eq!(p2.candidates[0].id, p1.id);
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn merge_direction_prefers_newer_then_longer() {
+        // Later timestamp wins.
+        assert!(a_is_newer(
+            MergeOrder::ByTimestamp,
+            "2026-11-17T04:07:16",
+            "2026-11-17T04:05:11",
+            55,
+            54
+        ));
+        assert!(!a_is_newer(
+            MergeOrder::ByTimestamp,
+            "2026-08-22T00:00:00",
+            "2026-11-17T04:05:09",
+            681,
+            821
+        ));
+        // Equal timestamps (bulk import): the more complete record wins.
+        assert!(a_is_newer(
+            MergeOrder::ByTimestamp,
+            "2026-10-08T00:00:00",
+            "2026-10-08T00:00:00",
+            474,
+            425
+        ));
+        assert!(!a_is_newer(
+            MergeOrder::ByTimestamp,
+            "2026-10-08T00:00:00",
+            "2026-10-08T00:00:00",
+            425,
+            474
+        ));
+        // Semantic direction overrides both.
+        assert!(a_is_newer(
+            MergeOrder::ANewer,
+            "2026-01-01T00:00:00",
+            "2026-12-31T00:00:00",
+            1,
+            9999
+        ));
+        assert!(!a_is_newer(
+            MergeOrder::BNewer,
+            "2026-12-31T00:00:00",
+            "2026-01-01T00:00:00",
+            9999,
+            1
+        ));
+    }
+
+    #[test]
+    fn commit_guard_ignores_phone_numbers() {
+        // Phone numbers are long digit runs; they must not look like commits.
+        assert!(commit_shas("Telefono: 0988850064 y 0958997149").is_empty());
+        // Real abbreviated commits still match.
+        let s = commit_shas("Commit fa48b4f subido a main");
+        assert_eq!(s.len(), 1);
+        assert!(s.contains("fa48b4f"));
+    }
+
+    #[test]
+    fn compactor_refuses_distinct_commits() {
+        let a = point(
+            "a",
+            "fact",
+            "Dell G15 Fan Control actualizado en GitHub",
+            "Commit fa48b4f subido a main, desacople de CPU a balanceado",
+            &["dell-g15-fan-control"],
+        );
+        let b = point(
+            "b",
+            "fact",
+            "Dell G15 Fan Control actualizado y publicado en GitHub",
+            "Commit 9c1e2ab con correccion de persistencia de perfil termico",
+            &["dell-g15-fan-control"],
+        );
+        assert_eq!(
+            KaedeMemory::compact_verdict(&a, &b, 0.89, &ents(&["dell-g15-fan-control"]), &ents(&["dell-g15-fan-control"])),
+            None
+        );
     }
 }

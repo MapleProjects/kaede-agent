@@ -10,6 +10,6 @@ pub mod types;
 
 pub use engine::{KaedeMemory, PreflightOutput};
 pub use types::{
-    DeleteRequest, MemoryKind, MemoryStats, RecallHit, RecallRequest, UpdateRequest, WriteRequest,
-    WriteResult,
+    DeleteRequest, MemoryKind, MemoryStats, RecallHit, RecallRequest, UpdateRequest, WriteCandidate,
+    WriteRequest, WriteResult,
 };

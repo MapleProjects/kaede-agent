@@ -308,13 +308,96 @@ fn spawn_pipe_reader<R: AsyncRead + Unpin + Send + 'static>(
             if n == 0 {
                 break;
             }
-            let text = String::from_utf8_lossy(&buf[..n]);
+            let text = sanitize_tool_output(&buf[..n]);
+            if text.is_empty() {
+                continue;
+            }
             let mut guard = out.lock().await;
-            if guard.len() < 256_000 {
+            if guard.len() < MAX_TOOL_OUTPUT_BYTES {
                 guard.push_str(&text);
             }
         }
     })
+}
+
+/// Tope duro de salida cruda que se acumula por comando. Se recorta despues al
+/// presupuesto del modelo en `format_completed_output`.
+const MAX_TOOL_OUTPUT_BYTES: usize = 256_000;
+
+/// Presupuesto de caracteres que ve el modelo. Por encima de esto el resultado
+/// se recorta por el medio (cabeza + cola) en vez de volcar megabytes al contexto.
+const MODEL_OUTPUT_BUDGET_CHARS: usize = 24_000;
+
+/// Convierte bytes crudos de un pipe en texto apto para el contexto del modelo.
+///
+/// Un `cat` de un binario (ELF, imagen, .deb) metia 259 KB de basura en el
+/// historial y desestabilizaba el turno. Aqui se corta en el primer NUL, se
+/// descartan los caracteres de control y se eliminan las secuencias ANSI.
+pub fn sanitize_tool_output(raw: &[u8]) -> String {
+    // Un NUL es la senal mas fiable de contenido binario: cortar ahi.
+    let slice = match raw.iter().position(|b| *b == 0) {
+        Some(idx) => &raw[..idx],
+        None => raw,
+    };
+    let text = String::from_utf8_lossy(slice);
+    strip_ansi_and_control(&text)
+}
+
+fn strip_ansi_and_control(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' => {
+                // CSI: ESC [ ... letra final. OSC: ESC ] ... BEL/ST.
+                match chars.peek() {
+                    Some('[') => {
+                        chars.next();
+                        for n in chars.by_ref() {
+                            if ('@'..='~').contains(&n) {
+                                break;
+                            }
+                        }
+                    }
+                    Some(']') => {
+                        chars.next();
+                        for n in chars.by_ref() {
+                            if n == '\u{7}' || n == '\u{1b}' {
+                                break;
+                            }
+                        }
+                    }
+                    _ => {
+                        chars.next();
+                    }
+                }
+            }
+            '\n' | '\t' => out.push(c),
+            c if (c as u32) < 0x20 || c == '\u{7f}' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Recorta la salida al presupuesto del modelo conservando cabeza y cola.
+/// La cola importa porque los errores suelen salir al final.
+pub fn clip_for_model(text: &str) -> String {
+    let total = text.chars().count();
+    if total <= MODEL_OUTPUT_BUDGET_CHARS {
+        return text.to_string();
+    }
+    let head_budget = MODEL_OUTPUT_BUDGET_CHARS * 2 / 5;
+    let tail_budget = MODEL_OUTPUT_BUDGET_CHARS - head_budget;
+    let head: String = text.chars().take(head_budget).collect();
+    let tail: String = text
+        .chars()
+        .skip(total - tail_budget)
+        .collect::<String>();
+    format!(
+        "{head}\n\n[... {omitted} caracteres omitidos de {total} totales. Acota la salida (head/tail/grep/wc) para ver el resto ...]\n\n{tail}",
+        omitted = total - head_budget - tail_budget
+    )
 }
 
 fn tail_chars(text: &str, max_chars: usize) -> String {
@@ -901,7 +984,7 @@ async fn drain_reader_handles(stdout: Option<JoinHandle<()>>, stderr: Option<Joi
 fn format_completed_output(code: i32, combined_stream: &str) -> String {
     let mut combined = format!("exit_code: {code}\n");
     if !combined_stream.trim().is_empty() {
-        combined.push_str(combined_stream);
+        combined.push_str(&clip_for_model(combined_stream));
     }
     combined
 }
@@ -960,6 +1043,47 @@ fn strip_html_tags(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sanitize_cuts_binary_at_first_nul() {
+        // Un ELF real empieza con \x7fELF y tiene NUL en el byte 7.
+        let mut elf = b"\x7fELF\x02\x01\x01\x00".to_vec();
+        elf.extend_from_slice(&[0u8; 512]);
+        elf.extend_from_slice(b"basura posterior");
+        let out = sanitize_tool_output(&elf);
+        assert!(!out.contains("basura posterior"));
+        assert!(out.len() < 16, "salida inesperadamente larga: {out:?}");
+    }
+
+    #[test]
+    fn sanitize_strips_ansi_and_control_but_keeps_text() {
+        let raw = b"\x1b[31mrojo\x1b[0m normal\ttab\x07bell\nlinea2";
+        let out = sanitize_tool_output(raw);
+        // El BEL se elimina, por eso "tab" y "bell" quedan pegados.
+        assert_eq!(out, "rojo normal\ttabbell\nlinea2");
+    }
+
+    #[test]
+    fn sanitize_keeps_plain_utf8_intact() {
+        let raw = "acentos: ñ á é · 日本語\n".as_bytes();
+        assert_eq!(sanitize_tool_output(raw), "acentos: ñ á é · 日本語\n");
+    }
+
+    #[test]
+    fn clip_for_model_keeps_head_and_tail_under_budget() {
+        let big = "A".repeat(10_000) + &"B".repeat(10_000) + &"C".repeat(10_000);
+        let clipped = clip_for_model(&big);
+        assert!(clipped.chars().count() < big.chars().count());
+        assert!(clipped.starts_with("AAAA"));
+        assert!(clipped.ends_with("CCCC"));
+        assert!(clipped.contains("caracteres omitidos"));
+    }
+
+    #[test]
+    fn clip_for_model_is_noop_below_budget() {
+        let small = "hola".to_string();
+        assert_eq!(clip_for_model(&small), small);
+    }
 
     #[test]
     fn edit_and_read_roundtrip() {

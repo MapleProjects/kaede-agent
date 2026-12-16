@@ -110,13 +110,21 @@ fn allocate_draft_id(seq: &AtomicI64) -> i64 {
     ((raw_id.unsigned_abs() % (i32::MAX as u64 - 1)) as i64) + 1
 }
 
+use crate::channels::{
+    instant_from_rfc3339, resolve_bound_peers, resolve_session_target_arg, steps_progress_summary,
+};
+use kaede_core::protocol::ActiveRunSnapshot;
+use std::collections::HashSet;
+
 struct ActiveDraft {
     session_id: String,
+    title: String,
     chat_id: i64,
     draft_id: i64,
     message_id: Option<i64>,
     allow_native_draft: bool,
     has_pushed_once: bool,
+    background: bool,
     buf: String,
     last_edit: Instant,
     started: Instant,
@@ -127,7 +135,7 @@ struct ActiveDraft {
     steps: Vec<StepItem>,
     recent_actions: Vec<(String, usize)>,
     tool_count: usize,
-    status_title: Option<&'static str>,
+    status_title: Option<String>,
     retry_note: Option<String>,
     tick: usize,
     dirty: bool,
@@ -154,6 +162,7 @@ struct DraftPushTarget {
     draft_id: i64,
     allow_native: bool,
     preview: String,
+    reply_markup: Option<Value>,
 }
 
 #[derive(Clone)]
@@ -167,6 +176,11 @@ enum TgWork {
         chat_id: i64,
         html: String,
     },
+    SendHtmlMarkup {
+        chat_id: i64,
+        html: String,
+        reply_markup: Option<Value>,
+    },
     SendChatAction {
         chat_id: i64,
         action: &'static str,
@@ -175,8 +189,13 @@ enum TgWork {
         chat_id: i64,
         question: PendingQuestion,
     },
+    ResolveQuestionUi {
+        messages: Vec<(i64, i64)>,
+        answer_summary: String,
+    },
     FlushDraft {
         run_id: String,
+        chat_id: Option<i64>,
     },
     DeliverStepMessage {
         run_id: String,
@@ -199,6 +218,9 @@ enum TgWork {
     },
 }
 
+type TgDraftMap = Arc<Mutex<HashMap<(String, i64), ActiveDraft>>>;
+type TgQuestionMsgs = Arc<Mutex<HashMap<String, Vec<(i64, i64)>>>>;
+
 pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
     let http = Client::builder()
         .timeout(Duration::from_secs(45))
@@ -210,8 +232,10 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
 
     register_bot_commands(&http, &base).await;
 
-    let drafts: Arc<Mutex<HashMap<String, ActiveDraft>>> = Arc::new(Mutex::new(HashMap::new()));
+    let drafts: TgDraftMap = Arc::new(Mutex::new(HashMap::new()));
+    let chat_sessions: Arc<Mutex<HashMap<i64, String>>> = Arc::new(Mutex::new(HashMap::new()));
     let question_uis: Arc<Mutex<HashMap<String, QuestionUi>>> = Arc::new(Mutex::new(HashMap::new()));
+    let question_messages: TgQuestionMsgs = Arc::new(Mutex::new(HashMap::new()));
     let use_native_draft = Arc::new(AtomicBool::new(app.cfg.channels.telegram.native_draft));
     let next_draft_id = Arc::new(AtomicI64::new(next_seed_draft_id()));
     let (work_tx, mut work_rx) = mpsc::unbounded_channel::<TgWork>();
@@ -220,7 +244,9 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
     {
         let ev_app = Arc::clone(&app);
         let ev_drafts = Arc::clone(&drafts);
+        let ev_chats = Arc::clone(&chat_sessions);
         let ev_questions = Arc::clone(&question_uis);
+        let ev_qmsgs = Arc::clone(&question_messages);
         let ev_draft_seq = Arc::clone(&next_draft_id);
         let tx = work_tx.clone();
         let edit_interval =
@@ -251,58 +277,74 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                         if !route_includes(&sess.route, ChannelKind::Telegram, channel) {
                             continue;
                         }
-                        let Some(chat_id) = resolve_target_chat(&ev_app, &session_id) else {
+                        let chats = resolve_bound_tg_chats(&ev_app, &session_id);
+                        if chats.is_empty() {
                             continue;
-                        };
-                        if channel != ChannelKind::Telegram {
-                            let preview = clip_inline_preview(&user_text, 240);
-                            let _ = tx.send(TgWork::SendHtml {
+                        }
+                        let active_map = ev_chats.lock().await.clone();
+                        for chat_id in chats {
+                            if active_map
+                                .get(&chat_id)
+                                .is_some_and(|bound| bound != &session_id)
+                            {
+                                continue;
+                            }
+                            if channel != ChannelKind::Telegram {
+                                let preview = clip_inline_preview(&user_text, 240);
+                                let _ = tx.send(TgWork::SendHtml {
+                                    chat_id,
+                                    html: format!(
+                                        "<b>[{}]</b> <i>{}</i>",
+                                        escape_html_text(format_channel_label(channel)),
+                                        escape_html_text(&preview)
+                                    ),
+                                });
+                            }
+                            let _ = tx.send(TgWork::SendChatAction {
                                 chat_id,
-                                html: format!(
-                                    "<b>[{}]</b> <i>{}</i>",
-                                    escape_html_text(format_channel_label(channel)),
-                                    escape_html_text(&preview)
-                                ),
+                                action: "typing",
+                            });
+                            let persisted_mid = ev_app
+                                .store
+                                .get_kv(&tg_progress_key(&session_id, chat_id))
+                                .ok()
+                                .flatten()
+                                .and_then(|v| v.parse::<i64>().ok())
+                                .filter(|&id| id > 0);
+                            let draft_id = allocate_draft_id(&ev_draft_seq);
+                            ev_drafts.lock().await.insert(
+                                (run_id.clone(), chat_id),
+                                ActiveDraft {
+                                    session_id: session_id.clone(),
+                                    title: sess.title.clone(),
+                                    chat_id,
+                                    draft_id,
+                                    message_id: persisted_mid,
+                                    allow_native_draft: ev_app.cfg.channels.telegram.native_draft
+                                        && chat_id > 0,
+                                    has_pushed_once: persisted_mid.is_some(),
+                                    background: false,
+                                    buf: String::new(),
+                                    last_edit: Instant::now() - edit_interval,
+                                    started: Instant::now(),
+                                    activity: Activity::Thinking,
+                                    last_tool_name: None,
+                                    last_tool_command: None,
+                                    last_tool_running: false,
+                                    steps: sess.steps.clone(),
+                                    recent_actions: Vec::new(),
+                                    tool_count: 0,
+                                    status_title: None,
+                                    retry_note: None,
+                                    tick: 0,
+                                    dirty: true,
+                                },
+                            );
+                            let _ = tx.send(TgWork::FlushDraft {
+                                run_id: run_id.clone(),
+                                chat_id: Some(chat_id),
                             });
                         }
-                        let _ = tx.send(TgWork::SendChatAction {
-                            chat_id,
-                            action: "typing",
-                        });
-                        let persisted_mid = ev_app
-                            .store
-                            .get_kv(&tg_progress_key(&session_id, chat_id))
-                            .ok()
-                            .flatten()
-                            .and_then(|v| v.parse::<i64>().ok())
-                            .filter(|&id| id > 0);
-                        let draft_id = allocate_draft_id(&ev_draft_seq);
-                        ev_drafts.lock().await.insert(
-                            run_id.clone(),
-                            ActiveDraft {
-                                session_id,
-                                chat_id,
-                                draft_id,
-                                message_id: persisted_mid,
-                                allow_native_draft: ev_app.cfg.channels.telegram.native_draft && chat_id > 0,
-                                has_pushed_once: persisted_mid.is_some(),
-                                buf: String::new(),
-                                last_edit: Instant::now() - edit_interval,
-                                started: Instant::now(),
-                                activity: Activity::Thinking,
-                                last_tool_name: None,
-                                last_tool_command: None,
-                                last_tool_running: false,
-                                steps: sess.steps,
-                                recent_actions: Vec::new(),
-                                tool_count: 0,
-                                status_title: None,
-                                retry_note: None,
-                                tick: 0,
-                                dirty: true,
-                            },
-                        );
-                        let _ = tx.send(TgWork::FlushDraft { run_id });
                     }
                     ServerEvent::TurnRedirected {
                         session_id,
@@ -317,70 +359,85 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                         if !route_includes(&sess.route, ChannelKind::Telegram, channel) {
                             continue;
                         }
-                        if channel != ChannelKind::Telegram
-                            && let Some(chat_id) = resolve_target_chat(&ev_app, &session_id)
-                        {
+                        if channel != ChannelKind::Telegram {
                             let preview = clip_inline_preview(&user_text, 240);
-                            let _ = tx.send(TgWork::SendHtml {
-                                chat_id,
-                                html: format!(
-                                    "<b>[{}]</b> <i>{}</i>",
-                                    escape_html_text(format_channel_label(channel)),
-                                    escape_html_text(&preview)
-                                ),
-                            });
-                        }
-                        let kicked = {
-                            let mut guard = ev_drafts.lock().await;
-                            if let Some(draft) = guard.get_mut(&run_id) {
-                                draft.buf.clear();
-                                draft.activity = Activity::Thinking;
-                                draft.last_tool_running = false;
-                                draft.status_title = Some("Redirigiendo");
-                                draft.retry_note = Some(clip_inline_preview(&user_text, 100));
-                                draft.dirty = true;
-                                true
-                            } else {
-                                false
+                            for chat_id in resolve_bound_tg_chats(&ev_app, &session_id) {
+                                let _ = tx.send(TgWork::SendHtml {
+                                    chat_id,
+                                    html: format!(
+                                        "<b>[{}]</b> <i>{}</i>",
+                                        escape_html_text(format_channel_label(channel)),
+                                        escape_html_text(&preview)
+                                    ),
+                                });
                             }
-                        };
-                        if kicked {
-                            let _ = tx.send(TgWork::FlushDraft { run_id });
+                        }
+                        let mut kick_targets = Vec::new();
+                        {
+                            let mut guard = ev_drafts.lock().await;
+                            for ((rid, cid), draft) in guard.iter_mut() {
+                                if rid == &run_id {
+                                    draft.buf.clear();
+                                    draft.activity = Activity::Thinking;
+                                    draft.last_tool_running = false;
+                                    draft.status_title = Some("Redirigiendo".to_string());
+                                    draft.retry_note = Some(clip_inline_preview(&user_text, 100));
+                                    draft.dirty = true;
+                                    kick_targets.push((rid.clone(), *cid));
+                                }
+                            }
+                        }
+                        for (rid, cid) in kick_targets {
+                            let _ = tx.send(TgWork::FlushDraft {
+                                run_id: rid,
+                                chat_id: Some(cid),
+                            });
                         }
                     }
                     ServerEvent::StepsUpdated { session_id, steps } => {
-                        let mut kick_ids = Vec::new();
+                        let mut kick_targets = Vec::new();
                         {
                             let mut guard = ev_drafts.lock().await;
-                            for (rid, draft) in guard.iter_mut() {
+                            for ((rid, cid), draft) in guard.iter_mut() {
                                 if draft.session_id == session_id {
                                     draft.steps = steps.clone();
                                     draft.dirty = true;
-                                    kick_ids.push(rid.clone());
+                                    kick_targets.push((rid.clone(), *cid));
                                 }
                             }
                         }
-                        for run_id in kick_ids {
-                            let _ = tx.send(TgWork::FlushDraft { run_id });
+                        for (rid, cid) in kick_targets {
+                            let _ = tx.send(TgWork::FlushDraft {
+                                run_id: rid,
+                                chat_id: Some(cid),
+                            });
                         }
                     }
                     ServerEvent::TextDelta { run_id, delta, .. } => {
-                        let mut should_flush = false;
+                        let mut kick_targets = Vec::new();
                         {
                             let mut guard = ev_drafts.lock().await;
-                            if let Some(draft) = guard.get_mut(&run_id) {
-                                draft.buf.push_str(&delta);
-                                draft.activity = Activity::Writing;
-                                draft.status_title = None;
-                                draft.retry_note = None;
-                                draft.dirty = true;
-                                if draft.buf.len() >= 24 && draft.last_edit.elapsed() >= edit_interval {
-                                    should_flush = true;
+                            for ((rid, cid), draft) in guard.iter_mut() {
+                                if rid == &run_id {
+                                    draft.buf.push_str(&delta);
+                                    draft.activity = Activity::Writing;
+                                    draft.status_title = None;
+                                    draft.retry_note = None;
+                                    draft.dirty = true;
+                                    if !draft.background
+                                        && draft.buf.len() >= 24
+                                        && draft.last_edit.elapsed() >= edit_interval
+                                    {
+                                        kick_targets.push((rid.clone(), *cid));
+                                    }
                                 }
                             }
                         }
-                        if should_flush {
-                            let _ = tx.send(TgWork::FlushDraft { run_id });
+                        for (rid, cid) in kick_targets {
+                            let _ = tx.send(TgWork::FlushDraft {
+                                run_id: rid,
+                                chat_id: Some(cid),
+                            });
                         }
                     }
                     ServerEvent::StepMessage {
@@ -392,10 +449,12 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                     } => {
                         {
                             let mut guard = ev_drafts.lock().await;
-                            if let Some(draft) = guard.get_mut(&run_id) {
-                                draft.buf.clear();
-                                draft.activity = Activity::Thinking;
-                                draft.dirty = true;
+                            for ((rid, _), draft) in guard.iter_mut() {
+                                if rid == &run_id {
+                                    draft.buf.clear();
+                                    draft.activity = Activity::Thinking;
+                                    draft.dirty = true;
+                                }
                             }
                         }
                         let _ = tx.send(TgWork::DeliverStepMessage {
@@ -413,29 +472,39 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                         ..
                     } => {
                         let cmd = extract_tool_command_preview(&name, &preview);
-                        let mut kick = false;
+                        let mut kick_targets = Vec::new();
                         {
                             let mut guard = ev_drafts.lock().await;
-                            if let Some(draft) = guard.get_mut(&run_id) {
-                                // Tool execution always takes precedence so intermediate text never locks out progress cards.
-                                draft.buf.clear();
-                                draft.last_tool_name = Some(name.clone());
-                                draft.last_tool_command = (!cmd.is_empty()).then_some(cmd);
-                                draft.last_tool_running = true;
-                                draft.activity = Activity::Tool {
-                                    name,
-                                    started: Instant::now(),
-                                };
-                                draft.status_title = None;
-                                draft.retry_note = None;
-                                draft.dirty = true;
-                                if draft.last_edit.elapsed() >= Duration::from_millis(900) {
-                                    kick = true;
+                            for ((rid, cid), draft) in guard.iter_mut() {
+                                if rid == &run_id {
+                                    // Tool execution always takes precedence so intermediate text never locks out progress cards.
+                                    draft.buf.clear();
+                                    draft.last_tool_name = Some(name.clone());
+                                    draft.last_tool_command = (!cmd.is_empty()).then_some(cmd.clone());
+                                    draft.last_tool_running = true;
+                                    draft.activity = Activity::Tool {
+                                        name: name.clone(),
+                                        started: Instant::now(),
+                                    };
+                                    draft.status_title = None;
+                                    draft.retry_note = None;
+                                    draft.dirty = true;
+                                    let min_gap = if draft.background {
+                                        Duration::from_millis(2400)
+                                    } else {
+                                        Duration::from_millis(900)
+                                    };
+                                    if draft.last_edit.elapsed() >= min_gap {
+                                        kick_targets.push((rid.clone(), *cid));
+                                    }
                                 }
                             }
                         }
-                        if kick {
-                            let _ = tx.send(TgWork::FlushDraft { run_id });
+                        for (rid, cid) in kick_targets {
+                            let _ = tx.send(TgWork::FlushDraft {
+                                run_id: rid,
+                                chat_id: Some(cid),
+                            });
                         }
                     }
                     ServerEvent::Notice {
@@ -451,20 +520,23 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                             None
                         };
                         if let Some(title) = status_label {
-                            let mut kick_ids = Vec::new();
+                            let mut kick_targets = Vec::new();
                             {
                                 let mut guard = ev_drafts.lock().await;
-                                for (rid, draft) in guard.iter_mut() {
+                                for ((rid, cid), draft) in guard.iter_mut() {
                                     if draft.session_id == session_id {
-                                        draft.status_title = Some(title);
+                                        draft.status_title = Some(title.to_string());
                                         draft.retry_note = Some(message.clone());
                                         draft.dirty = true;
-                                        kick_ids.push(rid.clone());
+                                        kick_targets.push((rid.clone(), *cid));
                                     }
                                 }
                             }
-                            for run_id in kick_ids {
-                                let _ = tx.send(TgWork::FlushDraft { run_id });
+                            for (rid, cid) in kick_targets {
+                                let _ = tx.send(TgWork::FlushDraft {
+                                    run_id: rid,
+                                    chat_id: Some(cid),
+                                });
                             }
                         }
                     }
@@ -478,18 +550,20 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                             format!("✗ {short}")
                         };
                         let mut guard = ev_drafts.lock().await;
-                        if let Some(draft) = guard.get_mut(&run_id) {
-                            draft.tool_count += 1;
-                            if let Some((_, c)) =
-                                draft.recent_actions.iter_mut().find(|(k, _)| k == &label)
-                            {
-                                *c += 1;
-                            } else {
-                                draft.recent_actions.push((label, 1));
+                        for ((rid, _), draft) in guard.iter_mut() {
+                            if rid == &run_id {
+                                draft.tool_count += 1;
+                                if let Some((_, c)) =
+                                    draft.recent_actions.iter_mut().find(|(k, _)| k == &label)
+                                {
+                                    *c += 1;
+                                } else {
+                                    draft.recent_actions.push((label.clone(), 1));
+                                }
+                                draft.activity = Activity::Thinking;
+                                draft.last_tool_running = false;
+                                draft.dirty = true;
                             }
-                            draft.activity = Activity::Thinking;
-                            draft.last_tool_running = false;
-                            draft.dirty = true;
                         }
                     }
                     ServerEvent::TurnComplete {
@@ -514,12 +588,58 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                         session_id,
                         question,
                     } => {
-                        if let Some(chat_id) = resolve_target_chat(&ev_app, &session_id) {
-                            let _ = tx.send(TgWork::SendQuestion { chat_id, question });
+                        let fg_chats = resolve_bound_tg_chats(&ev_app, &session_id);
+                        for chat_id in &fg_chats {
+                            let _ = tx.send(TgWork::SendQuestion {
+                                chat_id: *chat_id,
+                                question: question.clone(),
+                            });
+                        }
+                        let bg_chats: Vec<i64> = {
+                            let guard = ev_drafts.lock().await;
+                            let mut seen = HashSet::new();
+                            guard
+                                .values()
+                                .filter(|d| {
+                                    d.session_id == session_id
+                                        && d.background
+                                        && !fg_chats.contains(&d.chat_id)
+                                        && seen.insert(d.chat_id)
+                                })
+                                .map(|d| d.chat_id)
+                                .collect()
+                        };
+                        for chat_id in bg_chats {
+                            let html = format!(
+                                "<b>Pregunta pendiente en segundo plano</b>\nLa sesión <code>{}</code> requiere tu respuesta.",
+                                escape_html_text(&session_id)
+                            );
+                            let _ = tx.send(TgWork::SendHtmlMarkup {
+                                chat_id,
+                                html,
+                                reply_markup: Some(json!({
+                                    "inline_keyboard": [[{
+                                        "text": "↻ Ir a responder",
+                                        "callback_data": format!("resume:{session_id}")
+                                    }]]
+                                })),
+                            });
                         }
                     }
-                    ServerEvent::QuestionResolved { question_id, .. } => {
+                    ServerEvent::QuestionResolved {
+                        question_id,
+                        answer_summary,
+                        ..
+                    } => {
                         ev_questions.lock().await.remove(&question_id);
+                        if let Some(messages) = ev_qmsgs.lock().await.remove(&question_id)
+                            && !messages.is_empty()
+                        {
+                            let _ = tx.send(TgWork::ResolveQuestionUi {
+                                messages,
+                                answer_summary,
+                            });
+                        }
                     }
                     ServerEvent::Error {
                         session_id,
@@ -543,6 +663,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
         let out_base = base.clone();
         let out_drafts = Arc::clone(&drafts);
         let out_questions = Arc::clone(&question_uis);
+        let out_qmsgs = Arc::clone(&question_messages);
         let out_draft_seq = Arc::clone(&next_draft_id);
         let out_use_native = Arc::clone(&use_native_draft);
         let edit_interval =
@@ -560,12 +681,18 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                 *counts_by_chat.entry(d.chat_id).or_default() += 1;
                             }
                             let mut list = Vec::new();
-                            for (rid, draft) in guard.iter_mut() {
+                            for ((rid, _), draft) in guard.iter_mut() {
                                 if tg_chat_cooldown_remaining(draft.chat_id).is_some() {
                                     continue;
                                 }
                                 let shared_chat = counts_by_chat.get(&draft.chat_id).copied().unwrap_or(1) > 1;
-                                let base_cadence = if draft.buf.is_empty() {
+                                let base_cadence = if draft.background {
+                                    if draft.dirty {
+                                        Duration::from_millis(2400)
+                                    } else {
+                                        Duration::from_millis(4500)
+                                    }
+                                } else if draft.buf.is_empty() {
                                     if draft.dirty {
                                         Duration::from_millis(900)
                                     } else {
@@ -580,18 +707,22 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                     base_cadence
                                 };
                                 if draft.last_edit.elapsed() >= cadence
-                                    && (draft.dirty || draft.buf.is_empty())
+                                    && (draft.dirty || draft.buf.is_empty() || draft.background)
                                 {
                                     draft.tick = draft.tick.wrapping_add(1);
                                     draft.dirty = false;
                                     draft.last_edit = Instant::now();
+                                    let reply_markup = draft
+                                        .background
+                                        .then(|| bg_switch_markup(&draft.session_id));
                                     list.push(DraftPushTarget {
                                         run_id: rid.clone(),
                                         chat_id: draft.chat_id,
                                         message_id: draft.message_id,
                                         draft_id: draft.draft_id,
-                                        allow_native: draft.allow_native_draft,
+                                        allow_native: draft.allow_native_draft && !draft.background,
                                         preview: render_preview(draft),
+                                        reply_markup,
                                     });
                                 }
                             }
@@ -620,38 +751,101 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                     tracing::warn!(chat_id, %err, "Telegram SendHtml skipped/rate-limited");
                                 }
                             }
+                            TgWork::SendHtmlMarkup {
+                                chat_id,
+                                html,
+                                reply_markup,
+                            } => {
+                                if let Err(err) = send_html_with_markup(
+                                    &out_http,
+                                    &out_base,
+                                    chat_id,
+                                    &html,
+                                    reply_markup,
+                                )
+                                .await
+                                    && let Some(wait) = tg_chat_cooldown_remaining(chat_id)
+                                {
+                                    persist_tg_rate_limit(&out_app.store, chat_id, wait.as_secs());
+                                    tracing::warn!(chat_id, %err, "Telegram SendHtmlMarkup skipped/rate-limited");
+                                }
+                            }
                             TgWork::SendChatAction { chat_id, action } => {
                                 let _ = send_chat_action(&out_http, &out_base, chat_id, action).await;
                             }
                             TgWork::SendQuestion { chat_id, question } => {
-                                send_question_prompt(&out_http, &out_base, chat_id, &question, &out_questions).await;
+                                if let Some(msg_id) = send_question_prompt(
+                                    &out_http,
+                                    &out_base,
+                                    chat_id,
+                                    &question,
+                                    &out_questions,
+                                )
+                                .await
+                                    && msg_id > 0
+                                {
+                                    out_qmsgs
+                                        .lock()
+                                        .await
+                                        .entry(question.id.clone())
+                                        .or_default()
+                                        .push((chat_id, msg_id));
+                                }
                             }
-                            TgWork::FlushDraft { run_id } => {
-                                let target = {
+                            TgWork::ResolveQuestionUi {
+                                messages,
+                                answer_summary,
+                            } => {
+                                let html = format!(
+                                    "<b>Respondido</b>\n{}",
+                                    escape_html_text(&clip_inline_preview(&answer_summary, 320))
+                                );
+                                for (chat_id, mid) in messages {
+                                    let _ = edit_html_with_markup(
+                                        &out_http, &out_base, chat_id, mid, &html, None,
+                                    )
+                                    .await;
+                                }
+                            }
+                            TgWork::FlushDraft { run_id, chat_id } => {
+                                let targets: Vec<DraftPushTarget> = {
                                     let mut guard = out_drafts.lock().await;
-                                    guard.get_mut(&run_id).and_then(|draft| {
-                                        let min_gap = if draft.buf.is_empty() {
+                                    let mut list = Vec::new();
+                                    for ((rid, cid), draft) in guard.iter_mut() {
+                                        if rid != &run_id
+                                            || chat_id.is_some_and(|want| want != *cid)
+                                        {
+                                            continue;
+                                        }
+                                        let min_gap = if draft.background {
+                                            Duration::from_millis(1200)
+                                        } else if draft.buf.is_empty() {
                                             Duration::from_millis(650)
                                         } else {
                                             edit_interval
                                         };
                                         if draft.has_pushed_once && draft.last_edit.elapsed() < min_gap {
-                                            return None;
+                                            continue;
                                         }
                                         draft.tick = draft.tick.wrapping_add(1);
                                         draft.dirty = false;
                                         draft.last_edit = Instant::now();
-                                        Some(DraftPushTarget {
-                                            run_id: run_id.clone(),
+                                        let reply_markup = draft
+                                            .background
+                                            .then(|| bg_switch_markup(&draft.session_id));
+                                        list.push(DraftPushTarget {
+                                            run_id: rid.clone(),
                                             chat_id: draft.chat_id,
                                             message_id: draft.message_id,
                                             draft_id: draft.draft_id,
-                                            allow_native: draft.allow_native_draft,
+                                            allow_native: draft.allow_native_draft && !draft.background,
                                             preview: render_preview(draft),
-                                        })
-                                    })
+                                            reply_markup,
+                                        });
+                                    }
+                                    list
                                 };
-                                if let Some(target) = target {
+                                for target in targets {
                                     push_draft_preview(
                                         &out_http,
                                         &out_base,
@@ -675,87 +869,154 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                 {
                                     continue;
                                 }
-                                let (chat_id, fallback_mid) = {
+                                let foreground_targets: Vec<(i64, Option<i64>)> = {
                                     let mut guard = out_drafts.lock().await;
-                                    if let Some(d) = guard.get_mut(&run_id) {
-                                        if let Some(rem) = tg_chat_cooldown_remaining(d.chat_id) {
-                                            tracing::debug!(chat_id = d.chat_id, secs = rem.as_secs(), "skipping step message during Telegram 429 cooldown");
+                                    let mut list = Vec::new();
+                                    for ((rid, _), d) in guard.iter_mut() {
+                                        if rid != &run_id || d.background {
+                                            continue;
+                                        }
+                                        if tg_chat_cooldown_remaining(d.chat_id).is_some() {
                                             continue;
                                         }
                                         d.has_pushed_once = false;
                                         d.draft_id = allocate_draft_id(&out_draft_seq);
-                                        (Some(d.chat_id), d.message_id.take())
-                                    } else {
-                                        (None, None)
+                                        list.push((d.chat_id, d.message_id.take()));
                                     }
+                                    list
                                 };
-                                let Some(chat_id) =
-                                    chat_id.or_else(|| resolve_target_chat(&out_app, &session_id))
-                                else {
-                                    continue;
+                                let targets = if !foreground_targets.is_empty() {
+                                    foreground_targets
+                                } else {
+                                    resolve_bound_tg_chats(&out_app, &session_id)
+                                        .into_iter()
+                                        .map(|cid| (cid, None))
+                                        .collect()
                                 };
-                                if tg_chat_cooldown_remaining(chat_id).is_some() {
-                                    continue;
-                                }
-                                let _ = out_app.store.delete_kv(&tg_progress_key(&session_id, chat_id));
-                                deliver_final_text(&out_http, &out_base, &out_app, chat_id, fallback_mid, &text)
-                                    .await;
-                                let next_target = {
-                                    let mut guard = out_drafts.lock().await;
-                                    guard
-                                        .get_mut(&run_id)
-                                        .filter(|d| d.buf.trim().is_empty())
-                                        .map(|d| {
-                                            d.tick = d.tick.wrapping_add(1);
-                                            d.dirty = false;
-                                            d.last_edit = Instant::now();
-                                            DraftPushTarget {
-                                                run_id: run_id.clone(),
-                                                chat_id: d.chat_id,
-                                                message_id: d.message_id,
-                                                draft_id: d.draft_id,
-                                                allow_native: d.allow_native_draft,
-                                                preview: render_preview(d),
-                                            }
-                                        })
-                                };
-                                if let Some(target) = next_target {
-                                    push_draft_preview(
+                                for (chat_id, fallback_mid) in targets {
+                                    // NO se salta el chat por estar en cooldown: el
+                                    // mensaje final es lo mas importante del turno.
+                                    // deliver_final_text espera el cooldown y
+                                    // reintenta por su cuenta.
+                                    let _ = out_app
+                                        .store
+                                        .delete_kv(&tg_progress_key(&session_id, chat_id));
+                                    deliver_final_text(
                                         &out_http,
                                         &out_base,
                                         &out_app,
-                                        &out_drafts,
-                                        &out_use_native,
-                                        target,
+                                        chat_id,
+                                        fallback_mid,
+                                        &text,
                                     )
                                     .await;
+                                    let next_target = {
+                                        let mut guard = out_drafts.lock().await;
+                                        guard
+                                            .get_mut(&(run_id.clone(), chat_id))
+                                            .filter(|d| !d.background && d.buf.trim().is_empty())
+                                            .map(|d| {
+                                                d.tick = d.tick.wrapping_add(1);
+                                                d.dirty = false;
+                                                d.last_edit = Instant::now();
+                                                DraftPushTarget {
+                                                    run_id: run_id.clone(),
+                                                    chat_id: d.chat_id,
+                                                    message_id: d.message_id,
+                                                    draft_id: d.draft_id,
+                                                    allow_native: d.allow_native_draft,
+                                                    preview: render_preview(d),
+                                                    reply_markup: None,
+                                                }
+                                            })
+                                    };
+                                    if let Some(target) = next_target {
+                                        push_draft_preview(
+                                            &out_http,
+                                            &out_base,
+                                            &out_app,
+                                            &out_drafts,
+                                            &out_use_native,
+                                            target,
+                                        )
+                                        .await;
+                                    }
                                 }
                             }
                             TgWork::FailSession { session_id, error } => {
                                 let removed = {
                                     let mut guard = out_drafts.lock().await;
-                                    let rids: Vec<String> = guard
+                                    let keys: Vec<(String, i64)> = guard
                                         .iter()
                                         .filter(|(_, d)| d.session_id == session_id)
-                                        .map(|(rid, _)| rid.clone())
+                                        .map(|(k, _)| k.clone())
                                         .collect();
-                                    rids.into_iter().filter_map(|rid| guard.remove(&rid)).collect::<Vec<_>>()
+                                    keys.into_iter()
+                                        .filter_map(|k| guard.remove(&k))
+                                        .collect::<Vec<_>>()
                                 };
-                                let chat_id = removed
-                                    .first()
-                                    .map(|d| d.chat_id)
-                                    .or_else(|| resolve_target_chat(&out_app, &session_id));
-                                let Some(chat_id) = chat_id else {
-                                    continue;
-                                };
-                                let _ = out_app.store.delete_kv(&tg_progress_key(&session_id, chat_id));
-                                let html = format_error_card_html(removed.first(), &error);
-                                if let Some(mid) = removed.first().and_then(|d| d.message_id)
-                                    && edit_html(&out_http, &out_base, chat_id, mid, &html).await.is_ok()
-                                {
-                                    continue;
+                                let mut seen_chats = HashSet::new();
+                                for d in &removed {
+                                    seen_chats.insert(d.chat_id);
+                                    let _ = out_app
+                                        .store
+                                        .delete_kv(&tg_progress_key(&session_id, d.chat_id));
+                                    if d.background {
+                                        let err_preview = clip_inline_preview(&error, 240);
+                                        let html = format!(
+                                            "<b>Error en segundo plano</b>\n<b>{}</b> · <code>{}</code>\n<blockquote><code>{}</code></blockquote>",
+                                            escape_html_text(&clip_inline_preview(&d.title, 48)),
+                                            escape_html_text(&d.session_id),
+                                            escape_html_text(&err_preview)
+                                        );
+                                        let markup = Some(json!({
+                                            "inline_keyboard": [[{
+                                                "text": "↻ Revisar",
+                                                "callback_data": format!("resume:{}", d.session_id)
+                                            }]]
+                                        }));
+                                        if let Some(mid) = d.message_id
+                                            && edit_html_with_markup(
+                                                &out_http,
+                                                &out_base,
+                                                d.chat_id,
+                                                mid,
+                                                &html,
+                                                markup.clone(),
+                                            )
+                                            .await
+                                            .is_ok()
+                                        {
+                                            continue;
+                                        }
+                                        let _ = send_html_with_markup(
+                                            &out_http, &out_base, d.chat_id, &html, markup,
+                                        )
+                                        .await;
+                                    } else {
+                                        let html = format_error_card_html(Some(d), &error);
+                                        if let Some(mid) = d.message_id
+                                            && edit_html(&out_http, &out_base, d.chat_id, mid, &html)
+                                                .await
+                                                .is_ok()
+                                        {
+                                            continue;
+                                        }
+                                        let _ = send_html(&out_http, &out_base, d.chat_id, &html).await;
+                                    }
                                 }
-                                let _ = send_html(&out_http, &out_base, chat_id, &html).await;
+                                if removed.is_empty() {
+                                    for chat_id in resolve_bound_tg_chats(&out_app, &session_id) {
+                                        if !seen_chats.insert(chat_id) {
+                                            continue;
+                                        }
+                                        let _ = out_app
+                                            .store
+                                            .delete_kv(&tg_progress_key(&session_id, chat_id));
+                                        let html = format_error_card_html(None, &error);
+                                        let _ = send_html(&out_http, &out_base, chat_id, &html).await;
+                                    }
+                                }
                             }
                             TgWork::FinishTurn {
                                 run_id,
@@ -765,35 +1026,98 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                 final_text,
                                 media,
                             } => {
-                                let draft = out_drafts.lock().await.remove(&run_id);
+                                let removed = {
+                                    let mut guard = out_drafts.lock().await;
+                                    let keys: Vec<(String, i64)> = guard
+                                        .keys()
+                                        .filter(|(rid, _)| rid == &run_id)
+                                        .cloned()
+                                        .collect();
+                                    keys.into_iter()
+                                        .filter_map(|k| guard.remove(&k))
+                                        .collect::<Vec<_>>()
+                                };
                                 if !route_includes(&route, ChannelKind::Telegram, source_channel) {
                                     continue;
                                 }
-                                let chat_id = draft
-                                    .as_ref()
-                                    .map(|d| d.chat_id)
-                                    .or_else(|| resolve_target_chat(&out_app, &session_id));
-                                let Some(chat_id) = chat_id else {
-                                    continue;
-                                };
-                                let _ = out_app.store.delete_kv(&tg_progress_key(&session_id, chat_id));
                                 let text = if final_text.trim().is_empty() {
                                     "El procesamiento terminó, pero no se generó ninguna respuesta."
                                         .to_string()
                                 } else {
                                     final_text
                                 };
-                                deliver_final_text(
-                                    &out_http,
-                                    &out_base,
-                                    &out_app,
-                                    chat_id,
-                                    draft.and_then(|d| d.message_id),
-                                    &text,
-                                )
-                                .await;
-                                for item in media {
-                                    let _ = send_media_file(&out_http, &out_base, chat_id, &item).await;
+                                let mut delivered = false;
+                                for d in removed {
+                                    delivered = true;
+                                    let _ = out_app
+                                        .store
+                                        .delete_kv(&tg_progress_key(&session_id, d.chat_id));
+                                    if d.background {
+                                        let snippet = clip_inline_preview(&text, 240);
+                                        let html = format!(
+                                            "<b>Tarea completada en segundo plano</b>\n<b>{}</b> · <code>{}</code>\n<blockquote>{}</blockquote>",
+                                            escape_html_text(&clip_inline_preview(&d.title, 48)),
+                                            escape_html_text(&session_id),
+                                            escape_html_text(&snippet)
+                                        );
+                                        let markup = Some(bg_result_markup(&session_id));
+                                        if let Some(mid) = d.message_id
+                                            && edit_html_with_markup(
+                                                &out_http,
+                                                &out_base,
+                                                d.chat_id,
+                                                mid,
+                                                &html,
+                                                markup.clone(),
+                                            )
+                                            .await
+                                            .is_ok()
+                                        {
+                                            continue;
+                                        }
+                                        let _ = send_html_with_markup(
+                                            &out_http, &out_base, d.chat_id, &html, markup,
+                                        )
+                                        .await;
+                                    } else {
+                                        deliver_final_text(
+                                            &out_http,
+                                            &out_base,
+                                            &out_app,
+                                            d.chat_id,
+                                            d.message_id,
+                                            &text,
+                                        )
+                                        .await;
+                                        for item in &media {
+                                            let _ = send_media_file(
+                                                &out_http, &out_base, d.chat_id, item,
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                }
+                                if !delivered {
+                                    for chat_id in resolve_bound_tg_chats(&out_app, &session_id) {
+                                        let _ = out_app
+                                            .store
+                                            .delete_kv(&tg_progress_key(&session_id, chat_id));
+                                        deliver_final_text(
+                                            &out_http,
+                                            &out_base,
+                                            &out_app,
+                                            chat_id,
+                                            None,
+                                            &text,
+                                        )
+                                        .await;
+                                        for item in &media {
+                                            let _ = send_media_file(
+                                                &out_http, &out_base, chat_id, item,
+                                            )
+                                            .await;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -833,7 +1157,18 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
             }
 
             if let Some(cb) = upd.get("callback_query") {
-                handle_callback_query(&app, &http, &base, &question_uis, cb).await;
+                handle_callback_query(
+                    &app,
+                    &http,
+                    &base,
+                    &drafts,
+                    &chat_sessions,
+                    &question_uis,
+                    &next_draft_id,
+                    &work_tx,
+                    cb,
+                )
+                .await;
                 continue;
             }
 
@@ -861,17 +1196,14 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
             }
 
             let peer_key = chat_id.to_string();
-            let active_session = match app.resolve_peer_session(
-                ChannelKind::Telegram,
-                &peer_key,
-                &app.cfg.channels.telegram.default_session,
-            ) {
-                Ok(s) => s,
-                Err(err) => {
-                    tracing::warn!(error = %err, "failed to resolve telegram session");
-                    continue;
-                }
-            };
+            let bound_session = app
+                .store
+                .get_channel_binding(ChannelKind::Telegram, &peer_key)
+                .ok()
+                .flatten();
+            if let Some(ref s) = bound_session {
+                chat_sessions.lock().await.insert(chat_id, s.clone());
+            }
 
             let mut text = msg
                 .get("text")
@@ -903,15 +1235,38 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                 &app,
                 &http,
                 &base,
+                &drafts,
+                &chat_sessions,
+                &question_uis,
+                &next_draft_id,
+                &work_tx,
                 chat_id,
                 &peer_key,
-                &active_session,
+                bound_session.as_deref(),
                 &text,
             )
             .await
             {
                 continue;
             }
+
+            let active_session = match bound_session {
+                Some(s) => s,
+                None => match app.resolve_peer_session(
+                    ChannelKind::Telegram,
+                    &peer_key,
+                    &app.cfg.channels.telegram.default_session,
+                ) {
+                    Ok(s) => {
+                        chat_sessions.lock().await.insert(chat_id, s.clone());
+                        s
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to resolve telegram session");
+                        continue;
+                    }
+                },
+            };
 
             // If this session has a pending `ask_question`, treat non-command text as the answer.
             if let Some(pq) = app.get_pending_question(&active_session).await {
@@ -1000,11 +1355,158 @@ async fn register_bot_commands(http: &Client, base: &str) {
     }
 }
 
+async fn park_telegram_chat_drafts(
+    drafts: &TgDraftMap,
+    work_tx: &mpsc::UnboundedSender<TgWork>,
+    chat_id: i64,
+    keep_session: Option<&str>,
+) -> usize {
+    let mut to_flush = Vec::new();
+    {
+        let mut guard = drafts.lock().await;
+        for ((rid, cid), d) in guard.iter_mut() {
+            if *cid != chat_id {
+                continue;
+            }
+            if keep_session.is_some_and(|keep| keep == d.session_id) {
+                continue;
+            }
+            if !d.background {
+                d.background = true;
+                d.allow_native_draft = false;
+                d.has_pushed_once = false;
+                d.dirty = true;
+                to_flush.push(rid.clone());
+            }
+        }
+    }
+    let count = to_flush.len();
+    for run_id in to_flush {
+        let _ = work_tx.send(TgWork::FlushDraft {
+            run_id,
+            chat_id: Some(chat_id),
+        });
+    }
+    count
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn attach_telegram_session(
+    app: &Arc<DaemonApp>,
+    http: &Client,
+    base: &str,
+    drafts: &TgDraftMap,
+    chat_sessions: &Arc<Mutex<HashMap<i64, String>>>,
+    question_uis: &Arc<Mutex<HashMap<String, QuestionUi>>>,
+    next_draft_seq: &Arc<AtomicI64>,
+    work_tx: &mpsc::UnboundedSender<TgWork>,
+    chat_id: i64,
+    peer_key: &str,
+    target_sid: &str,
+    edit_message_id: Option<i64>,
+) -> anyhow::Result<()> {
+    let current_sid = app
+        .store
+        .get_channel_binding(ChannelKind::Telegram, peer_key)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| target_sid.to_string());
+
+    let _ = app
+        .handle_command(
+            &current_sid,
+            ControlCommand::SwitchSession {
+                session_id: target_sid.to_string(),
+            },
+            ChannelKind::Telegram,
+        )
+        .await?;
+
+    let _ = park_telegram_chat_drafts(drafts, work_tx, chat_id, Some(target_sid)).await;
+    let _ = app
+        .store
+        .set_channel_binding(ChannelKind::Telegram, peer_key, target_sid, true);
+    chat_sessions
+        .lock()
+        .await
+        .insert(chat_id, target_sid.to_string());
+    let _ = app.store.delete_kv(&tg_progress_key(target_sid, chat_id));
+
+    let msg = build_resume_summary_html(app, target_sid, true).await;
+    if !msg.is_empty() {
+        if let Some(mid) = edit_message_id
+            && mid > 0
+            && msg.chars().count() < CHUNK_CHARS
+        {
+            if edit_html(http, base, chat_id, mid, &msg).await.is_err() {
+                let _ = send_html(http, base, chat_id, &msg).await;
+            }
+        } else {
+            let _ = send_html(http, base, chat_id, &msg).await;
+        }
+    }
+
+    // Re-promote or hydrate an active run for this session in real time without interrupting it.
+    let mut flush_run_id: Option<String> = None;
+    {
+        let mut guard = drafts.lock().await;
+        for ((rid, cid), d) in guard.iter_mut() {
+            if *cid == chat_id && d.session_id == target_sid {
+                d.background = false;
+                d.message_id = None;
+                d.allow_native_draft = app.cfg.channels.telegram.native_draft && chat_id > 0;
+                d.has_pushed_once = false;
+                d.dirty = true;
+                flush_run_id = Some(rid.clone());
+            }
+        }
+    }
+    if flush_run_id.is_none()
+        && let Some(snap) = app.active_run_snapshot(target_sid)
+        && let Ok(Some(sess)) = app.store.get_session(target_sid)
+    {
+        let rid = snap.run_id.clone();
+        let draft_id = allocate_draft_id(next_draft_seq);
+        let hydrated = draft_from_active_run(
+            target_sid,
+            &sess.title,
+            sess.steps,
+            chat_id,
+            draft_id,
+            snap,
+            app.cfg.channels.telegram.native_draft && chat_id > 0,
+        );
+        drafts.lock().await.insert((rid.clone(), chat_id), hydrated);
+        if app.is_run_active(target_sid, &rid) {
+            flush_run_id = Some(rid);
+        } else {
+            drafts.lock().await.remove(&(rid, chat_id));
+        }
+    }
+    if let Some(run_id) = flush_run_id {
+        let _ = work_tx.send(TgWork::FlushDraft {
+            run_id,
+            chat_id: Some(chat_id),
+        });
+    }
+
+    if let Some(pq) = app.get_pending_question(target_sid).await {
+        let _ = send_question_prompt(http, base, chat_id, &pq, question_uis).await;
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_callback_query(
     app: &Arc<DaemonApp>,
     http: &Client,
     base: &str,
+    drafts: &TgDraftMap,
+    chat_sessions: &Arc<Mutex<HashMap<i64, String>>>,
     question_uis: &Arc<Mutex<HashMap<String, QuestionUi>>>,
+    next_draft_seq: &Arc<AtomicI64>,
+    work_tx: &mpsc::UnboundedSender<TgWork>,
     cb: &Value,
 ) {
     let cb_id = cb.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -1054,29 +1556,30 @@ async fn handle_callback_query(
     }
 
     if let Some(target_sid) = data.strip_prefix("resume:") {
-        match app
-            .handle_command(
-                target_sid,
-                ControlCommand::SwitchSession {
-                    session_id: target_sid.to_string(),
-                },
-                ChannelKind::Telegram,
-            )
-            .await
+        let edit_target = cb
+            .pointer("/message/text")
+            .and_then(|v| v.as_str())
+            .is_some_and(|t| t.contains("Sesiones disponibles"))
+            .then_some(message_id)
+            .filter(|&id| id > 0);
+        match attach_telegram_session(
+            app,
+            http,
+            base,
+            drafts,
+            chat_sessions,
+            question_uis,
+            next_draft_seq,
+            work_tx,
+            chat_id,
+            &peer_key,
+            target_sid,
+            edit_target,
+        )
+        .await
         {
-            Ok(_) => {
-                let _ = app
-                    .store
-                    .set_channel_binding(ChannelKind::Telegram, &peer_key, target_sid, true);
+            Ok(()) => {
                 let _ = answer_callback(http, base, cb_id, "Sesión reanudada").await;
-                let msg = build_resume_summary_html(app, target_sid, true).await;
-                if !msg.is_empty() {
-                    if message_id > 0 && msg.chars().count() < CHUNK_CHARS {
-                        let _ = edit_html(http, base, chat_id, message_id, &msg).await;
-                    } else {
-                        let _ = send_html(http, base, chat_id, &msg).await;
-                    }
-                }
             }
             Err(err) => {
                 let _ = answer_callback(http, base, cb_id, "Error").await;
@@ -1133,11 +1636,13 @@ async fn handle_callback_query(
     }
 
     if let Some(qid) = data.strip_prefix("qs:") {
-        let selections_opt = {
+        let ui_info = {
             let guard = question_uis.lock().await;
-            guard.get(qid).map(|ui| ui.selections.clone())
+            guard
+                .get(qid)
+                .map(|ui| (ui.question.session_id.clone(), ui.selections.clone()))
         };
-        let Some(selections) = selections_opt else {
+        let Some((q_sid, selections)) = ui_info else {
             let _ = answer_callback(http, base, cb_id, "Pregunta expirada").await;
             return;
         };
@@ -1151,25 +1656,19 @@ async fn handle_callback_query(
             .await;
             return;
         }
-        if let Ok(active_sid) = app.resolve_peer_session(
-            ChannelKind::Telegram,
-            &peer_key,
-            &app.cfg.channels.telegram.default_session,
-        ) {
-            submit_question_callback(
-                app,
-                http,
-                base,
-                question_uis,
-                cb_id,
-                chat_id,
-                message_id,
-                &active_sid,
-                qid,
-                selections,
-            )
-            .await;
-        }
+        submit_question_callback(
+            app,
+            http,
+            base,
+            question_uis,
+            cb_id,
+            chat_id,
+            message_id,
+            &q_sid,
+            qid,
+            selections,
+        )
+        .await;
         return;
     }
 
@@ -1179,11 +1678,17 @@ async fn handle_callback_query(
             && let (Ok(qi), Ok(oi)) = (parts[1].parse::<usize>(), parts[2].parse::<usize>())
         {
             let qid = parts[0];
-            if let Ok(active_sid) = app.resolve_peer_session(
-                ChannelKind::Telegram,
-                &peer_key,
-                &app.cfg.channels.telegram.default_session,
-            ) {
+            let target_sid = {
+                let guard = question_uis.lock().await;
+                guard.get(qid).map(|ui| ui.question.session_id.clone())
+            }
+            .or_else(|| {
+                app.store
+                    .get_channel_binding(ChannelKind::Telegram, &peer_key)
+                    .ok()
+                    .flatten()
+            });
+            if let Some(active_sid) = target_sid {
                 let mut answers = Vec::new();
                 for idx in 0..=qi {
                     answers.push(if idx == qi { vec![oi] } else { Vec::new() });
@@ -1251,13 +1756,34 @@ async fn submit_question_callback(
     }
 }
 
+fn resolve_or_init_tg_session(
+    app: &DaemonApp,
+    peer_key: &str,
+    bound_session: Option<&str>,
+) -> anyhow::Result<String> {
+    if let Some(sid) = bound_session {
+        return Ok(sid.to_string());
+    }
+    app.resolve_peer_session(
+        ChannelKind::Telegram,
+        peer_key,
+        &app.cfg.channels.telegram.default_session,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_telegram_slash_command(
     app: &Arc<DaemonApp>,
     http: &Client,
     base: &str,
+    drafts: &TgDraftMap,
+    chat_sessions: &Arc<Mutex<HashMap<i64, String>>>,
+    question_uis: &Arc<Mutex<HashMap<String, QuestionUi>>>,
+    next_draft_seq: &Arc<AtomicI64>,
+    work_tx: &mpsc::UnboundedSender<TgWork>,
     chat_id: i64,
     peer_key: &str,
-    active_session: &str,
+    bound_session: Option<&str>,
     text: &str,
 ) -> bool {
     let trimmed = text.trim();
@@ -1280,9 +1806,279 @@ async fn handle_telegram_slash_command(
             let _ = send_html(http, base, chat_id, &html).await;
             true
         }
+        "/unbind" => {
+            drafts.lock().await.retain(|(_, cid), _| *cid != chat_id);
+            chat_sessions.lock().await.remove(&chat_id);
+            let _ = app
+                .store
+                .remove_channel_binding(ChannelKind::Telegram, peer_key);
+            let _ = send_html(
+                http,
+                base,
+                chat_id,
+                "<b>Sesión desvinculada.</b>\nNo recibirás mensajes de ninguna sesión hasta que escribas un mensaje o uses <code>/resume</code>.",
+            )
+            .await;
+            true
+        }
+        "/sessions" => {
+            send_sessions_picker(
+                app,
+                http,
+                base,
+                chat_id,
+                bound_session.unwrap_or(""),
+                false,
+            )
+            .await;
+            true
+        }
+        "/resume" | "/session" | "/attach" | "/switch" | "/bind" if arg.is_empty() => {
+            send_sessions_picker(
+                app,
+                http,
+                base,
+                chat_id,
+                bound_session.unwrap_or(""),
+                true,
+            )
+            .await;
+            true
+        }
+        "/resume" | "/session" | "/attach" | "/switch" | "/bind" => {
+            match resolve_session_target_arg(app, arg) {
+                Ok(target_id) => {
+                    if let Err(err) = attach_telegram_session(
+                        app,
+                        http,
+                        base,
+                        drafts,
+                        chat_sessions,
+                        question_uis,
+                        next_draft_seq,
+                        work_tx,
+                        chat_id,
+                        peer_key,
+                        &target_id,
+                        None,
+                    )
+                    .await
+                    {
+                        let _ = send_html(
+                            http,
+                            base,
+                            chat_id,
+                            &format!("<b>Error:</b> {}", escape_html_text(&format!("{err:#}"))),
+                        )
+                        .await;
+                    }
+                }
+                Err(err) => {
+                    let _ = send_html(
+                        http,
+                        base,
+                        chat_id,
+                        &format!("<b>Error:</b> {}", escape_html_text(&format!("{err:#}"))),
+                    )
+                    .await;
+                }
+            }
+            true
+        }
+        "/new" => {
+            let parked = park_telegram_chat_drafts(drafts, work_tx, chat_id, None).await;
+            let prev_sid = bound_session.unwrap_or("main");
+            let session_id = (!arg.is_empty()).then(|| arg.to_string());
+            match app
+                .handle_command(
+                    prev_sid,
+                    ControlCommand::NewSession {
+                        session_id,
+                        cwd: None,
+                    },
+                    ChannelKind::Telegram,
+                )
+                .await
+            {
+                Ok(reply) => {
+                    let mut body = format!(
+                        "<b>Nueva sesión iniciada</b>\n<code>{}</code>",
+                        escape_html_text(&reply)
+                    );
+                    if let Some(start) = reply.find('\'')
+                        && let Some(end) = reply[start + 1..].find('\'')
+                    {
+                        let new_id = &reply[start + 1..start + 1 + end];
+                        let _ = app.store.set_channel_binding(
+                            ChannelKind::Telegram,
+                            peer_key,
+                            new_id,
+                            false,
+                        );
+                        chat_sessions
+                            .lock()
+                            .await
+                            .insert(chat_id, new_id.to_string());
+                    }
+                    if parked > 0 {
+                        let _ = write!(
+                            body,
+                            "\n\n<i>{} tarea(s) anterior(es) continúan en segundo plano sin cancelarse. Usa /tasks o los botones para volver.</i>",
+                            parked
+                        );
+                    }
+                    let _ = send_html(http, base, chat_id, &body).await;
+                }
+                Err(err) => {
+                    let _ = send_html(
+                        http,
+                        base,
+                        chat_id,
+                        &format!("<b>Error:</b> {}", escape_html_text(&format!("{err:#}"))),
+                    )
+                    .await;
+                }
+            }
+            true
+        }
+        "/tasks" => {
+            let active_runs = app.list_active_runs();
+            let mut html = String::from("<b>Tareas y ejecuciones activas</b>");
+            let mut kb_rows: Vec<Vec<Value>> = Vec::new();
+
+            if let Some(active_sid) = bound_session
+                && let Ok(Some(s)) = app.store.get_session(active_sid)
+            {
+                let subs = app.list_subagents_for_session(active_sid).await;
+                let jobs = app.list_background_tasks_for_session(active_sid).await;
+                let _ = write!(
+                    html,
+                    "\n\n<b>Sesión actual:</b> <b>{}</b> · <code>{}</code>",
+                    escape_html_text(&s.title),
+                    escape_html_text(&s.id)
+                );
+                if !s.steps.is_empty() {
+                    let (done, total, _) = steps_progress_summary(&s.steps);
+                    let pct = (done * 100) / total.max(1);
+                    let filled = (done * 10) / total.max(1);
+                    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled));
+                    let _ = write!(
+                        html,
+                        "\n<b>Progreso:</b> <code>[{bar}]</code> {done}/{total} ({pct}%)"
+                    );
+                    for st in &s.steps {
+                        let _ = write!(
+                            html,
+                            "\n• {} {}",
+                            st.status.symbol(),
+                            escape_html_text(&st.title)
+                        );
+                    }
+                }
+                if !subs.is_empty() {
+                    let _ = write!(html, "\n\n<b>Subagentes ({}):</b>", subs.len());
+                    for sub in &subs {
+                        let sym = match sub.status {
+                            SubagentStatus::Running => "◐",
+                            SubagentStatus::Waiting | SubagentStatus::Completed => "✓",
+                            SubagentStatus::Failed | SubagentStatus::Killed => "✗",
+                        };
+                        let wt = if sub.workspace == "worktree" {
+                            " [wt]"
+                        } else {
+                            ""
+                        };
+                        let _ = write!(
+                            html,
+                            "\n• {sym} <b>{}</b> (<code>{}</code>){wt} — {:?}",
+                            escape_html_text(&sub.role),
+                            escape_html_text(&sub.type_name),
+                            sub.status
+                        );
+                    }
+                }
+                if !jobs.is_empty() {
+                    let _ = write!(
+                        html,
+                        "\n\n<b>Procesos en segundo plano ({}):</b>",
+                        jobs.len()
+                    );
+                    for j in &jobs {
+                        let status = if j.running {
+                            format!("en ejecución · {}s", j.elapsed_secs)
+                        } else {
+                            format!("exit={}", j.exit_code.unwrap_or(0))
+                        };
+                        let _ = write!(
+                            html,
+                            "\n• <code>{}</code> ({status}) — <code>{}</code>",
+                            escape_html_text(&j.id),
+                            escape_html_text(&j.command)
+                        );
+                    }
+                }
+                if s.steps.is_empty() && subs.is_empty() && jobs.is_empty() {
+                    html.push_str("\nSin checklist ni subprocesos en la sesión actual.");
+                }
+            } else {
+                html.push_str("\n\n<i>Chat sin sesión vinculada actualmente.</i>");
+            }
+
+            if !active_runs.is_empty() {
+                let _ = write!(
+                    html,
+                    "\n\n<b>Ejecuciones vivas en el daemon ({}):</b>",
+                    active_runs.len()
+                );
+                for run in &active_runs {
+                    let is_current = bound_session == Some(run.session_id.as_str());
+                    let tag = if is_current { " [actual]" } else { "" };
+                    let elapsed = format_elapsed(instant_from_rfc3339(&run.started_at).elapsed());
+                    let step_info = if run.total_steps > 0 {
+                        let pct = (run.done_steps * 100) / run.total_steps.max(1);
+                        format!(" · plan {}/{} ({pct}%)", run.done_steps, run.total_steps)
+                    } else if let Some(tool) = run.active_tool.as_deref() {
+                        format!(" · {}", short_tool_name(tool))
+                    } else {
+                        String::new()
+                    };
+                    let _ = write!(
+                        html,
+                        "\n• <b>{}</b>{tag} · <code>{}</code>\n  <i>{} · {}{}</i>",
+                        escape_html_text(&clip_inline_preview(&run.title, 44)),
+                        escape_html_text(&run.session_id),
+                        escape_html_text(format_channel_label(run.origin_channel)),
+                        elapsed,
+                        escape_html_text(&step_info)
+                    );
+                    if !is_current {
+                        let btn_label = format!(
+                            "↻ Seguir: {}",
+                            clip_inline_preview(&run.title, 36)
+                        );
+                        kb_rows.push(vec![json!({
+                            "text": btn_label,
+                            "callback_data": format!("resume:{}", run.session_id)
+                        })]);
+                    }
+                }
+            }
+
+            let markup = (!kb_rows.is_empty()).then(|| json!({ "inline_keyboard": kb_rows }));
+            let _ = send_html_with_markup(http, base, chat_id, &html, markup).await;
+            true
+        }
         "/status" => {
-            if let Ok(Some(s)) = app.store.get_session(active_session) {
-                let running = app.is_session_running(active_session).await;
+            let Ok(active_session) = resolve_or_init_tg_session(app, peer_key, bound_session)
+            else {
+                return true;
+            };
+            chat_sessions
+                .lock()
+                .await
+                .insert(chat_id, active_session.clone());
+            if let Ok(Some(s)) = app.store.get_session(&active_session) {
+                let running = app.is_session_running(&active_session).await;
                 let done = s
                     .steps
                     .iter()
@@ -1294,9 +2090,9 @@ async fn handle_telegram_slash_command(
                 let active_ctx = s.usage.active_context_tokens();
                 let max_ctx = app.cfg.prompt.context_window_tokens.max(1) as u64;
                 let ctx_pct = (active_ctx as f64 / max_ctx as f64) * 100.0;
-                let state_str = if running { "Sí ⚡" } else { "No" };
+                let state_str = if running { "En curso" } else { "Inactivo" };
                 let html = format!(
-                    "📊 <b>Estado de Kaede</b>\n\n\
+                    "<b>Estado de Kaede</b>\n\n\
                      <b>ID de sesión:</b> <code>{}</code>\n\
                      <b>Título:</b> {}\n\
                      <b>Modo:</b> <code>{}</code>\n\
@@ -1331,141 +2127,6 @@ async fn handle_telegram_slash_command(
             }
             true
         }
-        "/sessions" => {
-            send_sessions_picker(app, http, base, chat_id, active_session, false).await;
-            true
-        }
-        "/resume" | "/session" | "/attach" | "/switch" | "/bind" if arg.is_empty() => {
-            send_sessions_picker(app, http, base, chat_id, active_session, true).await;
-            true
-        }
-        "/resume" => {
-            // Support `/resume <1-based index>` just like Hermes, OR `/resume <session_id>`.
-            let target_id = if let Ok(idx) = arg.parse::<usize>()
-                && idx >= 1
-                && let Ok(list) = app.store.list_sessions()
-                && let Some(chosen) = list.get(idx - 1)
-            {
-                chosen.id.clone()
-            } else {
-                arg.to_string()
-            };
-            match app
-                .handle_command(
-                    active_session,
-                    ControlCommand::SwitchSession {
-                        session_id: target_id.clone(),
-                    },
-                    ChannelKind::Telegram,
-                )
-                .await
-            {
-                Ok(_) => {
-                    let _ = app.store.set_channel_binding(
-                        ChannelKind::Telegram,
-                        peer_key,
-                        &target_id,
-                        true,
-                    );
-                    let html = build_resume_summary_html(app, &target_id, true).await;
-                    if !html.is_empty() {
-                        let _ = send_html(http, base, chat_id, &html).await;
-                    }
-                }
-                Err(err) => {
-                    let _ = send_html(
-                        http,
-                        base,
-                        chat_id,
-                        &format!("⚠️ <b>Error:</b> {}", escape_html_text(&format!("{err:#}"))),
-                    )
-                    .await;
-                }
-            }
-            true
-        }
-        "/tasks" => {
-            if let Ok(Some(s)) = app.store.get_session(active_session) {
-                let subs = app.list_subagents_for_session(active_session).await;
-                let jobs = app.list_background_tasks_for_session(active_session).await;
-                let mut html = format!(
-                    "🤖 <b>Tareas y progreso activos</b>\n\n<b>Sesión:</b> <code>{}</code>",
-                    escape_html_text(&s.id)
-                );
-                if !s.steps.is_empty() {
-                    let total = s.steps.len();
-                    let done = s
-                        .steps
-                        .iter()
-                        .filter(|st| matches!(st.status, StepStatus::Done | StepStatus::Skipped))
-                        .count();
-                    let pct = (done * 100) / total.max(1);
-                    let filled = (done * 10) / total.max(1);
-                    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled));
-                    let _ = write!(html, "\n<b>Progreso:</b> <code>[{bar}]</code> {done}/{total} ({pct}%)");
-                    for st in &s.steps {
-                        let _ = write!(
-                            html,
-                            "\n• {} {}",
-                            st.status.symbol(),
-                            escape_html_text(&st.title)
-                        );
-                    }
-                }
-                if !subs.is_empty() {
-                    let _ = write!(html, "\n\n<b>Subagentes ({}):</b>", subs.len());
-                    for sub in &subs {
-                        let sym = match sub.status {
-                            SubagentStatus::Running => "◐",
-                            SubagentStatus::Waiting | SubagentStatus::Completed => "✓",
-                            SubagentStatus::Failed | SubagentStatus::Killed => "✗",
-                        };
-                        let wt = if sub.workspace == "worktree" { " [wt]" } else { "" };
-                        let _ = write!(
-                            html,
-                            "\n• {sym} <b>{}</b> (<code>{}</code>){wt} — {:?}",
-                            escape_html_text(&sub.role),
-                            escape_html_text(&sub.type_name),
-                            sub.status
-                        );
-                    }
-                }
-                if !jobs.is_empty() {
-                    let _ = write!(html, "\n\n<b>Procesos en segundo plano ({}):</b>", jobs.len());
-                    for j in &jobs {
-                        let status = if j.running {
-                            format!("en ejecución · {}s", j.elapsed_secs)
-                        } else {
-                            format!("exit={}", j.exit_code.unwrap_or(0))
-                        };
-                        let _ = write!(
-                            html,
-                            "\n• <code>{}</code> ({status}) — <code>{}</code>",
-                            escape_html_text(&j.id),
-                            escape_html_text(&j.command)
-                        );
-                    }
-                }
-                if s.steps.is_empty() && subs.is_empty() && jobs.is_empty() {
-                    html.push_str("\nNo hay checklist ni tareas en ejecución.");
-                }
-                let _ = send_html(http, base, chat_id, &html).await;
-            }
-            true
-        }
-        "/unbind" => {
-            let _ = app
-                .store
-                .remove_channel_binding(ChannelKind::Telegram, peer_key);
-            let _ = send_html(
-                http,
-                base,
-                chat_id,
-                "✨ <b>Sesión desvinculada.</b>\nEl próximo mensaje iniciará una conversación nueva y limpia.",
-            )
-            .await;
-            true
-        }
         "/btw" => {
             if arg.is_empty() {
                 let _ = send_html(
@@ -1476,16 +2137,23 @@ async fn handle_telegram_slash_command(
                 )
                 .await;
             } else {
+                let Ok(active_session) = resolve_or_init_tg_session(app, peer_key, bound_session)
+                else {
+                    return true;
+                };
+                chat_sessions
+                    .lock()
+                    .await
+                    .insert(chat_id, active_session.clone());
                 let btw_app = Arc::clone(app);
                 let btw_http = http.clone();
                 let btw_base = base.to_string();
-                let btw_sid = active_session.to_string();
                 let btw_q = arg.to_string();
                 tokio::spawn(async move {
-                    match btw_app.run_btw(&btw_sid, &btw_q).await {
+                    match btw_app.run_btw(&active_session, &btw_q).await {
                         Ok(ans) => {
                             let body = format!(
-                                "💬 <b>/btw:</b> <i>{}</i>\n\n{}",
+                                "<b>/btw:</b> <i>{}</i>\n\n{}",
                                 escape_html_text(&btw_q),
                                 to_telegram_html(&ans)
                             );
@@ -1496,7 +2164,7 @@ async fn handle_telegram_slash_command(
                                 &btw_http,
                                 &btw_base,
                                 chat_id,
-                                &format!("⚠️ <b>Error /btw:</b> {}", escape_html_text(&format!("{err:#}"))),
+                                &format!("<b>Error /btw:</b> {}", escape_html_text(&format!("{err:#}"))),
                             )
                             .await;
                         }
@@ -1507,34 +2175,36 @@ async fn handle_telegram_slash_command(
         }
         _ => {
             if let Some(parsed) = parse_control_command(text) {
+                let Ok(active_session) = resolve_or_init_tg_session(app, peer_key, bound_session)
+                else {
+                    return true;
+                };
+                chat_sessions
+                    .lock()
+                    .await
+                    .insert(chat_id, active_session.clone());
                 match app
-                    .handle_command(active_session, parsed.clone(), ChannelKind::Telegram)
+                    .handle_command(&active_session, parsed.clone(), ChannelKind::Telegram)
                     .await
                 {
                     Ok(reply) => {
-                        match parsed {
-                            ControlCommand::SwitchSession { ref session_id } => {
-                                let _ = app.store.set_channel_binding(
-                                    ChannelKind::Telegram,
-                                    peer_key,
-                                    session_id,
-                                    true,
-                                );
-                            }
-                            ControlCommand::NewSession { .. } => {
-                                if let Some(start) = reply.find('\'')
-                                    && let Some(end) = reply[start + 1..].find('\'')
-                                {
-                                    let new_id = &reply[start + 1..start + 1 + end];
-                                    let _ = app.store.set_channel_binding(
-                                        ChannelKind::Telegram,
-                                        peer_key,
-                                        new_id,
-                                        false,
-                                    );
-                                }
-                            }
-                            _ => {}
+                        if let ControlCommand::SwitchSession { ref session_id } = parsed {
+                            let _ = attach_telegram_session(
+                                app,
+                                http,
+                                base,
+                                drafts,
+                                chat_sessions,
+                                question_uis,
+                                next_draft_seq,
+                                work_tx,
+                                chat_id,
+                                peer_key,
+                                session_id,
+                                None,
+                            )
+                            .await;
+                            return true;
                         }
                         let formatted = format_command_reply_html(&parsed, &reply);
                         let _ = send_html(http, base, chat_id, &formatted).await;
@@ -1544,7 +2214,7 @@ async fn handle_telegram_slash_command(
                             http,
                             base,
                             chat_id,
-                            &format!("⚠️ <b>Error:</b> {}", escape_html_text(&format!("{err:#}"))),
+                            &format!("<b>Error:</b> {}", escape_html_text(&format!("{err:#}"))),
                         )
                         .await;
                     }
@@ -1556,7 +2226,7 @@ async fn handle_telegram_slash_command(
                     base,
                     chat_id,
                     &format!(
-                        "⚠️ Comando desconocido: <code>{}</code>\nUsa /help para ver los comandos disponibles.",
+                        "Comando desconocido: <code>{}</code>\nUsa /help para ver los comandos disponibles.",
                         escape_html_text(&cmd)
                     ),
                 )
@@ -1649,12 +2319,17 @@ async fn build_resume_summary_html(app: &DaemonApp, sid: &str, switched: bool) -
     };
     let subs = app.list_subagents_for_session(sid).await;
     let jobs = app.list_background_tasks_for_session(sid).await;
+    let active_snap = app.active_run_snapshot(sid);
     let msgs = app.store.get_messages(sid, Some(12)).unwrap_or_default();
 
     let heading = if switched {
-        "↻ <b>Sesión reanudada</b>"
+        if active_snap.is_some() {
+            "<b>Sesión reanudada · En ejecución</b>"
+        } else {
+            "<b>Sesión reanudada</b>"
+        }
     } else {
-        "💬 <b>Sesión actual</b>"
+        "<b>Sesión actual</b>"
     };
     let mut html = format!(
         "{heading}\n\
@@ -1667,13 +2342,27 @@ async fn build_resume_summary_html(app: &DaemonApp, sid: &str, switched: bool) -
         escape_html_text(&s.cwd),
     );
 
+    if let Some(ref snap) = active_snap {
+        let elapsed = format_elapsed(instant_from_rfc3339(&snap.started_at).elapsed());
+        let origin = snap
+            .origin_channel
+            .map(format_channel_label)
+            .unwrap_or("Sesión");
+        let tool_tag = snap
+            .active_tool_name
+            .as_deref()
+            .map(|t| format!(" · herramienta {}", short_tool_name(t)))
+            .unwrap_or_default();
+        let _ = write!(
+            html,
+            "\n<i>Estado en vivo: activa desde {origin} · {elapsed}{tool_tag}</i>"
+        );
+    }
+
     if !s.steps.is_empty() {
-        let done = s
-            .steps
-            .iter()
-            .filter(|st| matches!(st.status, StepStatus::Done | StepStatus::Skipped))
-            .count();
-        let _ = write!(html, "\n\n<b>Tareas ({done}/{}):</b>", s.steps.len());
+        let (done, total, _) = steps_progress_summary(&s.steps);
+        let pct = (done * 100) / total.max(1);
+        let _ = write!(html, "\n\n<b>Tareas ({done}/{total} · {pct}%):</b>");
         for st in s.steps.iter().take(6) {
             let _ = write!(
                 html,
@@ -1739,11 +2428,16 @@ async fn build_sessions_picker(
     page: usize,
 ) -> Option<(String, Option<Value>, usize, usize)> {
     let list = app.store.list_sessions().ok()?;
+    let active_runs = app.list_active_runs();
+    let running_map: HashMap<&str, &kaede_core::protocol::ActiveRunInfo> = active_runs
+        .iter()
+        .map(|r| (r.session_id.as_str(), r))
+        .collect();
     let total = list.len();
     let (start, end, page, total_pages) = sessions_page_bounds(total, page);
 
     let mut html = String::new();
-    if show_current_context {
+    if show_current_context && !active_session.is_empty() {
         let current = build_resume_summary_html(app, active_session, false).await;
         if !current.is_empty() {
             html.push_str(&current);
@@ -1753,18 +2447,31 @@ async fn build_sessions_picker(
     if total_pages > 1 {
         let _ = writeln!(
             html,
-            "📋 <b>Sesiones disponibles</b> · página {}/{} de {total}",
+            "<b>Sesiones disponibles</b> · página {}/{} de {total}",
             page + 1,
             total_pages
         );
     } else {
-        html.push_str("📋 <b>Sesiones disponibles</b>\n");
+        html.push_str("<b>Sesiones disponibles</b>\n");
     }
 
     let mut kb_rows: Vec<Vec<Value>> = Vec::new();
     for (offset, s) in list[start..end].iter().enumerate() {
         let idx = start + offset;
-        let mark = if s.id == active_session { "📌 " } else { "" };
+        let run_info = running_map.get(s.id.as_str()).copied();
+        let mark = match (s.id == active_session, run_info) {
+            (true, Some(_)) => "[actual · activa] ",
+            (true, None) => "[actual] ",
+            (false, Some(r)) => {
+                // Keep concise channel tag for live background runs.
+                if r.origin_channel == ChannelKind::Telegram {
+                    "[en curso] "
+                } else {
+                    "[en curso · otro canal] "
+                }
+            }
+            (false, None) => "",
+        };
         let tasks_tag = if s.steps.is_empty() {
             String::new()
         } else {
@@ -1773,11 +2480,15 @@ async fn build_sessions_picker(
                 .iter()
                 .filter(|st| matches!(st.status, StepStatus::Done | StepStatus::Skipped))
                 .count();
-            format!(" · tareas {done}/{}", s.steps.len())
+            let pct = (done * 100) / s.steps.len().max(1);
+            format!(" · plan {done}/{} ({pct}%)", s.steps.len())
         };
+        let run_tag = run_info
+            .map(|r| format!(" · {}", format_channel_label(r.origin_channel)))
+            .unwrap_or_default();
         let _ = write!(
             html,
-            "\n{}. {mark}<b>{}</b> · <code>{}</code>\n   <i>{} msgs{tasks_tag} · {} · {}</i>",
+            "\n{}. {mark}<b>{}</b> · <code>{}</code>\n   <i>{} msgs{tasks_tag}{run_tag} · {} · {}</i>",
             idx + 1,
             escape_html_text(&s.title),
             escape_html_text(&s.id),
@@ -1786,7 +2497,12 @@ async fn build_sessions_picker(
             escape_html_text(&s.cwd),
         );
         // Button label: title only (Telegram caps button text at 64 chars).
-        let label = format!("{}. {}", idx + 1, clip_inline_preview(&s.title, 40));
+        let run_prefix = if run_info.is_some() { "[Activa] " } else { "" };
+        let label = format!(
+            "{}. {run_prefix}{}",
+            idx + 1,
+            clip_inline_preview(&s.title, 34)
+        );
         kb_rows.push(vec![json!({
             "text": label,
             "callback_data": format!("resume:{}", s.id)
@@ -1913,14 +2629,16 @@ async fn send_question_prompt(
     chat_id: i64,
     q: &PendingQuestion,
     question_uis: &Arc<Mutex<HashMap<String, QuestionUi>>>,
-) {
+) -> Option<i64> {
     let ui = QuestionUi {
         question: q.clone(),
         selections: vec![Vec::new(); q.questions.len()],
     };
     let (html, markup) = render_question_html_and_markup(&ui);
     question_uis.lock().await.insert(q.id.clone(), ui);
-    let _ = send_html_with_markup(http, base, chat_id, &html, markup).await;
+    send_html_with_markup(http, base, chat_id, &html, markup)
+        .await
+        .ok()
 }
 
 fn is_allowed_telegram(app: &DaemonApp, user_id: i64, chat_id: i64) -> bool {
@@ -1931,21 +2649,118 @@ fn is_allowed_telegram(app: &DaemonApp, user_id: i64, chat_id: i64) -> bool {
     tg.allowed_users.contains(&user_id) || tg.allowed_chats.contains(&chat_id)
 }
 
-fn resolve_target_chat(app: &DaemonApp, session_id: &str) -> Option<i64> {
-    if let Ok(bindings) = app.store.list_bindings_for_session(session_id) {
-        for (ch, peer) in bindings {
-            if ch == "telegram"
-                && let Ok(id) = peer.parse::<i64>()
-            {
-                return Some(id);
-            }
+fn resolve_bound_tg_chats(app: &DaemonApp, session_id: &str) -> Vec<i64> {
+    resolve_bound_peers(app, ChannelKind::Telegram, session_id)
+        .into_iter()
+        .filter_map(|p| p.parse::<i64>().ok())
+        .collect()
+}
+
+fn bg_switch_markup(session_id: &str) -> Value {
+    json!({
+        "inline_keyboard": [[{
+            "text": "↻ Volver",
+            "callback_data": format!("resume:{session_id}")
+        }]]
+    })
+}
+
+fn bg_result_markup(session_id: &str) -> Value {
+    json!({
+        "inline_keyboard": [[{
+            "text": "↻ Ver resultado",
+            "callback_data": format!("resume:{session_id}")
+        }]]
+    })
+}
+
+fn draft_from_active_run(
+    session_id: &str,
+    title: &str,
+    steps: Vec<StepItem>,
+    chat_id: i64,
+    draft_id: i64,
+    snap: ActiveRunSnapshot,
+    allow_native_draft: bool,
+) -> ActiveDraft {
+    let started = instant_from_rfc3339(&snap.started_at);
+    let activity = if let Some(ref tool_name) = snap.active_tool_name {
+        let tool_started = snap
+            .active_tool_started_at
+            .as_deref()
+            .map(instant_from_rfc3339)
+            .unwrap_or(started);
+        Activity::Tool {
+            name: tool_name.clone(),
+            started: tool_started,
         }
+    } else if !snap.live_text.is_empty() {
+        Activity::Writing
+    } else {
+        Activity::Thinking
+    };
+    let last_tool_running = snap.active_tool_name.is_some();
+    ActiveDraft {
+        session_id: session_id.to_string(),
+        title: title.to_string(),
+        chat_id,
+        draft_id,
+        message_id: None,
+        allow_native_draft,
+        has_pushed_once: false,
+        background: false,
+        buf: snap.live_text,
+        last_edit: Instant::now() - Duration::from_secs(2),
+        started,
+        activity,
+        last_tool_name: snap.active_tool_name,
+        last_tool_command: snap.active_tool_command,
+        last_tool_running,
+        steps,
+        recent_actions: snap.recent_actions,
+        tool_count: snap.tool_count,
+        status_title: snap.status_title,
+        retry_note: snap.retry_note,
+        tick: 0,
+        dirty: true,
     }
-    app.cfg.channels.telegram.home_chat_id
+}
+
+fn render_background_preview(draft: &ActiveDraft) -> String {
+    let elapsed = format_elapsed(draft.started.elapsed());
+    let (done, total, active_step) = steps_progress_summary(&draft.steps);
+    let progress = if total > 0 {
+        let pct = (done * 100) / total;
+        if let Some(step) = active_step {
+            format!("Plan {done}/{total} ({pct}%) · {}", clip_inline_preview(step, 56))
+        } else {
+            format!("Plan {done}/{total} ({pct}%)")
+        }
+    } else if let Some(ref tool) = draft.last_tool_name {
+        if draft.last_tool_running {
+            format!("Ejecutando {}", short_tool_name(tool))
+        } else {
+            format!("En ejecución · {}", short_tool_name(tool))
+        }
+    } else if !draft.buf.trim().is_empty() {
+        "Escribiendo respuesta en segundo plano".to_string()
+    } else {
+        "Trabajando en segundo plano".to_string()
+    };
+    format!(
+        "<b>En segundo plano · {}</b>\n<code>{}</code> · <i>{}</i>\n<i>{}</i>",
+        escape_html_text(&clip_inline_preview(&draft.title, 48)),
+        escape_html_text(&draft.session_id),
+        elapsed,
+        escape_html_text(&progress),
+    )
 }
 
 /// Construye el borrador animado de progreso sin emojis ni spinner, manteniendo el comando al final hasta el siguiente.
 fn render_preview(draft: &ActiveDraft) -> String {
+    if draft.background {
+        return render_background_preview(draft);
+    }
     let badge = draft
         .step_badge()
         .map(|b| format!(" · {b}"))
@@ -1987,7 +2802,7 @@ fn render_preview(draft: &ActiveDraft) -> String {
     };
 
     if let Some(ref note) = draft.retry_note {
-        let label = draft.status_title.unwrap_or("Estado");
+        let label = draft.status_title.as_deref().unwrap_or("Estado");
         let _ = write!(
             html,
             "\n\n<b>{label}</b>\n<blockquote><i>{}</i></blockquote>",
@@ -2120,18 +2935,20 @@ async fn deliver_final_text(
     // etiqueta por la mitad y la Bot API rechaza el mensaje.
     let chunks = split_markdown_chunks(text, CHUNK_CHARS);
     for (idx, chunk) in chunks.iter().enumerate() {
+        // El mensaje final NUNCA se descarta. Antes, si el cooldown 429 pasaba
+        // de 12s se hacia `break` y la respuesta se perdia: el usuario veia
+        // que Telegram dejaba de reportar justo al terminar la tarea. Ahora se
+        // espera el cooldown completo (con tope) y se reintenta.
         if let Some(rem) = tg_chat_cooldown_remaining(chat_id) {
-            if rem <= Duration::from_secs(12) {
-                tokio::time::sleep(rem).await;
-            } else {
-                persist_tg_rate_limit(&app.store, chat_id, rem.as_secs());
-                tracing::warn!(
-                    chat_id,
-                    cooldown_secs = rem.as_secs(),
-                    "Telegram send_html paused during active 429 cooldown"
-                );
-                break;
-            }
+            const MAX_WAIT: Duration = Duration::from_secs(90);
+            let wait = rem.min(MAX_WAIT);
+            tracing::info!(
+                chat_id,
+                cooldown_secs = rem.as_secs(),
+                wait_secs = wait.as_secs(),
+                "Telegram: esperando cooldown 429 antes de entregar el mensaje final"
+            );
+            tokio::time::sleep(wait).await;
         }
         let html = to_telegram_html(chunk);
         if idx == 0
@@ -2143,8 +2960,20 @@ async fn deliver_final_text(
         if let Err(err) = send_html(http, base, chat_id, &html).await {
             if let Some(rem) = tg_chat_cooldown_remaining(chat_id) {
                 persist_tg_rate_limit(&app.store, chat_id, rem.as_secs());
+                // Un ultimo intento tras el cooldown: perder la respuesta
+                // final es peor que esperar unos segundos de mas.
+                let wait = rem.min(Duration::from_secs(90));
+                tokio::time::sleep(wait).await;
+                if let Err(err2) = send_html(http, base, chat_id, &html).await {
+                    tracing::warn!(
+                        chat_id,
+                        error = %err2,
+                        "Telegram send_html failed again after cooldown; mensaje final perdido"
+                    );
+                }
+            } else {
+                tracing::warn!(chat_id, error = %err, "Telegram send_html failed");
             }
-            tracing::warn!(chat_id, error = %err, "Telegram send_html failed");
         }
     }
 }
@@ -2348,15 +3177,22 @@ async fn push_draft_preview(
     http: &Client,
     base: &str,
     app: &DaemonApp,
-    drafts: &Arc<Mutex<HashMap<String, ActiveDraft>>>,
+    drafts: &TgDraftMap,
     use_native_draft: &Arc<AtomicBool>,
     target: DraftPushTarget,
 ) {
     if tg_chat_cooldown_remaining(target.chat_id).is_some() {
         return;
     }
+    let key = (target.run_id.clone(), target.chat_id);
     if let Some(id) = target.message_id {
-        if let Err(err) = edit_html(http, base, target.chat_id, id, &target.preview).await {
+        let res = if let Some(ref rm) = target.reply_markup {
+            edit_html_with_markup(http, base, target.chat_id, id, &target.preview, Some(rm.clone()))
+                .await
+        } else {
+            edit_html(http, base, target.chat_id, id, &target.preview).await
+        };
+        if let Err(err) = res {
             if let Some(rem) = tg_chat_cooldown_remaining(target.chat_id) {
                 persist_tg_rate_limit(&app.store, target.chat_id, rem.as_secs());
             }
@@ -2364,7 +3200,7 @@ async fn push_draft_preview(
             // If old persisted message_id was deleted or invalid, clear it so a fresh card can be sent.
             if lower.contains("message to edit not found") || lower.contains("message_id_invalid") {
                 let mut guard = drafts.lock().await;
-                if let Some(d) = guard.get_mut(&target.run_id) {
+                if let Some(d) = guard.get_mut(&key) {
                     let _ = app.store.delete_kv(&tg_progress_key(&d.session_id, d.chat_id));
                     d.message_id = None;
                     d.has_pushed_once = false;
@@ -2380,7 +3216,7 @@ async fn push_draft_preview(
         match send_message_draft(http, base, target.chat_id, target.draft_id, &target.preview).await {
             Ok(()) => {
                 let mut guard = drafts.lock().await;
-                if let Some(d) = guard.get_mut(&target.run_id) {
+                if let Some(d) = guard.get_mut(&key) {
                     d.has_pushed_once = true;
                 }
                 return;
@@ -2399,7 +3235,7 @@ async fn push_draft_preview(
                     use_native_draft.store(false, Ordering::Relaxed);
                 }
                 let mut guard = drafts.lock().await;
-                if let Some(d) = guard.get_mut(&target.run_id) {
+                if let Some(d) = guard.get_mut(&key) {
                     d.allow_native_draft = false;
                 }
             }
@@ -2413,10 +3249,15 @@ async fn push_draft_preview(
         }
     }
 
-    match send_html(http, base, target.chat_id, &target.preview).await {
+    let send_res = if target.reply_markup.is_some() {
+        send_html_with_markup(http, base, target.chat_id, &target.preview, target.reply_markup).await
+    } else {
+        send_html(http, base, target.chat_id, &target.preview).await
+    };
+    match send_res {
         Ok(new_mid) => {
             let mut guard = drafts.lock().await;
-            if let Some(d) = guard.get_mut(&target.run_id) {
+            if let Some(d) = guard.get_mut(&key) {
                 d.message_id = Some(new_mid);
                 d.has_pushed_once = true;
                 let _ = app
@@ -2794,11 +3635,13 @@ mod tests {
         };
         ActiveDraft {
             session_id: "tg-test".to_string(),
+            title: "Sesión de prueba".to_string(),
             chat_id: 1,
             draft_id: 1,
             message_id: None,
             allow_native_draft: true,
             has_pushed_once: false,
+            background: false,
             buf: buf.to_string(),
             last_edit: Instant::now(),
             started: Instant::now(),
@@ -2814,6 +3657,48 @@ mod tests {
             tick: 0,
             dirty: false,
         }
+    }
+
+    #[test]
+    fn hydrated_draft_and_background_preview_reflect_live_progress() {
+        let snap = ActiveRunSnapshot {
+            run_id: "run-42".into(),
+            started_at: chrono::Utc::now().to_rfc3339(),
+            origin_channel: Some(ChannelKind::Tui),
+            active_tool_name: Some("bash".into()),
+            active_tool_command: Some("cargo test".into()),
+            active_tool_started_at: Some(chrono::Utc::now().to_rfc3339()),
+            live_text: String::new(),
+            live_reasoning: String::new(),
+            recent_actions: vec![("✓ read".into(), 2)],
+            tool_count: 2,
+            status_title: None,
+            retry_note: None,
+        };
+        let steps = vec![
+            StepItem {
+                title: "Analizar código".into(),
+                status: StepStatus::Done,
+            },
+            StepItem {
+                title: "Editar adaptadores".into(),
+                status: StepStatus::InProgress,
+            },
+        ];
+        let mut d = draft_from_active_run("cli-s1", "Fix multi-canal", steps, 55, 9, snap, true);
+        assert_eq!(d.session_id, "cli-s1");
+        assert!(d.last_tool_running);
+        assert_eq!(d.tool_count, 2);
+        let fg = render_preview(&d);
+        assert!(fg.contains("Plan · 1/2 (50%)"));
+        assert!(fg.contains("cargo test"));
+        assert!(!fg.contains("⠋"));
+
+        d.background = true;
+        let bg = render_preview(&d);
+        assert!(bg.contains("En segundo plano"));
+        assert!(bg.contains("Plan 1/2 (50%)"));
+        assert!(bg.contains("cli-s1"));
     }
 
     /// Counts TCP connections so tests can prove no Bot API request was emitted.

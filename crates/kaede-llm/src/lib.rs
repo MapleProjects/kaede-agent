@@ -5,7 +5,9 @@ pub mod client;
 pub mod types;
 pub mod vision;
 
-pub use client::{CancelSignal, LlmClient, StreamObserver, StreamOutcome, build_payload};
+pub use client::{
+    CancelSignal, LlmClient, StreamObserver, StreamOutcome, build_payload, reasoning_is_degenerate,
+};
 pub use types::{
     ApiToolCall, ApiToolFunction, ChatMessage, CompletionRequest, CompletionResult, ContentPart,
     MessageContent, ToolDefinition,

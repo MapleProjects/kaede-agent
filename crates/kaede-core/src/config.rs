@@ -78,6 +78,16 @@ pub struct DaemonConfig {
     pub resume_max_attempts: u32,
     /// Delay before the first resume so channels can reconnect.
     pub resume_delay_secs: u64,
+    /// Esperar a que terminen las tareas en segundo plano antes de cerrar el
+    /// turno. Sin esto el agente responde y el resultado del job llega tarde,
+    /// cuando ya nadie lo lee.
+    pub wait_for_background_jobs: bool,
+    /// Tiempo maximo de espera por tareas en segundo plano, en segundos.
+    /// 0 = sin limite (el turno no termina hasta que el job acabe).
+    pub background_wait_max_secs: u64,
+    /// Cada cuantos segundos se emite un aviso de progreso mientras se espera
+    /// a una tarea larga. 0 desactiva los avisos.
+    pub background_nudge_secs: u64,
 }
 
 impl Default for DaemonConfig {
@@ -95,6 +105,9 @@ impl Default for DaemonConfig {
             resume_max_sessions: 5,
             resume_max_attempts: 3,
             resume_delay_secs: 8,
+            wait_for_background_jobs: true,
+            background_wait_max_secs: 0,
+            background_nudge_secs: 60,
         }
     }
 }

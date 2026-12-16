@@ -401,6 +401,37 @@ pub fn build_payload(
     body
 }
 
+/// Umbral de caracteres de razonamiento a partir del cual se comprueba si el
+/// modelo entro en bucle. Por debajo no hay riesgo real de degeneracion.
+const DEGENERATE_MIN_CHARS: usize = 4_000;
+/// Cuantas lineas finales se inspeccionan buscando repeticion.
+const DEGENERATE_WINDOW: usize = 60;
+/// Si la ventana tiene menos lineas unicas que este porcentaje, es un bucle.
+const DEGENERATE_UNIQUE_PCT: usize = 25;
+
+/// Detecta razonamiento degenerado: el modelo repite las mismas frases una y
+/// otra vez ("Let me write. Let me go. Writing.") sin llegar a emitir nada.
+///
+/// Se mide sobre las ultimas `DEGENERATE_WINDOW` lineas no vacias: si el numero
+/// de lineas distintas cae por debajo de `DEGENERATE_UNIQUE_PCT` por ciento del
+/// total, se considera bucle. Un razonamiento normal y variado supera el 60%.
+pub fn reasoning_is_degenerate(reasoning: &str) -> bool {
+    if reasoning.len() < DEGENERATE_MIN_CHARS {
+        return false;
+    }
+    let lines: Vec<&str> = reasoning
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() < DEGENERATE_WINDOW {
+        return false;
+    }
+    let window = &lines[lines.len() - DEGENERATE_WINDOW..];
+    let unique: std::collections::HashSet<&str> = window.iter().copied().collect();
+    unique.len() * 100 / window.len() < DEGENERATE_UNIQUE_PCT
+}
+
 fn apply_sse_frame(
     val: &Value,
     result: &mut CompletionResult,
@@ -479,6 +510,17 @@ fn apply_sse_frame(
         }
     }
 
+    // Guardia anti-bucle: un modelo puede quedarse repitiendo "Let me write."
+    // hasta agotar el presupuesto de salida sin emitir contenido ni tools. Eso
+    // produce un turno vacio que el canal reporta como "el procesamiento
+    // termino". Se detecta la repeticion y se corta el turno como truncado.
+    if result.finish_reason.is_empty() && reasoning_is_degenerate(&result.reasoning) {
+        result.finish_reason = "degenerate_reasoning".to_string();
+        result.reasoning.push_str(
+            "\n\n[kaede] Razonamiento degenerado detectado (repeticion en bucle); turno cortado.",
+        );
+    }
+
     if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
         for tc in tcs {
             let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
@@ -504,6 +546,33 @@ fn apply_sse_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn degenerate_reasoning_loop_is_detected() {
+        // Reproduce el caso real: 139 repeticiones de "Let me write." mezcladas
+        // con "Writing." hasta agotar el presupuesto de salida.
+        let mut looped = String::new();
+        for _ in 0..140 {
+            looped.push_str("Let me write.\nLet me go.\nWriting.\n");
+        }
+        assert!(reasoning_is_degenerate(&looped));
+    }
+
+    #[test]
+    fn varied_reasoning_is_not_flagged() {
+        let mut varied = String::new();
+        for i in 0..80 {
+            varied.push_str(&format!(
+                "Paso {i}: reviso el archivo {i}.rs y compruebo la firma de la funcion numero {i}.\n"
+            ));
+        }
+        assert!(!reasoning_is_degenerate(&varied));
+    }
+
+    #[test]
+    fn short_reasoning_is_never_flagged() {
+        assert!(!reasoning_is_degenerate("Let me write.\nLet me write.\n"));
+    }
 
     #[test]
     fn sse_assembler_collects_reasoning_text_tool_calls_and_cache_usage() {

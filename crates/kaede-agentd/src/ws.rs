@@ -5,10 +5,9 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
 use futures::{SinkExt, StreamExt};
-use kaede_core::protocol::{ClientFrame, ServerEvent};
+use kaede_core::protocol::{ClientFrame, ControlCommand, ServerEvent};
 use serde_json::json;
 use std::sync::Arc;
-use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::mpsc;
@@ -84,10 +83,7 @@ async fn handle_ws_client(app: Arc<DaemonApp>, socket: WebSocket) {
         &env_map,
     );
     let mut authed = expected_token.is_empty();
-    let mut subscribed_session = "main".to_string();
-    let mut snapshot_sent = false;
-    let init_delay = tokio::time::sleep(Duration::from_millis(80));
-    tokio::pin!(init_delay);
+    let mut subscribed_session = String::new();
 
     let writer = tokio::spawn(async move {
         while let Some(ev) = out_rx.recv().await {
@@ -101,10 +97,6 @@ async fn handle_ws_client(app: Arc<DaemonApp>, socket: WebSocket) {
 
     loop {
         tokio::select! {
-            _ = &mut init_delay, if authed && !snapshot_sent => {
-                snapshot_sent = true;
-                send_snapshot(&app, &subscribed_session, &out_tx).await;
-            }
             ev = events_rx.recv() => {
                 match ev {
                     Ok(event) => {
@@ -143,7 +135,6 @@ async fn handle_ws_client(app: Arc<DaemonApp>, socket: WebSocket) {
                             });
                             continue;
                         }
-                        snapshot_sent = true;
                         handle_client_frame(&app, frame, &mut subscribed_session, &out_tx).await;
                     }
                     Some(Ok(Message::Close(_))) | None => break,
@@ -160,10 +151,7 @@ async fn handle_unix_client(app: Arc<DaemonApp>, stream: tokio::net::UnixStream)
     let mut lines = BufReader::new(reader).lines();
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ServerEvent>();
     let mut events_rx = app.events.subscribe();
-    let mut subscribed_session = "main".to_string();
-    let mut snapshot_sent = false;
-    let init_delay = tokio::time::sleep(Duration::from_millis(80));
-    tokio::pin!(init_delay);
+    let mut subscribed_session = String::new();
 
     let write_task = tokio::spawn(async move {
         while let Some(ev) = out_rx.recv().await {
@@ -178,10 +166,6 @@ async fn handle_unix_client(app: Arc<DaemonApp>, stream: tokio::net::UnixStream)
 
     loop {
         tokio::select! {
-            _ = &mut init_delay, if !snapshot_sent => {
-                snapshot_sent = true;
-                send_snapshot(&app, &subscribed_session, &out_tx).await;
-            }
             ev = events_rx.recv() => {
                 match ev {
                     Ok(event) => {
@@ -202,7 +186,6 @@ async fn handle_unix_client(app: Arc<DaemonApp>, stream: tokio::net::UnixStream)
                         let Ok(frame) = serde_json::from_str::<ClientFrame>(&line) else {
                             continue;
                         };
-                        snapshot_sent = true;
                         handle_client_frame(&app, frame, &mut subscribed_session, &out_tx).await;
                     }
                     _ => break,
@@ -243,8 +226,10 @@ async fn handle_client_frame(
         } => {
             let prefix = match channel {
                 Some(kaede_core::protocol::ChannelKind::Telegram) => "tg",
+                Some(kaede_core::protocol::ChannelKind::Discord) => "dc",
                 Some(kaede_core::protocol::ChannelKind::WhatsApp) => "wa",
-                Some(kaede_core::protocol::ChannelKind::Cli) => "cli",
+                Some(kaede_core::protocol::ChannelKind::Cli)
+                | Some(kaede_core::protocol::ChannelKind::Tui) => "cli",
                 _ => "s",
             };
             let cwd_resolved = cwd
@@ -304,18 +289,24 @@ async fn handle_client_frame(
             command,
             channel,
         } => {
+            let cmd_copy = command.clone();
             match app.handle_command(&session_id, command, channel).await {
                 Ok(msg) => {
-                    // Check if SwitchSession or NewSession changed the active session via Snapshot event,
-                    // or handle NewSession creating fresh ID cleanly.
-                    if (msg.starts_with("Switched to session '")
-                        || msg.starts_with("Created session '"))
-                        && let Some(start) = msg.find('\'')
-                        && let Some(end) = msg[start + 1..].find('\'')
-                    {
-                        let new_id = &msg[start + 1..start + 1 + end];
-                        *subscribed_session = new_id.to_string();
-                        send_snapshot(app, new_id, out_tx).await;
+                    match &cmd_copy {
+                        ControlCommand::SwitchSession { session_id: target } => {
+                            *subscribed_session = target.clone();
+                            send_snapshot(app, target, out_tx).await;
+                        }
+                        ControlCommand::NewSession { .. } => {
+                            if let Some(start) = msg.find('\'')
+                                && let Some(end) = msg[start + 1..].find('\'')
+                            {
+                                let new_id = &msg[start + 1..start + 1 + end];
+                                *subscribed_session = new_id.to_string();
+                                send_snapshot(app, new_id, out_tx).await;
+                            }
+                        }
+                        _ => {}
                     }
                     let _ = out_tx.send(ServerEvent::Notice {
                         session_id: subscribed_session.clone(),
@@ -396,6 +387,9 @@ async fn handle_client_frame(
             }
         }
         ClientFrame::ListSessions => {
+            let _ = out_tx.send(ServerEvent::ActiveRunsUpdated {
+                runs: app.list_active_runs(),
+            });
             if let Ok(sessions) = app.store.list_sessions() {
                 let _ = out_tx.send(ServerEvent::SessionsList { sessions });
             }
@@ -420,22 +414,7 @@ async fn handle_client_frame(
         ClientFrame::GetHistory { session_id, limit } => {
             if app.store.get_session(&session_id).ok().flatten().is_some() {
                 *subscribed_session = session_id.clone();
-                if let Ok(messages) = app.store.get_messages(&session_id, Some(limit))
-                    && let Ok(Some(session)) = app.store.get_session(&session_id)
-                {
-                    let running = app.is_session_running(&session_id).await;
-                    let subagents = app.list_subagents_for_session(&session_id).await;
-                    let background_tasks = app.list_background_tasks_for_session(&session_id).await;
-                    let pending_question = app.get_pending_question(&session_id).await;
-                    let _ = out_tx.send(ServerEvent::Snapshot {
-                        session,
-                        messages,
-                        running,
-                        subagents,
-                        background_tasks,
-                        pending_question,
-                    });
-                }
+                send_snapshot_with_limit(app, &session_id, Some(limit), out_tx).await;
             }
         }
         ClientFrame::Status => {
@@ -456,13 +435,24 @@ async fn send_snapshot(
     session_id: &str,
     out_tx: &mpsc::UnboundedSender<ServerEvent>,
 ) {
+    send_snapshot_with_limit(app, session_id, Some(80), out_tx).await;
+}
+
+async fn send_snapshot_with_limit(
+    app: &DaemonApp,
+    session_id: &str,
+    limit: Option<usize>,
+    out_tx: &mpsc::UnboundedSender<ServerEvent>,
+) {
     if let Ok(session) = app.ensure_session(session_id, None)
-        && let Ok(messages) = app.store.get_messages(session_id, Some(80))
+        && let Ok(messages) = app.store.get_messages(session_id, limit)
     {
         let running = app.is_session_running(session_id).await;
         let subagents = app.list_subagents_for_session(session_id).await;
         let background_tasks = app.list_background_tasks_for_session(session_id).await;
         let pending_question = app.get_pending_question(session_id).await;
+        let active_run = app.active_run_snapshot(session_id);
+        let active_runs = app.list_active_runs();
         let _ = out_tx.send(ServerEvent::Snapshot {
             session,
             messages,
@@ -470,6 +460,8 @@ async fn send_snapshot(
             subagents,
             background_tasks,
             pending_question,
+            active_run,
+            active_runs,
         });
     }
 }
@@ -493,9 +485,10 @@ fn event_matches_session(event: &ServerEvent, session_id: &str) -> bool {
         | ServerEvent::TasksReport { session_id: s, .. }
         | ServerEvent::BtwReply { session_id: s, .. }
         | ServerEvent::Notice { session_id: s, .. }
-        | ServerEvent::Error { session_id: s, .. } => s == session_id,
-        ServerEvent::SessionUpdated { session } => session.id == session_id,
-        ServerEvent::Snapshot { session, .. } => session.id == session_id,
+        | ServerEvent::Error { session_id: s, .. } => !session_id.is_empty() && s == session_id,
+        ServerEvent::SessionUpdated { session } => !session_id.is_empty() && session.id == session_id,
+        ServerEvent::Snapshot { session, .. } => !session_id.is_empty() && session.id == session_id,
+        ServerEvent::ActiveRunsUpdated { .. } => !session_id.is_empty(),
         ServerEvent::SessionsList { .. } | ServerEvent::StatusReport { .. } => true,
     }
 }

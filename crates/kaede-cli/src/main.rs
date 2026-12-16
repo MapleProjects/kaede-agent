@@ -852,8 +852,8 @@ async fn cmd_memory(
         MemoryCmd::Compact { dry_run } => {
             let pairs = mem.compact_offline(dry_run).await?;
             println!("Found {} pair(s) (dry_run={dry_run})", pairs.len());
-            for (old, new_id, sim) in pairs {
-                println!("  {old} -> {new_id} (sim={sim:.4})");
+            for (old, new_id, sim, reason) in pairs {
+                println!("  {old} -> {new_id} (sim={sim:.4}, {reason})");
             }
         }
         MemoryCmd::Stats => {
