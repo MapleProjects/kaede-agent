@@ -2261,12 +2261,12 @@ impl DaemonApp {
             // Flush any queued tool image attachments after the contiguous tool result block (OpenCode pattern).
             self.flush_pending_tool_images(&mut out, &mut pending_tool_images);
 
-            let text_body = match (&msg.preflight_context, msg.role.as_str()) {
-                (Some(ctx), "user") if !ctx.is_empty() => {
-                    format!("<kaede_memory>\n{ctx}\n</kaede_memory>\n\n{}", msg.content)
-                }
-                _ => msg.content.clone(),
-            };
+            // El preflight de memoria NO se inyecta dentro del mensaje del
+            // usuario: eso cambia el contenido de un mensaje ya enviado en cada
+            // turno y rompe el prefijo de cache del proveedor (la cache solo
+            // acierta sobre el prefijo estable). Se acumula aparte y se emite
+            // como un mensaje de sistema al final, que no invalida nada previo.
+            let text_body = msg.content.clone();
 
             let content = if msg.role == "user" && !msg.images.is_empty() {
                 Some(self.encode_message_content(text_body, &msg.images, idx >= inline_threshold_idx))
@@ -2305,6 +2305,34 @@ impl DaemonApp {
             });
         }
         self.flush_pending_tool_images(&mut out, &mut pending_tool_images);
+
+        // Memoria relevante como mensaje de sistema al final del historial.
+        // Va al final a proposito: el prefijo anterior queda intacto y la cache
+        // del proveedor sigue acertando sobre todo lo ya enviado.
+        let memory_blocks: Vec<String> = history
+            .iter()
+            .filter(|m| m.role == "user")
+            .filter_map(|m| m.preflight_context.as_ref())
+            .filter(|c| !c.is_empty())
+            .cloned()
+            .collect();
+        if !memory_blocks.is_empty() {
+            // Solo el bloque mas reciente: los anteriores ya estan en el
+            // historial de conversacion y repetirlos infla el contexto.
+            if let Some(latest) = memory_blocks.last() {
+                out.push(ChatMessage {
+                    role: "system".to_string(),
+                    content: Some(MessageContent::Text(format!(
+                        "<kaede_memory>\n{latest}\n</kaede_memory>"
+                    ))),
+                    reasoning_content: None,
+                    tool_calls: None,
+                    tool_call_id: None,
+                    name: None,
+                });
+            }
+        }
+
         ensure_matching_tool_responses(out)
     }
 

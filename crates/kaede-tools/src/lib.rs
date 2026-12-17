@@ -6,6 +6,7 @@ pub mod codebase_engine;
 pub mod codebase_extract;
 pub mod codebase_index;
 pub mod codebase_tools;
+pub mod json_query;
 pub mod mcp;
 pub mod native;
 pub mod registry;

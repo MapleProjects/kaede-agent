@@ -585,6 +585,10 @@ impl ToolRegistry {
             defs.push(tool_def(name, desc, params));
         }
 
+        // json_query: sustituye el patron `python3 -c "import json; ..."`.
+        let (jq_name, jq_desc, jq_params) = crate::json_query::tool_definition();
+        defs.push(tool_def(jq_name, jq_desc, jq_params));
+
         if policy.allow_mcp {
             for spec in self.mcp.eager_tools().await {
                 defs.push(tool_def(
@@ -1617,6 +1621,11 @@ impl ToolRegistry {
                 }
             }
             other => {
+                // json_query: consulta JSON sin Python.
+                if other == "json_query" {
+                    let text = crate::json_query::call(&args, &ctx.cwd)?;
+                    return Ok(ToolOutput::ok(text));
+                }
                 // Tools de sistema nativas.
                 if crate::system_tools::is_system_tool(other) {
                     let text = crate::system_tools::call(other, &args, &ctx.cwd).await?;
