@@ -3030,6 +3030,42 @@ async fn handle_discord_slash_command(
             let comps = (!rows.is_empty()).then(|| json!(rows));
             Some((md, comps))
         }
+        "/schedule" | "/schedules" | "/cron" => {
+            let sub = arg.split_whitespace().next().unwrap_or("").to_lowercase();
+            match sub.as_str() {
+                "cancel" | "rm" | "del" => {
+                    let id = arg.split_whitespace().nth(1).unwrap_or("");
+                    if id.is_empty() {
+                        Some(("Uso: `/schedule cancel <id>`".to_string(), None))
+                    } else {
+                        let msg = match app.store.cancel_schedule(id) {
+                            Ok(true) => {
+                                app.emit_schedules_updated();
+                                format!("Tarea programada `{id}` cancelada.")
+                            }
+                            Ok(false) => {
+                                format!("No hay ninguna tarea activa con id `{id}`.")
+                            }
+                            Err(err) => format!("Error al cancelar: {err:#}"),
+                        };
+                        Some((msg, None))
+                    }
+                }
+                _ => {
+                    let all = sub == "all";
+                    let jobs = if all {
+                        app.store.list_schedules()
+                    } else {
+                        app.store.list_active_schedules()
+                    };
+                    let body = match jobs {
+                        Ok(jobs) => crate::channels::format_schedules_text(&jobs, true),
+                        Err(err) => format!("Error al listar tareas: {err:#}"),
+                    };
+                    Some((body, None))
+                }
+            }
+        }
         "/status" => {
             let Ok(active_session) = resolve_or_init_dc_session(app, channel_id, bound_session)
             else {

@@ -1068,6 +1068,74 @@ impl DaemonApp {
                 };
                 Ok(out)
             }
+            ControlCommand::ScheduleList { all } => {
+                let jobs = if all {
+                    self.store.list_schedules()?
+                } else {
+                    self.store.list_active_schedules()?
+                };
+                if jobs.is_empty() {
+                    return Ok(if all {
+                        "No hay tareas programadas registradas.".to_string()
+                    } else {
+                        "No hay tareas programadas activas.".to_string()
+                    });
+                }
+                let now = Utc::now().timestamp();
+                let mut out = String::new();
+                for job in &jobs {
+                    let when = if job.state == kaede_core::store::ScheduleState::Running {
+                        "en ejecución".to_string()
+                    } else {
+                        let delta = job.next_run_epoch - now;
+                        if delta <= 0 {
+                            format!("vencida hace {}", format_late_duration(-delta))
+                        } else {
+                            format!("en {}", format_late_duration(delta))
+                        }
+                    };
+                    let cadence = if let Some(ref expr) = job.cron_expr {
+                        format!("cron `{expr}`")
+                    } else if let Some(iv) = job.interval_secs {
+                        format!("cada {}", format_late_duration(iv))
+                    } else {
+                        "una vez".to_string()
+                    };
+                    out.push_str(&format!(
+                        "{} `{}` · {} · {} · {}\n   sesión: {}\n   {}\n",
+                        job.state.symbol(),
+                        job.id,
+                        job.state.as_str(),
+                        cadence,
+                        when,
+                        job.session_id,
+                        clip_error(&job.prompt)
+                    ));
+                    if let Some(ref err) = job.last_error {
+                        out.push_str(&format!(
+                            "   último error (intento {}): {}\n",
+                            job.attempts,
+                            clip_error(err)
+                        ));
+                    }
+                    if job.runs > 0
+                        && let Some(ref res) = job.last_result
+                    {
+                        out.push_str(&format!("   último resultado: {}\n", clip_error(res)));
+                    }
+                }
+                Ok(out.trim_end().to_string())
+            }
+            ControlCommand::ScheduleCancel { id } => {
+                if self.store.cancel_schedule(&id)? {
+                    self.emit_schedules_updated();
+                    Ok(format!("Tarea programada `{id}` cancelada."))
+                } else {
+                    Ok(format!(
+                        "No hay ninguna tarea activa con id `{id}` (puede que ya terminó o nunca existió)."
+                    ))
+                }
+            }
         }
     }
 
@@ -3135,8 +3203,17 @@ impl AgentCallbacks for DaemonApp {
             last_run_epoch: None,
             one_shot: final_one_shot,
             enabled: true,
+            state: kaede_core::store::ScheduleState::Pending,
+            attempts: 0,
+            max_attempts: self.cfg.daemon.scheduler_max_attempts,
+            last_error: None,
+            claimed_at: None,
+            created_at: now,
+            last_result: None,
+            runs: 0,
         };
         self.store.add_schedule(&job)?;
+        self.emit_schedules_updated();
         Ok(format!(
             "Scheduled job id={id} for session '{session_id}' (next_epoch={next_run}, one_shot={final_one_shot})"
         ))
@@ -3147,7 +3224,11 @@ impl AgentCallbacks for DaemonApp {
     }
 
     async fn cancel_schedule(&self, id: &str) -> anyhow::Result<bool> {
-        self.store.cancel_schedule(id)
+        let canceled = self.store.cancel_schedule(id)?;
+        if canceled {
+            self.emit_schedules_updated();
+        }
+        Ok(canceled)
     }
 
     async fn rename_session(&self, session_id: &str, title: &str) -> anyhow::Result<String> {
@@ -3178,6 +3259,119 @@ impl AgentCallbacks for DaemonApp {
     }
 }
 
+impl DaemonApp {
+    /// Run one claimed job to completion, then record the outcome.
+    ///
+    /// The job was already moved to `running` by the atomic claim, so this is
+    /// the only place that decides between `done` and a retry. Any error path
+    /// (LLM down, network, panic in the turn) lands in `mark_schedule_failed`
+    /// instead of silently dropping the job.
+    pub async fn execute_scheduled_job(self: &Arc<Self>, job: ScheduledJob) {
+        let now = Utc::now().timestamp();
+
+        // Aviso de retraso: si el equipo estuvo apagado o el daemon caido, el
+        // job se ejecuta tarde. Decirlo explicitamente evita que el usuario
+        // interprete el resultado como si fuera del momento actual.
+        let late_by = now - job.next_run_epoch;
+        let late_warn = self.cfg.daemon.scheduler_late_warn_secs as i64;
+        if late_warn > 0 && late_by > late_warn {
+            let human = format_late_duration(late_by);
+            self.emit(ServerEvent::Notice {
+                session_id: job.session_id.clone(),
+                level: "warn".to_string(),
+                message: format!(
+                    "La tarea programada `{}` se ejecuta con {human} de retraso (estaba prevista para {}).",
+                    job.id,
+                    format_epoch_local(job.next_run_epoch)
+                ),
+            });
+        }
+
+        // Si la sesión no tiene ningún canal vinculado, el resultado del turno
+        // no llegaría a ninguna parte: solo quedaría en la base de datos. Se
+        // avisa por el log y se conserva el texto en `last_result` para que
+        // `/schedule` lo muestre.
+        let has_binding = self
+            .store
+            .list_bindings_for_session(&job.session_id)
+            .map(|b| !b.is_empty())
+            .unwrap_or(false);
+        if !has_binding {
+            tracing::warn!(
+                job_id = %job.id,
+                session_id = %job.session_id,
+                "scheduler: la sesion no tiene canal vinculado; el resultado solo quedara en la base de datos"
+            );
+        }
+
+        let outcome = self
+            .run_turn(
+                &job.session_id,
+                &job.prompt,
+                Vec::new(),
+                ChannelKind::Cron,
+                None,
+            )
+            .await;
+
+        let finished = Utc::now().timestamp();
+        match outcome {
+            Ok(text) => {
+                let next_epoch = job
+                    .cron_expr
+                    .as_deref()
+                    .and_then(|expr| next_cron_epoch(expr, finished).ok());
+                if let Err(err) = self.store.mark_schedule_succeeded(
+                    &job,
+                    finished,
+                    next_epoch,
+                    Some(text.as_str()),
+                ) {
+                    tracing::warn!(job_id = %job.id, error = %err, "scheduler: no se pudo registrar el exito");
+                }
+                self.emit_schedules_updated();
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                tracing::warn!(job_id = %job.id, error = %msg, "scheduler: el turno programado fallo");
+                let will_retry = self
+                    .store
+                    .mark_schedule_failed(&job, finished, &msg)
+                    .unwrap_or(false);
+                let notice = if will_retry {
+                    format!(
+                        "La tarea programada `{}` fallo (intento {}/{}): {}. Se reintentara automaticamente.",
+                        job.id,
+                        job.attempts + 1,
+                        job.max_attempts,
+                        clip_error(&msg)
+                    )
+                } else {
+                    format!(
+                        "La tarea programada `{}` fallo definitivamente tras {} intento(s): {}. No se reintentara.",
+                        job.id,
+                        job.attempts + 1,
+                        clip_error(&msg)
+                    )
+                };
+                self.emit(ServerEvent::Notice {
+                    session_id: job.session_id.clone(),
+                    level: "error".to_string(),
+                    message: notice,
+                });
+                self.emit_schedules_updated();
+            }
+        }
+    }
+
+    /// Broadcast the current schedule list so every attached UI can render it.
+    pub fn emit_schedules_updated(&self) {
+        if let Ok(jobs) = self.store.list_active_schedules() {
+            self.emit(ServerEvent::SchedulesUpdated { jobs });
+        }
+    }
+}
+
 fn derive_session_title(prompt: &str) -> Option<String> {
     let single = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
     let trimmed = single.trim();
@@ -3197,6 +3391,44 @@ fn derive_session_title(prompt: &str) -> Option<String> {
         clipped.push('…');
     }
     Some(clipped)
+}
+
+/// Human-readable duration for late-run warnings ("3 días 4 h", "12 min").
+fn format_late_duration(secs: i64) -> String {
+    let secs = secs.max(0);
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3_600;
+    let mins = (secs % 3_600) / 60;
+    if days > 0 {
+        if hours > 0 {
+            format!("{days} día(s) {hours} h")
+        } else {
+            format!("{days} día(s)")
+        }
+    } else if hours > 0 {
+        format!("{hours} h {mins} min")
+    } else {
+        format!("{mins} min")
+    }
+}
+
+/// Local-time rendering of an epoch, used in scheduler notices.
+fn format_epoch_local(epoch: i64) -> String {
+    use chrono::TimeZone;
+    match chrono::Local.timestamp_opt(epoch, 0).single() {
+        Some(dt) => dt.format("%d-%m-%Y %H:%M").to_string(),
+        None => epoch.to_string(),
+    }
+}
+
+/// Keep scheduler error notices short enough for a chat bubble.
+fn clip_error(msg: &str) -> String {
+    let single = msg.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = single.chars().take(180).collect();
+    if single.chars().count() > 180 {
+        out.push('…');
+    }
+    out
 }
 
 /// Cheap change detector for `config.toml` (mtime + size).
@@ -3516,33 +3748,73 @@ pub async fn run_daemon(cfg: AgentConfig, paths: KaedePaths) -> anyhow::Result<(
     let env_map = app.cfg.load_env_map(&app.paths);
 
     // Spawn scheduler worker.
+    //
+    // El ciclo es: recuperar huerfanos -> reclamar vencidos -> ejecutar. El
+    // claim es atomico en SQLite, asi que dos workers nunca corren el mismo
+    // job. El estado solo pasa a `done`/`pending` DESPUES de que el turno
+    // termina: si el daemon muere a mitad, el job queda en `running` y la
+    // pasada de recuperacion lo devuelve a la cola en vez de perderlo.
     {
         let sched_app = Arc::clone(&app);
         tokio::spawn(async move {
+            let poll = Duration::from_secs(sched_app.cfg.daemon.scheduler_poll_secs.max(1));
+            let stale = sched_app.cfg.daemon.scheduler_stale_claim_secs as i64;
+            let keep_days = sched_app.cfg.daemon.scheduler_keep_days;
+            let mut last_prune = 0i64;
+
+            // Primera pasada inmediata al arrancar: si el equipo estuvo apagado,
+            // los jobs vencidos se ejecutan ya, no en el siguiente tick.
             loop {
-                tokio::time::sleep(Duration::from_secs(5)).await;
                 let now = Utc::now().timestamp();
-                if let Ok(due) = sched_app.store.due_schedules(now) {
-                    for job in due {
-                        let next_epoch = job
-                            .cron_expr
-                            .as_deref()
-                            .and_then(|expr| next_cron_epoch(expr, now).ok());
-                        let _ = sched_app.store.mark_schedule_ran(&job, now, next_epoch);
-                        let run_app = Arc::clone(&sched_app);
-                        tokio::spawn(async move {
-                            let _ = run_app
-                                .run_turn(
-                                    &job.session_id,
-                                    &job.prompt,
-                                    Vec::new(),
-                                    ChannelKind::Cron,
-                                    None,
-                                )
-                                .await;
-                        });
+
+                // 1. Huerfanos de un daemon que murio a mitad de turno.
+                match sched_app.store.reclaim_orphan_schedules(now, stale) {
+                    Ok(orphans) if !orphans.is_empty() => {
+                        tracing::warn!(
+                            count = orphans.len(),
+                            "scheduler: jobs reclamados por un daemon muerto devueltos a la cola"
+                        );
+                        for job in &orphans {
+                            sched_app.emit(ServerEvent::Notice {
+                                session_id: job.session_id.clone(),
+                                level: "warn".to_string(),
+                                message: format!(
+                                    "La tarea programada `{}` se interrumpio (el daemon se detuvo a mitad). Se reintentara.",
+                                    job.id
+                                ),
+                            });
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) => tracing::warn!(error = %err, "scheduler: fallo la recuperacion de huerfanos"),
+                }
+
+                // 2. Reclamar y ejecutar los vencidos.
+                match sched_app.store.claim_due_schedules(now) {
+                    Ok(due) => {
+                        for job in due {
+                            let run_app = Arc::clone(&sched_app);
+                            tokio::spawn(async move {
+                                run_app.execute_scheduled_job(job).await;
+                            });
+                        }
+                    }
+                    Err(err) => tracing::warn!(error = %err, "scheduler: fallo el claim de jobs vencidos"),
+                }
+
+                // 3. Poda diaria de jobs terminados.
+                if now - last_prune > 86_400 {
+                    last_prune = now;
+                    match sched_app.store.prune_schedules(now, keep_days) {
+                        Ok(n) if n > 0 => {
+                            tracing::info!(removed = n, "scheduler: jobs terminados podados")
+                        }
+                        Ok(_) => {}
+                        Err(err) => tracing::warn!(error = %err, "scheduler: fallo la poda"),
                     }
                 }
+
+                tokio::time::sleep(poll).await;
             }
         });
     }

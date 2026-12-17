@@ -90,6 +90,21 @@ pub struct DaemonConfig {
     /// Cada cuantos segundos se emite un aviso de progreso mientras se espera
     /// a una tarea larga. 0 desactiva los avisos.
     pub background_nudge_secs: u64,
+    /// Cada cuantos segundos el worker del scheduler busca jobs vencidos.
+    pub scheduler_poll_secs: u64,
+    /// Un job reclamado (`running`) sin novedades durante mas de estos segundos
+    /// se considera huerfano (el daemon murio a mitad del turno) y se devuelve
+    /// a `pending` para reintentarlo.
+    pub scheduler_stale_claim_secs: u64,
+    /// Reintentos consecutivos antes de aparcar un job como `failed`.
+    /// 0 = reintentar siempre.
+    pub scheduler_max_attempts: u32,
+    /// Avisar cuando un job se ejecuta con mas de estos segundos de retraso
+    /// (equipo apagado, daemon caido). 0 desactiva el aviso.
+    pub scheduler_late_warn_secs: u64,
+    /// Dias que se conservan los jobs terminados (done/failed/cancelled)
+    /// antes de podarlos de la base de datos.
+    pub scheduler_keep_days: i64,
 }
 
 impl Default for DaemonConfig {
@@ -110,6 +125,11 @@ impl Default for DaemonConfig {
             wait_for_background_jobs: true,
             background_wait_max_secs: 0,
             background_nudge_secs: 60,
+            scheduler_poll_secs: 5,
+            scheduler_stale_claim_secs: 1800,
+            scheduler_max_attempts: 3,
+            scheduler_late_warn_secs: 300,
+            scheduler_keep_days: 30,
         }
     }
 }

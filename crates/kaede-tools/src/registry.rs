@@ -287,8 +287,12 @@ impl ToolRegistry {
     ) -> anyhow::Result<String> {
         let cb = self.codebase.as_ref().context("grafo no disponible")?;
         // Buscar el simbolo del fichero que contiene la linea `start`.
+        //
+        // `file_outline` es una tool de SISTEMA (system_tools), no del grafo:
+        // pedirsela a `cb.call` devolvia "tool de grafo desconocida" y el
+        // comando caia al bash original, ensuciando el log en cada lectura.
         let args = serde_json::json!({ "path": file });
-        let outline = cb.call("file_outline", &args, cwd).await?;
+        let outline = crate::system_tools::call("file_outline", &args, cwd).await?;
         for line in outline.lines() {
             let parts: Vec<&str> = line.split_whitespace().collect();
             if parts.len() >= 3
@@ -316,9 +320,8 @@ impl ToolRegistry {
         file: &str,
         cwd: &std::path::Path,
     ) -> anyhow::Result<String> {
-        let cb = self.codebase.as_ref().context("grafo no disponible")?;
         let args = serde_json::json!({ "path": file });
-        cb.call("file_outline", &args, cwd).await
+        crate::system_tools::call("file_outline", &args, cwd).await
     }
 
     /// Live MCP manager handle (hotplug-aware).

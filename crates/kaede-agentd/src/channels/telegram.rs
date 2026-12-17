@@ -35,6 +35,76 @@ fn tg_cooldown_key(chat_id: i64) -> String {
     format!("tg_cooldown:{chat_id}")
 }
 
+/// Outbox key for a final message that could not be delivered because the
+/// chat was inside a long 429 cooldown. The epoch suffix keeps insertion order
+/// and makes each entry unique.
+fn tg_outbox_key(chat_id: i64, seq: u128) -> String {
+    format!("tg_outbox:{chat_id}:{seq:020}")
+}
+
+/// Persist a chunk that could not be delivered so the worker can retry it
+/// once the cooldown expires. Without this the final answer was lost whenever
+/// Telegram's `retry_after` exceeded the 90s inline wait.
+fn persist_tg_outbox(store: &kaede_core::store::StateStore, chat_id: i64, html: &str) {
+    let seq = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let _ = store.set_kv(&tg_outbox_key(chat_id, seq), html);
+}
+
+/// Send every queued chunk for `chat_id` once its cooldown has cleared.
+/// Returns how many were delivered.
+async fn drain_tg_outbox(
+    http: &Client,
+    base: &str,
+    app: &DaemonApp,
+    chat_id: i64,
+) -> usize {
+    if tg_chat_cooldown_remaining(chat_id).is_some() {
+        return 0;
+    }
+    let prefix = format!("tg_outbox:{chat_id}:");
+    let Ok(entries) = app.store.list_kv_prefix(&prefix) else {
+        return 0;
+    };
+    let mut sent = 0usize;
+    for (key, html) in entries {
+        match send_html(http, base, chat_id, &html).await {
+            Ok(_) => {
+                let _ = app.store.delete_kv(&key);
+                sent += 1;
+            }
+            Err(err) => {
+                if let Some(rem) = tg_chat_cooldown_remaining(chat_id) {
+                    persist_tg_rate_limit(&app.store, chat_id, rem.as_secs());
+                }
+                tracing::warn!(chat_id, error = %err, "Telegram outbox retry failed; se conserva para el proximo intento");
+                break;
+            }
+        }
+    }
+    sent
+}
+
+/// Chat ids that still have queued chunks waiting in the outbox.
+fn tg_outbox_chats(store: &kaede_core::store::StateStore) -> Vec<i64> {
+    let Ok(entries) = store.list_kv_prefix("tg_outbox:") else {
+        return Vec::new();
+    };
+    let mut chats: Vec<i64> = entries
+        .iter()
+        .filter_map(|(k, _)| {
+            k.strip_prefix("tg_outbox:")
+                .and_then(|rest| rest.split(':').next())
+                .and_then(|cid| cid.parse::<i64>().ok())
+        })
+        .collect();
+    chats.sort_unstable();
+    chats.dedup();
+    chats
+}
+
 fn load_persisted_tg_cooldowns(store: &kaede_core::store::StateStore) {
     let loaded = load_persisted_cooldowns(store, "tg_cooldown:", |cid| cid.parse::<i64>().ok());
     if !loaded.is_empty() {
@@ -738,6 +808,21 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                 target,
                             )
                             .await;
+                        }
+                        // Reenvio de mensajes finales que quedaron encolados
+                        // por un cooldown 429 largo. Solo toca chats cuyo
+                        // cooldown ya expiro, asi que no genera trafico extra.
+                        for chat_id in tg_outbox_chats(&out_app.store) {
+                            let sent = drain_tg_outbox(
+                                &out_http,
+                                &out_base,
+                                &out_app,
+                                chat_id,
+                            )
+                            .await;
+                            if sent > 0 {
+                                tracing::info!(chat_id, sent, "Telegram outbox drenado");
+                            }
                         }
                     }
                     work = work_rx.recv() => {
@@ -2127,6 +2212,50 @@ async fn handle_telegram_slash_command(
             }
             true
         }
+        "/schedule" | "/schedules" | "/cron" => {
+            let sub = arg.split_whitespace().next().unwrap_or("").to_lowercase();
+            match sub.as_str() {
+                "cancel" | "rm" | "del" => {
+                    let id = arg.split_whitespace().nth(1).unwrap_or("");
+                    if id.is_empty() {
+                        let _ = send_html(
+                            http,
+                            base,
+                            chat_id,
+                            "Uso: <code>/schedule cancel &lt;id&gt;</code>",
+                        )
+                        .await;
+                    } else {
+                        let msg = match app.store.cancel_schedule(id) {
+                            Ok(true) => {
+                                app.emit_schedules_updated();
+                                format!("Tarea programada <code>{}</code> cancelada.", escape_html_text(id))
+                            }
+                            Ok(false) => format!(
+                                "No hay ninguna tarea activa con id <code>{}</code>.",
+                                escape_html_text(id)
+                            ),
+                            Err(err) => format!("Error al cancelar: {}", escape_html_text(&format!("{err:#}"))),
+                        };
+                        let _ = send_html(http, base, chat_id, &msg).await;
+                    }
+                }
+                _ => {
+                    let all = sub == "all";
+                    let jobs = if all {
+                        app.store.list_schedules()
+                    } else {
+                        app.store.list_active_schedules()
+                    };
+                    let body = match jobs {
+                        Ok(jobs) => crate::channels::format_schedules_text(&jobs, true),
+                        Err(err) => format!("Error al listar tareas: {err:#}"),
+                    };
+                    let _ = send_html(http, base, chat_id, &escape_html_text(&body)).await;
+                }
+            }
+            true
+        }
         "/btw" => {
             if arg.is_empty() {
                 let _ = send_html(
@@ -2965,10 +3094,15 @@ async fn deliver_final_text(
                 let wait = rem.min(Duration::from_secs(90));
                 tokio::time::sleep(wait).await;
                 if let Err(err2) = send_html(http, base, chat_id, &html).await {
+                    // El cooldown supera la espera inline (p.ej. 1h tras un
+                    // turno con muchas ediciones). En vez de descartar la
+                    // respuesta, se encola en el outbox persistente y el
+                    // worker la reenvia cuando Telegram libere el chat.
+                    persist_tg_outbox(&app.store, chat_id, &html);
                     tracing::warn!(
                         chat_id,
                         error = %err2,
-                        "Telegram send_html failed again after cooldown; mensaje final perdido"
+                        "Telegram send_html failed again after cooldown; mensaje final encolado en outbox"
                     );
                 }
             } else {

@@ -489,6 +489,8 @@ fn event_matches_session(event: &ServerEvent, session_id: &str) -> bool {
         ServerEvent::SessionUpdated { session } => !session_id.is_empty() && session.id == session_id,
         ServerEvent::Snapshot { session, .. } => !session_id.is_empty() && session.id == session_id,
         ServerEvent::ActiveRunsUpdated { .. } => !session_id.is_empty(),
-        ServerEvent::SessionsList { .. } | ServerEvent::StatusReport { .. } => true,
+        ServerEvent::SessionsList { .. }
+        | ServerEvent::StatusReport { .. }
+        | ServerEvent::SchedulesUpdated { .. } => true,
     }
 }

@@ -1,7 +1,8 @@
 use crate::channels::{
     clip_inline_preview, format_channel_label, format_elapsed, format_question_text,
-    instant_from_rfc3339, parse_control_command, parse_question_reply, resolve_bound_peers,
-    resolve_session_target_arg, route_includes, short_tool_name, steps_progress_summary,
+    format_schedules_text, instant_from_rfc3339, parse_control_command, parse_question_reply,
+    resolve_bound_peers, resolve_session_target_arg, route_includes, short_tool_name,
+    steps_progress_summary,
 };
 use crate::daemon::DaemonApp;
 use kaede_core::protocol::{ChannelKind, ControlCommand, ImageAttachment, ServerEvent};
@@ -488,6 +489,50 @@ pub async fn run_whatsapp_adapter(app: Arc<DaemonApp>) {
                             "type": "send_text",
                             "jid": jid,
                             "text": sections.join("\n\n")
+                        }));
+                        continue;
+                    }
+                    if text.starts_with("/schedule") || text.starts_with("/schedules") || text.starts_with("/cron") {
+                        let arg = text
+                            .split_once(char::is_whitespace)
+                            .map(|(_, a)| a.trim())
+                            .unwrap_or("");
+                        let sub = arg.split_whitespace().next().unwrap_or("").to_lowercase();
+                        let reply = match sub.as_str() {
+                            "cancel" | "rm" | "del" => {
+                                let id = arg.split_whitespace().nth(1).unwrap_or("");
+                                if id.is_empty() {
+                                    "Uso: /schedule cancel <id>".to_string()
+                                } else {
+                                    match app.store.cancel_schedule(id) {
+                                        Ok(true) => {
+                                            app.emit_schedules_updated();
+                                            format!("Tarea programada «{id}» cancelada.")
+                                        }
+                                        Ok(false) => {
+                                            format!("No hay ninguna tarea activa con id «{id}».")
+                                        }
+                                        Err(err) => format!("Error al cancelar: {err:#}"),
+                                    }
+                                }
+                            }
+                            _ => {
+                                let all = sub == "all";
+                                let jobs = if all {
+                                    app.store.list_schedules()
+                                } else {
+                                    app.store.list_active_schedules()
+                                };
+                                match jobs {
+                                    Ok(jobs) => format_schedules_text(&jobs, false),
+                                    Err(err) => format!("Error al listar tareas: {err:#}"),
+                                }
+                            }
+                        };
+                        let _ = out_tx.send(json!({
+                            "type": "send_text",
+                            "jid": jid,
+                            "text": reply
                         }));
                         continue;
                     }

@@ -474,6 +474,13 @@ pub enum ControlCommand {
         #[serde(default)]
         path: Option<String>,
     },
+    /// List scheduled jobs (pending/running by default, `all` includes terminal ones).
+    ScheduleList {
+        #[serde(default)]
+        all: bool,
+    },
+    /// Cancel a scheduled job by id.
+    ScheduleCancel { id: String },
 }
 
 /// Frames sent from clients (`kaede` TUI/CLI, channel bridges) to `kaede-agentd`.
@@ -667,5 +674,10 @@ pub enum ServerEvent {
         sessions_count: usize,
         memory_backend: String,
         model: String,
+    },
+    /// Active scheduled jobs (pending or running), broadcast whenever one is
+    /// created, claimed, finished, failed or cancelled.
+    SchedulesUpdated {
+        jobs: Vec<crate::store::ScheduledJob>,
     },
 }

@@ -73,6 +73,85 @@ pub fn clip_inline_preview(text: &str, max_chars: usize) -> String {
     out
 }
 
+/// Human-readable duration for scheduler listings ("3 días 4 h", "12 min").
+pub fn format_duration_human(secs: i64) -> String {
+    let secs = secs.max(0);
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3_600;
+    let mins = (secs % 3_600) / 60;
+    if days > 0 {
+        if hours > 0 {
+            format!("{days}d {hours}h")
+        } else {
+            format!("{days}d")
+        }
+    } else if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else {
+        format!("{mins}m")
+    }
+}
+
+/// Render the schedule list as plain text, shared by every chat channel.
+///
+/// `markdown` switches the id/prompt wrapping between backticks (Discord) and
+/// plain quotes (WhatsApp), since only some channels render inline code.
+pub fn format_schedules_text(jobs: &[kaede_core::store::ScheduledJob], markdown: bool) -> String {
+    if jobs.is_empty() {
+        return "No hay tareas programadas activas.".to_string();
+    }
+    let now = chrono::Utc::now().timestamp();
+    let wrap = |s: &str| {
+        if markdown {
+            format!("`{s}`")
+        } else {
+            format!("«{s}»")
+        }
+    };
+    let mut lines = vec![format!("Tareas programadas activas ({})", jobs.len())];
+    for job in jobs {
+        let when = if job.state == kaede_core::store::ScheduleState::Running {
+            "en ejecución ahora".to_string()
+        } else {
+            let delta = job.next_run_epoch - now;
+            if delta <= 0 {
+                format!("vencida hace {}", format_duration_human(-delta))
+            } else {
+                format!("en {}", format_duration_human(delta))
+            }
+        };
+        let cadence = if let Some(ref expr) = job.cron_expr {
+            format!("cron {}", wrap(expr))
+        } else if let Some(iv) = job.interval_secs {
+            format!("cada {}", format_duration_human(iv))
+        } else {
+            "una sola vez".to_string()
+        };
+        lines.push(format!(
+            "{} {} · {} · {} · {}",
+            job.state.symbol(),
+            wrap(&job.id),
+            job.state.as_str(),
+            cadence,
+            when
+        ));
+        lines.push(format!(
+            "   {}",
+            clip_inline_preview(&job.prompt, 110)
+        ));
+        if let Some(ref err) = job.last_error {
+            lines.push(format!(
+                "   último error (intento {}): {}",
+                job.attempts,
+                clip_inline_preview(err, 110)
+            ));
+        }
+    }
+    lines.push(String::new());
+    lines.push("Cancela con /schedule cancel <id>".to_string());
+    lines.join("\n")
+}
+
 pub fn extract_tool_command_preview(name: &str, raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {

@@ -164,6 +164,8 @@ struct TuiState {
     subagents: Vec<SubagentInfo>,
     background_tasks: Vec<BackgroundTaskInfo>,
     active_runs: Vec<ActiveRunInfo>,
+    /// Tareas programadas activas, refrescadas por `SchedulesUpdated`.
+    schedules: Vec<kaede_core::store::ScheduledJob>,
     known_sessions: HashSet<String>,
     input: String,
     cursor: usize,
@@ -199,6 +201,7 @@ impl TuiState {
             subagents: Vec::new(),
             background_tasks: Vec::new(),
             active_runs: Vec::new(),
+            schedules: Vec::new(),
             known_sessions: HashSet::new(),
             input: String::new(),
             cursor: 0,
@@ -711,6 +714,12 @@ impl TuiState {
                     },
                     format!("runs={active_runs} sessions={sessions_count} memory={memory_backend} model={model}"),
                 );
+            }
+            ServerEvent::SchedulesUpdated { jobs } => {
+                // La lista vive en el estado del panel; aqui solo se refleja el
+                // cambio para que el indicador de "tareas programadas" se
+                // actualice sin que el usuario tenga que pedir /schedule.
+                self.schedules = jobs;
             }
         }
     }
@@ -1746,6 +1755,22 @@ fn parse_tui_command(text: &str, current_session: &mut String) -> Option<Control
                 Some(arg.to_string())
             },
         }),
+        "/schedule" | "/schedules" | "/cron" => {
+            let sub = arg.split_whitespace().next().unwrap_or("");
+            match sub.to_lowercase().as_str() {
+                "" | "list" => Some(ControlCommand::ScheduleList { all: false }),
+                "all" => Some(ControlCommand::ScheduleList { all: true }),
+                "cancel" | "rm" | "del" => {
+                    let id = arg.split_whitespace().nth(1).unwrap_or("").to_string();
+                    if id.is_empty() {
+                        None
+                    } else {
+                        Some(ControlCommand::ScheduleCancel { id })
+                    }
+                }
+                _ => Some(ControlCommand::ScheduleList { all: false }),
+            }
+        }
         _ => None,
     }
 }

@@ -20,6 +20,64 @@ pub struct ChannelBinding {
     pub updated_at: String,
 }
 
+/// Lifecycle state of a scheduled job.
+///
+/// `enabled` alone cannot express "claimed by a worker right now" or "gave up
+/// after N failures", so the state machine lives in its own column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ScheduleState {
+    /// Waiting for its next run slot.
+    #[default]
+    Pending,
+    /// Claimed by a worker; a turn is in flight.
+    Running,
+    /// One-shot that already ran successfully.
+    Done,
+    /// Gave up after exhausting retries.
+    Failed,
+    /// Cancelled by the user.
+    Cancelled,
+}
+
+impl ScheduleState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "running" => Self::Running,
+            "done" => Self::Done,
+            "failed" => Self::Failed,
+            "cancelled" => Self::Cancelled,
+            _ => Self::Pending,
+        }
+    }
+
+    /// Single-glyph marker for checklists and chat replies.
+    pub fn symbol(&self) -> &'static str {
+        match self {
+            Self::Pending => "○",
+            Self::Running => "◐",
+            Self::Done => "✓",
+            Self::Failed => "✗",
+            Self::Cancelled => "⊘",
+        }
+    }
+}
+
+/// Column list shared by every `schedules` read, so the row mapper stays in sync.
+const SCHEDULE_COLUMNS: &str = "id, session_id, prompt, interval_secs, cron_expr, next_run_epoch, \
+     last_run_epoch, one_shot, enabled, state, attempts, max_attempts, last_error, claimed_at, \
+     created_at, last_result, runs";
+
 /// Scheduled cron or one-shot task stored in SQLite.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScheduledJob {
@@ -33,6 +91,51 @@ pub struct ScheduledJob {
     pub last_run_epoch: Option<i64>,
     pub one_shot: bool,
     pub enabled: bool,
+    /// Lifecycle state; see [`ScheduleState`].
+    #[serde(default)]
+    pub state: ScheduleState,
+    /// Consecutive failed attempts since the last success.
+    #[serde(default)]
+    pub attempts: u32,
+    /// Give up after this many consecutive failures. 0 = never give up.
+    #[serde(default)]
+    pub max_attempts: u32,
+    /// Last failure message, cleared on success.
+    #[serde(default)]
+    pub last_error: Option<String>,
+    /// Epoch at which a worker claimed the job; used to reclaim orphans.
+    #[serde(default)]
+    pub claimed_at: Option<i64>,
+    #[serde(default)]
+    pub created_at: i64,
+    /// Short excerpt of the last successful result, for `/schedule` listings.
+    #[serde(default)]
+    pub last_result: Option<String>,
+    /// How many times the job actually ran to completion.
+    #[serde(default)]
+    pub runs: u32,
+}
+
+fn map_schedule_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledJob> {
+    Ok(ScheduledJob {
+        id: r.get(0)?,
+        session_id: r.get(1)?,
+        prompt: r.get(2)?,
+        interval_secs: r.get(3)?,
+        cron_expr: r.get(4)?,
+        next_run_epoch: r.get(5)?,
+        last_run_epoch: r.get(6)?,
+        one_shot: r.get::<_, i32>(7)? != 0,
+        enabled: r.get::<_, i32>(8)? != 0,
+        state: ScheduleState::from_str_lossy(&r.get::<_, String>(9)?),
+        attempts: r.get::<_, i64>(10)?.max(0) as u32,
+        max_attempts: r.get::<_, i64>(11)?.max(0) as u32,
+        last_error: r.get(12)?,
+        claimed_at: r.get(13)?,
+        created_at: r.get(14)?,
+        last_result: r.get(15)?,
+        runs: r.get::<_, i64>(16)?.max(0) as u32,
+    })
 }
 
 /// Generate a collision-free short session identifier (`<prefix>-MMDDHHMM-xxxx`).
@@ -113,7 +216,15 @@ impl StateStore {
                 next_run_epoch INTEGER NOT NULL,
                 last_run_epoch INTEGER,
                 one_shot INTEGER NOT NULL DEFAULT 0,
-                enabled INTEGER NOT NULL DEFAULT 1
+                enabled INTEGER NOT NULL DEFAULT 1,
+                state TEXT NOT NULL DEFAULT 'pending',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                max_attempts INTEGER NOT NULL DEFAULT 3,
+                last_error TEXT,
+                claimed_at INTEGER,
+                created_at INTEGER NOT NULL DEFAULT 0,
+                last_result TEXT,
+                runs INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS kv_state (
                 key TEXT PRIMARY KEY,
@@ -127,6 +238,14 @@ impl StateStore {
             "ALTER TABLE sessions ADD COLUMN mode TEXT NOT NULL DEFAULT 'build'",
             "ALTER TABLE channel_bindings ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE schedules ADD COLUMN cron_expr TEXT",
+            "ALTER TABLE schedules ADD COLUMN state TEXT NOT NULL DEFAULT 'pending'",
+            "ALTER TABLE schedules ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE schedules ADD COLUMN max_attempts INTEGER NOT NULL DEFAULT 3",
+            "ALTER TABLE schedules ADD COLUMN last_error TEXT",
+            "ALTER TABLE schedules ADD COLUMN claimed_at INTEGER",
+            "ALTER TABLE schedules ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE schedules ADD COLUMN last_result TEXT",
+            "ALTER TABLE schedules ADD COLUMN runs INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE sessions ADD COLUMN last_prompt_tokens INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE sessions ADD COLUMN last_cache_read_tokens INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE sessions ADD COLUMN last_context_tokens INTEGER NOT NULL DEFAULT 0",
@@ -946,10 +1065,17 @@ impl StateStore {
 
     pub fn add_schedule(&self, job: &ScheduledJob) -> anyhow::Result<()> {
         let conn = self.conn.lock().unwrap();
+        let created_at = if job.created_at > 0 {
+            job.created_at
+        } else {
+            Utc::now().timestamp()
+        };
         conn.execute(
             "INSERT OR REPLACE INTO schedules
-             (id, session_id, prompt, interval_secs, cron_expr, next_run_epoch, last_run_epoch, one_shot, enabled)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             (id, session_id, prompt, interval_secs, cron_expr, next_run_epoch, last_run_epoch,
+              one_shot, enabled, state, attempts, max_attempts, last_error, claimed_at,
+              created_at, last_result, runs)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 job.id,
                 job.session_id,
@@ -959,42 +1085,74 @@ impl StateStore {
                 job.next_run_epoch,
                 job.last_run_epoch,
                 job.one_shot as i32,
-                job.enabled as i32
+                job.enabled as i32,
+                job.state.as_str(),
+                job.attempts as i64,
+                job.max_attempts as i64,
+                job.last_error,
+                job.claimed_at,
+                created_at,
+                job.last_result,
+                job.runs as i64
             ],
         )?;
         Ok(())
     }
 
-    pub fn due_schedules(&self, now_epoch: i64) -> anyhow::Result<Vec<ScheduledJob>> {
+    /// Atomically claim every job whose slot has arrived.
+    ///
+    /// The `UPDATE ... RETURNING` runs as a single statement, so two workers
+    /// polling at the same instant can never both claim the same row: the
+    /// second one sees `state = 'running'` and skips it. This replaces the old
+    /// read-then-write pair, which had a real double-run window.
+    pub fn claim_due_schedules(&self, now_epoch: i64) -> anyhow::Result<Vec<ScheduledJob>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, session_id, prompt, interval_secs, cron_expr, next_run_epoch, last_run_epoch, one_shot, enabled
-             FROM schedules WHERE enabled = 1 AND next_run_epoch <= ?1",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "UPDATE schedules
+             SET state = 'running', claimed_at = ?1
+             WHERE enabled = 1 AND state = 'pending' AND next_run_epoch <= ?1
+             RETURNING {SCHEDULE_COLUMNS}"
+        ))?;
         let rows = stmt
-            .query_map(params![now_epoch], |r| {
-                Ok(ScheduledJob {
-                    id: r.get(0)?,
-                    session_id: r.get(1)?,
-                    prompt: r.get(2)?,
-                    interval_secs: r.get(3)?,
-                    cron_expr: r.get(4)?,
-                    next_run_epoch: r.get(5)?,
-                    last_run_epoch: r.get(6)?,
-                    one_shot: r.get::<_, i32>(7)? != 0,
-                    enabled: r.get::<_, i32>(8)? != 0,
-                })
-            })?
+            .query_map(params![now_epoch], map_schedule_row)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
 
-    pub fn mark_schedule_ran(&self, job: &ScheduledJob, now_epoch: i64, next_run_epoch: Option<i64>) -> anyhow::Result<()> {
+    /// Read-only view of due jobs, without claiming them.
+    pub fn due_schedules(&self, now_epoch: i64) -> anyhow::Result<Vec<ScheduledJob>> {
         let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {SCHEDULE_COLUMNS} FROM schedules
+             WHERE enabled = 1 AND state = 'pending' AND next_run_epoch <= ?1"
+        ))?;
+        let rows = stmt
+            .query_map(params![now_epoch], map_schedule_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Record a successful run and schedule the next slot.
+    ///
+    /// Only called *after* the turn actually finished, so a crash mid-turn
+    /// leaves the job in `running` where [`Self::reclaim_orphan_schedules`]
+    /// can pick it up instead of silently losing it.
+    pub fn mark_schedule_succeeded(
+        &self,
+        job: &ScheduledJob,
+        now_epoch: i64,
+        next_run_epoch: Option<i64>,
+        result_excerpt: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let excerpt = result_excerpt.map(|s| s.chars().take(400).collect::<String>());
         if job.one_shot {
             conn.execute(
-                "UPDATE schedules SET enabled = 0, last_run_epoch = ?1 WHERE id = ?2",
-                params![now_epoch, job.id],
+                "UPDATE schedules
+                 SET state = 'done', enabled = 0, last_run_epoch = ?1, claimed_at = NULL,
+                     attempts = 0, last_error = NULL, last_result = ?2, runs = runs + 1
+                 WHERE id = ?3",
+                params![now_epoch, excerpt, job.id],
             )?;
         } else {
             let next = next_run_epoch.unwrap_or_else(|| {
@@ -1002,41 +1160,152 @@ impl StateStore {
                 now_epoch + interval
             });
             conn.execute(
-                "UPDATE schedules SET last_run_epoch = ?1, next_run_epoch = ?2 WHERE id = ?3",
-                params![now_epoch, next, job.id],
+                "UPDATE schedules
+                 SET state = 'pending', last_run_epoch = ?1, next_run_epoch = ?2, claimed_at = NULL,
+                     attempts = 0, last_error = NULL, last_result = ?3, runs = runs + 1
+                 WHERE id = ?4",
+                params![now_epoch, next, excerpt, job.id],
             )?;
         }
         Ok(())
     }
 
+    /// Record a failed run: retry with backoff, or give up once `max_attempts`
+    /// consecutive failures pile up.
+    ///
+    /// Returns `true` when the job will be retried, `false` when it was parked
+    /// as `failed`.
+    pub fn mark_schedule_failed(
+        &self,
+        job: &ScheduledJob,
+        now_epoch: i64,
+        error: &str,
+    ) -> anyhow::Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let attempts = job.attempts.saturating_add(1);
+        let max_attempts = job.max_attempts;
+        let give_up = max_attempts > 0 && attempts >= max_attempts;
+        let err_excerpt: String = error.chars().take(400).collect();
+
+        if give_up {
+            conn.execute(
+                "UPDATE schedules
+                 SET state = 'failed', enabled = 0, claimed_at = NULL, attempts = ?1,
+                     last_error = ?2, last_run_epoch = ?3
+                 WHERE id = ?4",
+                params![attempts as i64, err_excerpt, now_epoch, job.id],
+            )?;
+            return Ok(false);
+        }
+
+        // Exponential backoff: 60s, 120s, 240s... capped at 1h. A cron job keeps
+        // its own cadence as the floor so a retry never fires before the next
+        // legitimate slot. `attempts` ya viene incrementado, asi que el primer
+        // reintento usa 2^0 = 1 -> 60s.
+        let backoff = 60i64
+            .saturating_mul(1i64 << attempts.saturating_sub(1).min(6))
+            .min(3600);
+        let retry_at = now_epoch + backoff;
+        let next_run = if job.cron_expr.is_some() {
+            job.next_run_epoch.max(retry_at)
+        } else {
+            retry_at
+        };
+        conn.execute(
+            "UPDATE schedules
+             SET state = 'pending', claimed_at = NULL, attempts = ?1, last_error = ?2,
+                 next_run_epoch = ?3, last_run_epoch = ?4
+             WHERE id = ?5",
+            params![attempts as i64, err_excerpt, next_run, now_epoch, job.id],
+        )?;
+        Ok(true)
+    }
+
+    /// Recover jobs stuck in `running` because the daemon died mid-turn.
+    ///
+    /// A claim older than `stale_after_secs` is considered abandoned. The job
+    /// goes back to `pending` with its attempt counter bumped, so a job that
+    /// reliably crashes the daemon still eventually parks as `failed` instead
+    /// of looping forever.
+    pub fn reclaim_orphan_schedules(
+        &self,
+        now_epoch: i64,
+        stale_after_secs: i64,
+    ) -> anyhow::Result<Vec<ScheduledJob>> {
+        let cutoff = now_epoch - stale_after_secs.max(60);
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "UPDATE schedules
+             SET state = 'pending', claimed_at = NULL,
+                 attempts = attempts + 1,
+                 last_error = 'interrumpido: el daemon se detuvo durante la ejecución'
+             WHERE state = 'running' AND (claimed_at IS NULL OR claimed_at <= ?1)
+             RETURNING {SCHEDULE_COLUMNS}"
+        ))?;
+        let rows = stmt
+            .query_map(params![cutoff], map_schedule_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_schedule(&self, id: &str) -> anyhow::Result<Option<ScheduledJob>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE id = ?1"
+        ))?;
+        let row = stmt
+            .query_row(params![id], map_schedule_row)
+            .optional()?;
+        Ok(row)
+    }
+
     pub fn list_schedules(&self) -> anyhow::Result<Vec<ScheduledJob>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, session_id, prompt, interval_secs, cron_expr, next_run_epoch, last_run_epoch, one_shot, enabled
-             FROM schedules ORDER BY next_run_epoch ASC",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {SCHEDULE_COLUMNS} FROM schedules ORDER BY next_run_epoch ASC"
+        ))?;
         let rows = stmt
-            .query_map([], |r| {
-                Ok(ScheduledJob {
-                    id: r.get(0)?,
-                    session_id: r.get(1)?,
-                    prompt: r.get(2)?,
-                    interval_secs: r.get(3)?,
-                    cron_expr: r.get(4)?,
-                    next_run_epoch: r.get(5)?,
-                    last_run_epoch: r.get(6)?,
-                    one_shot: r.get::<_, i32>(7)? != 0,
-                    enabled: r.get::<_, i32>(8)? != 0,
-                })
-            })?
+            .query_map([], map_schedule_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Active jobs only: pending or running. This is what `/schedule` shows by
+    /// default, so finished one-shots stop cluttering the list.
+    pub fn list_active_schedules(&self) -> anyhow::Result<Vec<ScheduledJob>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {SCHEDULE_COLUMNS} FROM schedules
+             WHERE state IN ('pending', 'running') ORDER BY next_run_epoch ASC"
+        ))?;
+        let rows = stmt
+            .query_map([], map_schedule_row)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
 
     pub fn cancel_schedule(&self, id: &str) -> anyhow::Result<bool> {
         let conn = self.conn.lock().unwrap();
-        let n = conn.execute("UPDATE schedules SET enabled = 0 WHERE id = ?1", params![id])?;
+        let n = conn.execute(
+            "UPDATE schedules SET enabled = 0, state = 'cancelled', claimed_at = NULL
+             WHERE id = ?1 AND state IN ('pending', 'running')",
+            params![id],
+        )?;
         Ok(n > 0)
+    }
+
+    /// Delete terminal rows older than `keep_days` so the table cannot grow
+    /// without bound. Returns how many rows were removed.
+    pub fn prune_schedules(&self, now_epoch: i64, keep_days: i64) -> anyhow::Result<usize> {
+        let cutoff = now_epoch - keep_days.max(1) * 86_400;
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "DELETE FROM schedules
+             WHERE state IN ('done', 'failed', 'cancelled')
+               AND COALESCE(last_run_epoch, created_at) <= ?1",
+            params![cutoff],
+        )?;
+        Ok(n)
     }
 }
 
@@ -1415,6 +1684,184 @@ mod tests {
             store.get_messages("s-dc", None).unwrap().last().unwrap().source_channel,
             ChannelKind::Discord
         );
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    fn sched_job(id: &str, next_run: i64, one_shot: bool) -> ScheduledJob {
+        ScheduledJob {
+            id: id.to_string(),
+            session_id: "s1".to_string(),
+            prompt: "ping".to_string(),
+            interval_secs: None,
+            cron_expr: None,
+            next_run_epoch: next_run,
+            last_run_epoch: None,
+            one_shot,
+            enabled: true,
+            state: ScheduleState::Pending,
+            attempts: 0,
+            max_attempts: 3,
+            last_error: None,
+            claimed_at: None,
+            created_at: next_run,
+            last_result: None,
+            runs: 0,
+        }
+    }
+
+    #[test]
+    fn claim_is_atomic_and_only_once() {
+        let tmp = std::env::temp_dir().join(format!("kaede-sched-{}.db", Uuid::new_v4()));
+        let store = StateStore::open(&tmp, "/tmp", "m").unwrap();
+        store.add_schedule(&sched_job("a", 100, true)).unwrap();
+
+        // Primer claim: se lleva el job y lo marca running.
+        let first = store.claim_due_schedules(200).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].state, ScheduleState::Running);
+        assert_eq!(first[0].claimed_at, Some(200));
+
+        // Segundo claim en el mismo instante: no debe devolverlo otra vez.
+        let second = store.claim_due_schedules(200).unwrap();
+        assert!(second.is_empty(), "un job reclamado no puede reclamarse dos veces");
+
+        // Un job futuro tampoco entra.
+        store.add_schedule(&sched_job("b", 999, true)).unwrap();
+        assert!(store.claim_due_schedules(200).unwrap().is_empty());
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn success_marks_one_shot_done_and_recurring_pending() {
+        let tmp = std::env::temp_dir().join(format!("kaede-sched-{}.db", Uuid::new_v4()));
+        let store = StateStore::open(&tmp, "/tmp", "m").unwrap();
+        store.add_schedule(&sched_job("once", 100, true)).unwrap();
+        let mut recurring = sched_job("loop", 100, false);
+        recurring.interval_secs = Some(600);
+        store.add_schedule(&recurring).unwrap();
+
+        let claimed = store.claim_due_schedules(200).unwrap();
+        assert_eq!(claimed.len(), 2);
+        for job in &claimed {
+            store
+                .mark_schedule_succeeded(job, 200, None, Some("resultado ok"))
+                .unwrap();
+        }
+
+        let once = store.get_schedule("once").unwrap().unwrap();
+        assert_eq!(once.state, ScheduleState::Done);
+        assert!(!once.enabled);
+        assert_eq!(once.runs, 1);
+        assert_eq!(once.last_result.as_deref(), Some("resultado ok"));
+
+        let loop_job = store.get_schedule("loop").unwrap().unwrap();
+        assert_eq!(loop_job.state, ScheduleState::Pending);
+        assert!(loop_job.enabled);
+        assert_eq!(loop_job.next_run_epoch, 800);
+        assert_eq!(loop_job.runs, 1);
+
+        // Los terminados no aparecen en la lista activa.
+        let active = store.list_active_schedules().unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, "loop");
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn failure_retries_with_backoff_then_parks() {
+        let tmp = std::env::temp_dir().join(format!("kaede-sched-{}.db", Uuid::new_v4()));
+        let store = StateStore::open(&tmp, "/tmp", "m").unwrap();
+        let mut job = sched_job("flaky", 100, true);
+        job.max_attempts = 3;
+        store.add_schedule(&job).unwrap();
+
+        // Intento 1: falla -> vuelve a pending con backoff de 60s.
+        let claimed = store.claim_due_schedules(200).unwrap();
+        let will_retry = store.mark_schedule_failed(&claimed[0], 200, "boom").unwrap();
+        assert!(will_retry);
+        let after1 = store.get_schedule("flaky").unwrap().unwrap();
+        assert_eq!(after1.state, ScheduleState::Pending);
+        assert_eq!(after1.attempts, 1);
+        assert_eq!(after1.next_run_epoch, 260);
+        assert_eq!(after1.last_error.as_deref(), Some("boom"));
+
+        // Intento 2: backoff de 120s.
+        let claimed = store.claim_due_schedules(260).unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert!(store.mark_schedule_failed(&claimed[0], 260, "boom2").unwrap());
+        let after2 = store.get_schedule("flaky").unwrap().unwrap();
+        assert_eq!(after2.attempts, 2);
+        assert_eq!(after2.next_run_epoch, 380);
+
+        // Intento 3: agota max_attempts -> failed y deshabilitado.
+        let claimed = store.claim_due_schedules(380).unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert!(!store.mark_schedule_failed(&claimed[0], 380, "boom3").unwrap());
+        let after3 = store.get_schedule("flaky").unwrap().unwrap();
+        assert_eq!(after3.state, ScheduleState::Failed);
+        assert!(!after3.enabled);
+        assert_eq!(after3.attempts, 3);
+
+        // Ya no se reclama nunca más.
+        assert!(store.claim_due_schedules(10_000).unwrap().is_empty());
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn orphan_running_job_is_reclaimed() {
+        let tmp = std::env::temp_dir().join(format!("kaede-sched-{}.db", Uuid::new_v4()));
+        let store = StateStore::open(&tmp, "/tmp", "m").unwrap();
+        store.add_schedule(&sched_job("orphan", 100, true)).unwrap();
+
+        // Un worker lo reclama y muere sin marcarlo terminado.
+        let claimed = store.claim_due_schedules(200).unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(store.get_schedule("orphan").unwrap().unwrap().state, ScheduleState::Running);
+
+        // Antes de que expire el plazo no se toca.
+        assert!(store.reclaim_orphan_schedules(300, 1800).unwrap().is_empty());
+
+        // Pasado el plazo, vuelve a pending con el intento contado.
+        let reclaimed = store.reclaim_orphan_schedules(200 + 1801, 1800).unwrap();
+        assert_eq!(reclaimed.len(), 1);
+        let job = store.get_schedule("orphan").unwrap().unwrap();
+        assert_eq!(job.state, ScheduleState::Pending);
+        assert_eq!(job.attempts, 1);
+        assert!(job.last_error.as_deref().unwrap().contains("interrumpido"));
+
+        // Y se puede volver a reclamar para reintentarlo.
+        assert_eq!(store.claim_due_schedules(200 + 1802).unwrap().len(), 1);
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn cancel_and_prune_clean_up_terminal_jobs() {
+        let tmp = std::env::temp_dir().join(format!("kaede-sched-{}.db", Uuid::new_v4()));
+        let store = StateStore::open(&tmp, "/tmp", "m").unwrap();
+        store.add_schedule(&sched_job("c1", 100, true)).unwrap();
+        store.add_schedule(&sched_job("c2", 100, true)).unwrap();
+
+        assert!(store.cancel_schedule("c1").unwrap());
+        // Cancelar dos veces no rompe: ya no está activo.
+        assert!(!store.cancel_schedule("c1").unwrap());
+        assert_eq!(store.get_schedule("c1").unwrap().unwrap().state, ScheduleState::Cancelled);
+
+        // c2 se completa.
+        let claimed = store.claim_due_schedules(200).unwrap();
+        assert_eq!(claimed.len(), 1);
+        store.mark_schedule_succeeded(&claimed[0], 200, None, None).unwrap();
+
+        // La poda con retencion de 30 dias no borra nada reciente.
+        assert_eq!(store.prune_schedules(200, 30).unwrap(), 0);
+        // Con el reloj muy adelante, borra los dos terminales.
+        let far = 200 + 31 * 86_400;
+        assert_eq!(store.prune_schedules(far, 30).unwrap(), 2);
+        assert!(store.list_schedules().unwrap().is_empty());
+
         let _ = std::fs::remove_file(&tmp);
     }
 }
