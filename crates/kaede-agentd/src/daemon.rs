@@ -313,23 +313,10 @@ impl DaemonApp {
             .collect();
         let llm = Arc::new(LlmClient::new(&cfg.provider, primary_key, fallback_keys)?);
 
-        let mut effective_mcp = cfg.mcp.servers.clone();
-        if !effective_mcp.contains_key(kaede_tools::mcp::CODEBASE_SERVER_NAME)
-            && let Some(cmd) = discover_codebase_memory_bin(&paths)
-        {
-            effective_mcp.insert(
-                kaede_tools::mcp::CODEBASE_SERVER_NAME.to_string(),
-                kaede_core::config::McpServerConfig {
-                    command: cmd,
-                    args: vec!["serve".to_string()],
-                    env: Default::default(),
-                    deferred: false,
-                    timeout_secs: 120,
-                    cwd: None,
-                    disabled: false,
-                },
-            );
-        }
+        // El grafo de codigo es NATIVO: ya no se auto-descubre ni se arranca
+        // codebase-memory-mcp. Si el usuario lo tiene configurado a mano en
+        // [mcp.servers] se respeta, pero no se inyecta por nuestra cuenta.
+        let effective_mcp = cfg.mcp.servers.clone();
         let mcp = Arc::new(McpManager::connect_all(&effective_mcp).await);
         let (events, _) = broadcast::channel(4096);
 
@@ -433,6 +420,15 @@ impl DaemonApp {
             .as_ref()
             .expect("registry initialized")
             .clone()
+    }
+
+    /// Handle al grafo nativo sin pasar por el registry async (para tareas en
+    /// segundo plano que no deben bloquear el turno).
+    fn tool_registry_handle(&self) -> Option<Arc<kaede_tools::CodebaseTools>> {
+        // try_lock: si el registry esta ocupado, se omite el auto-indexado de
+        // este turno en vez de esperar. Es best-effort.
+        let guard = self.registry.try_lock().ok()?;
+        guard.as_ref()?.codebase().cloned()
     }
 
     async fn session_lock(&self, session_id: &str) -> Arc<Mutex<()>> {
@@ -1109,26 +1105,41 @@ impl DaemonApp {
             }
         }
 
+        // Auto-indexado NATIVO. Dos casos distintos:
+        //
+        // a) El proyecto del cwd no esta indexado -> se indexa el cwd.
+        // b) El agente consulta OTRO proyecto (pasa `project` o una ruta) que
+        //    no esta indexado -> se indexa ESE, no el cwd. Sin esto, consultar
+        //    un repo complementario obligaba a indexarlo a mano.
+        //
+        // La deteccion es por subcadena normalizada (sin acentos) porque los
+        // mensajes de error llevan tildes y comparar literal fallaba en
+        // silencio: el auto-indexado nunca se disparaba.
         if self.cfg.mcp.auto_index
-            && kaede_tools::is_codebase_tool(tool_name)
-            && is_safe_auto_index_repo(&ctx.cwd)
-            && (lower.contains("not indexed")
-                || lower.contains("no project")
-                || lower.contains("unknown project")
-                || lower.contains("project not found"))
+            && kaede_tools::is_native_codebase_tool(tool_name)
+            && tool_name != "index_repository"
+            && is_codebase_missing_project_error(&lower)
         {
-            let repo = ctx.cwd.display().to_string();
-            tracing::info!(repo = %repo, "codebase project missing; auto-indexing workspace");
-            let args = serde_json::json!({ "repo_path": repo });
-            let _ = self
-                .mcp
-                .call_direct(
-                    kaede_tools::mcp::CODEBASE_SERVER_NAME,
-                    "index_repository",
-                    args.clone(),
-                )
-                .await
-                .or(kaede_tools::codebase_call_http("index_repository", args).await);
+            if let Some(cb) = registry.codebase() {
+                // Objetivo: la ruta/proyecto que pidio el agente, o el cwd.
+                let target = auto_index_target(raw_args, &ctx.cwd);
+                if is_safe_auto_index_repo(&target) {
+                    let repo = target.display().to_string();
+                    tracing::info!(repo = %repo, tool = %tool_name, "grafo nativo: proyecto ausente, indexando");
+                    let args = serde_json::json!({ "path": repo });
+                    if let Ok(report) = cb.call("index_repository", &args, &ctx.cwd).await {
+                        tracing::info!(
+                            report = %report.lines().next().unwrap_or(""),
+                            "auto-index completado"
+                        );
+                        // Reintento unico con el proyecto ya indexado.
+                        let retry = registry.execute(tool_name, raw_args, ctx).await;
+                        if retry.ok {
+                            return retry;
+                        }
+                    }
+                }
+            }
         }
         first
     }
@@ -1405,6 +1416,37 @@ impl DaemonApp {
         Ok(steer_channel)
     }
 
+    /// Indexa el repo del cwd en segundo plano si aun no esta en el grafo.
+    ///
+    /// No bloquea el turno ni gasta una tool call: se lanza y se olvida. Si el
+    /// agente nunca toca el grafo, el coste es un recorrido de directorios que
+    /// termina en milisegundos porque el indexado es incremental.
+    fn spawn_auto_index_if_needed(&self, cwd: &str) {
+        if !self.cfg.mcp.auto_index {
+            return;
+        }
+        let path = PathBuf::from(cwd);
+        if !is_safe_auto_index_repo(&path) {
+            return;
+        }
+        let Some(cb) = self.tool_registry_handle() else {
+            return;
+        };
+        let cwd_owned = cwd.to_string();
+        tokio::spawn(async move {
+            let args = serde_json::json!({ "path": cwd_owned });
+            match cb.call("index_repository", &args, Path::new(&cwd_owned)).await {
+                Ok(report) => {
+                    let first = report.lines().next().unwrap_or("").to_string();
+                    tracing::debug!(report = %first, "auto-index de sesion completado");
+                }
+                Err(err) => {
+                    tracing::debug!(error = %err, "auto-index de sesion omitido");
+                }
+            }
+        });
+    }
+
     /// Handle a user turn from any surface, streaming real-time events to all subscribers.
     pub async fn run_turn(
         self: &Arc<Self>,
@@ -1481,6 +1523,13 @@ impl DaemonApp {
             );
         }
         let _ = self.store.mark_turn_in_progress(session_id, true);
+
+        // Auto-indexado silencioso: si el cwd es un repo y aun no esta en el
+        // grafo, se indexa en segundo plano. El agente no tiene que pedirlo ni
+        // gastar una llamada en ello; cuando llegue a necesitar el grafo, ya
+        // estara listo. Es incremental, asi que en sesiones posteriores cuesta
+        // practicamente nada.
+        self.spawn_auto_index_if_needed(&session.cwd);
 
         let preflight = self.memory.preflight("user", user_text).await;
         let preflight_ctx = preflight.as_ref().map(|p| p.block.clone());
@@ -3122,24 +3171,6 @@ fn file_stamp(path: &Path) -> Option<(u64, u64)> {
         .unwrap_or(0);
     Some((mtime, meta.len()))
 }
-
-fn discover_codebase_memory_bin(paths: &KaedePaths) -> Option<String> {
-    if let Some(path_env) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_env) {
-            let candidate = dir.join(kaede_tools::mcp::CODEBASE_SERVER_NAME);
-            if candidate.is_file() {
-                return Some(candidate.display().to_string());
-            }
-        }
-    }
-    if let Some(local_bin) = paths.config_dir.parent().and_then(|c| c.parent()).map(|h| h.join(".local/bin").join(kaede_tools::mcp::CODEBASE_SERVER_NAME))
-        && local_bin.is_file()
-    {
-        return Some(local_bin.display().to_string());
-    }
-    None
-}
-
 fn format_question_answers(
     questions: &[QuestionSpec],
     answers: &[Vec<usize>],
@@ -3184,6 +3215,63 @@ fn measure_payload_bytes(
 fn is_payload_too_large_error(err: &anyhow::Error) -> bool {
     let s = err.to_string().to_lowercase();
     s.contains("413") || s.contains("payload too large") || s.contains("request entity too large")
+}
+
+/// Normaliza texto para comparaciones robustas: minúsculas y sin acentos.
+///
+/// Los mensajes de error del grafo llevan tildes ("no está indexado") y las
+/// comparaciones literales fallaban en silencio, dejando el auto-indexado
+/// muerto sin que nadie se diera cuenta.
+fn normalize_for_match(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'á' | 'à' | 'ä' | 'â' => 'a',
+            'é' | 'è' | 'ë' | 'ê' => 'e',
+            'í' | 'ì' | 'ï' | 'î' => 'i',
+            'ó' | 'ò' | 'ö' | 'ô' => 'o',
+            'ú' | 'ù' | 'ü' | 'û' => 'u',
+            'ñ' => 'n',
+            c => c,
+        })
+        .collect()
+}
+
+/// True si el error indica que el proyecto no está indexado.
+fn is_codebase_missing_project_error(lower_text: &str) -> bool {
+    let n = normalize_for_match(lower_text);
+    n.contains("no hay proyecto indexado")
+        || n.contains("no esta indexado")
+        || n.contains("no pude determinar el proyecto")
+        || n.contains("no encontre") && n.contains("en el grafo")
+}
+
+/// Decide qué ruta indexar cuando falta un proyecto.
+///
+/// Prioridad:
+/// 1. `path` del propio tool call (si el agente pidió indexar/consultar algo).
+/// 2. `project` como ruta absoluta existente.
+/// 3. El cwd de la sesión.
+///
+/// Esto es lo que permite consultar un repo complementario sin indexarlo a
+/// mano: si el agente pasa `project: "/ruta/otro-repo"`, se indexa ese.
+fn auto_index_target(raw_args: &str, cwd: &Path) -> PathBuf {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_args) {
+        for key in ["path", "repo_path", "project"] {
+            if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
+                let p = PathBuf::from(s);
+                if p.is_absolute() && p.is_dir() {
+                    return p;
+                }
+                // Ruta relativa al cwd.
+                let joined = cwd.join(&p);
+                if joined.is_dir() {
+                    return joined;
+                }
+            }
+        }
+    }
+    cwd.to_path_buf()
 }
 
 /// Prevents accidental multi-gigabyte auto-indexing of `$HOME`, `/` or `/tmp`.

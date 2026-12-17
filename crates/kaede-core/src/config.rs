@@ -75,6 +75,8 @@ pub struct DaemonConfig {
     /// Maximum number of sessions resumed per daemon start.
     pub resume_max_sessions: usize,
     /// Give up auto-resuming a session after this many consecutive attempts.
+    /// 0 = sin limite: la sesion se reanuda siempre, por muchos reinicios que
+    /// haya sufrido. Recomendado 0 para no perder trabajo tras varios deploys.
     pub resume_max_attempts: u32,
     /// Delay before the first resume so channels can reconnect.
     pub resume_delay_secs: u64,
@@ -103,7 +105,7 @@ impl Default for DaemonConfig {
             resume_on_start: true,
             resume_max_age_hours: 6,
             resume_max_sessions: 5,
-            resume_max_attempts: 3,
+            resume_max_attempts: 0,
             resume_delay_secs: 8,
             wait_for_background_jobs: true,
             background_wait_max_secs: 0,
@@ -424,6 +426,11 @@ impl Default for WhatsAppConfig {
 pub struct ToolsConfig {
     pub shell_timeout_secs: u64,
     pub obscura_bin: String,
+    /// Sustituir comandos bash inequivocos (grep -n, sed -n 'A,Bp', cat|head)
+    /// por la tool nativa equivalente cuando el fichero esta indexado.
+    /// false = modo observacion: solo se registra en el log que se habria
+    /// interceptado, sin cambiar el comportamiento.
+    pub intercept_bash: bool,
 }
 
 impl Default for ToolsConfig {
@@ -431,6 +438,7 @@ impl Default for ToolsConfig {
         Self {
             shell_timeout_secs: 300,
             obscura_bin: "obscura".to_string(),
+            intercept_bash: false,
         }
     }
 }

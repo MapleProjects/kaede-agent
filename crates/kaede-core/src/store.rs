@@ -298,7 +298,10 @@ impl StateStore {
         let mut out = Vec::new();
         for (id, title, cwd, steps_raw, updated_at, attempts, in_progress, last_role, tool_calls_raw) in rows {
             let attempts = attempts.max(0) as u32;
-            if attempts >= max_attempts {
+            // max_attempts == 0 significa sin limite: la sesion se reanuda
+            // siempre, por muchos reinicios que haya sufrido. Es el mismo
+            // convenio que max_turns y background_wait_max_secs.
+            if max_attempts > 0 && attempts >= max_attempts {
                 continue;
             }
             let steps: Vec<StepItem> = serde_json::from_str(&steps_raw).unwrap_or_default();
@@ -1235,6 +1238,37 @@ mod tests {
         let store = StateStore::open(&tmp, "/tmp", "test-model").unwrap();
         store.ensure_session("s1", "Test", "/tmp", "test-model").unwrap();
         (store, tmp)
+    }
+
+    #[test]
+    fn resume_max_attempts_zero_means_unlimited() {
+        let (store, _tmp) = tmp_store();
+        store
+            .ensure_session("tg-x", "T", "/tmp", "m")
+            .unwrap();
+        store
+            .append_message("tg-x", "user", "hola", "", &[], None, None, &[], None, ChannelKind::Telegram)
+            .unwrap();
+        store.mark_turn_in_progress("tg-x", true).unwrap();
+
+        // Simular muchos reinicios: 50 intentos acumulados.
+        for _ in 0..50 {
+            store.bump_resume_attempts("tg-x").unwrap();
+        }
+
+        // Con limite 3, la sesion se descarta.
+        let limited = store.list_interrupted_sessions(24, 3).unwrap();
+        assert!(
+            limited.iter().all(|s| s.session_id != "tg-x"),
+            "con limite 3 no deberia aparecer tras 50 intentos"
+        );
+
+        // Con 0 (sin limite), se reanuda siempre.
+        let unlimited = store.list_interrupted_sessions(24, 0).unwrap();
+        assert!(
+            unlimited.iter().any(|s| s.session_id == "tg-x"),
+            "con 0 debe reanudarse aunque haya 50 intentos: {unlimited:?}"
+        );
     }
 
     #[test]

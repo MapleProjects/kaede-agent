@@ -192,6 +192,8 @@ pub struct ToolRegistry {
     cfg: AgentConfig,
     memory: Arc<KaedeMemory>,
     mcp: Arc<McpManager>,
+    /// Grafo de código nativo (sustituye al MCP codebase-memory-mcp).
+    codebase: Option<Arc<crate::codebase_tools::CodebaseTools>>,
     jobs: JobManager,
     blobs_dir: PathBuf,
     callbacks: Option<Arc<dyn AgentCallbacks>>,
@@ -207,15 +209,106 @@ impl ToolRegistry {
         callbacks: Option<Arc<dyn AgentCallbacks>>,
         config_path: PathBuf,
     ) -> Self {
+        // El grafo nativo se abre de forma perezosa: si falla (disco lleno,
+        // permisos), el agente sigue funcionando sin tools de código en vez de
+        // no arrancar.
+        let codebase = match crate::codebase_tools::CodebaseTools::open_default() {
+            Ok(cb) => Some(Arc::new(cb)),
+            Err(err) => {
+                tracing::warn!(error = %err, "grafo de codigo nativo no disponible");
+                None
+            }
+        };
         Self {
             cfg,
             memory,
             mcp,
+            codebase,
             jobs: JobManager::default(),
             blobs_dir,
             callbacks,
             config_path,
         }
+    }
+
+    /// Handle al grafo de codigo nativo, si esta disponible.
+    pub fn codebase(&self) -> Option<&Arc<crate::codebase_tools::CodebaseTools>> {
+        self.codebase.as_ref()
+    }
+
+    /// Detecta si un comando bash tiene equivalente nativo seguro.
+    ///
+    /// Solo intercepta si el fichero pertenece a un proyecto ya indexado: si el
+    /// grafo no lo tiene, el resultado seria peor que el grep original.
+    fn detect_interception(
+        &self,
+        command: &str,
+        cwd: &std::path::Path,
+    ) -> Option<crate::bash_intercept::Interception> {
+        let cb = self.codebase.as_ref()?;
+        crate::bash_intercept::detect(command, cwd, |path| cb.is_indexed_file(path))
+    }
+
+    /// search_graph acotado al fichero del grep original.
+    async fn run_intercepted_search(
+        &self,
+        query: &str,
+        file: &str,
+        cwd: &std::path::Path,
+    ) -> anyhow::Result<String> {
+        let cb = self.codebase.as_ref().context("grafo no disponible")?;
+        let args = serde_json::json!({ "query": query, "limit": 40 });
+        let raw = cb.call("search_graph", &args, cwd).await?;
+        // Filtrar al fichero que pidio el grep, para no devolver ruido de otros.
+        let filtered: Vec<&str> = raw
+            .lines()
+            .filter(|l| l.contains(file) || l.trim_start().starts_with("crates/") || l.trim_start().starts_with("src/"))
+            .collect();
+        if filtered.is_empty() {
+            return Ok(raw);
+        }
+        Ok(filtered.join("\n"))
+    }
+
+    /// get_code_snippet del simbolo que cubre el rango del sed.
+    async fn run_intercepted_snippet(
+        &self,
+        file: &str,
+        start: usize,
+        end: usize,
+        cwd: &std::path::Path,
+    ) -> anyhow::Result<String> {
+        let cb = self.codebase.as_ref().context("grafo no disponible")?;
+        // Buscar el simbolo del fichero que contiene la linea `start`.
+        let args = serde_json::json!({ "path": file });
+        let outline = cb.call("file_outline", &args, cwd).await?;
+        for line in outline.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 3
+                && let Ok(ln) = parts[0].parse::<usize>()
+                && ln <= start
+            {
+                let name = parts[2];
+                let snip_args = serde_json::json!({ "qualified_name": name });
+                if let Ok(body) = cb.call("get_code_snippet", &snip_args, cwd).await {
+                    return Ok(format!(
+                        "[interceptado: sed -n '{start},{end}p' {file} -> get_code_snippet({name})]\n{body}"
+                    ));
+                }
+            }
+        }
+        anyhow::bail!("no se encontro simbolo que cubra la linea {start}")
+    }
+
+    /// file_outline del fichero del cat|head.
+    async fn run_intercepted_outline(
+        &self,
+        file: &str,
+        cwd: &std::path::Path,
+    ) -> anyhow::Result<String> {
+        let cb = self.codebase.as_ref().context("grafo no disponible")?;
+        let args = serde_json::json!({ "path": file });
+        cb.call("file_outline", &args, cwd).await
     }
 
     /// Live MCP manager handle (hotplug-aware).
@@ -468,16 +561,18 @@ impl ToolRegistry {
             ]);
         }
 
-        // Built-in codebase graph navigation tools (surfaced directly without MCP prefix).
-        for spec in self.mcp.codebase_tools().await {
-            if policy.read_only && spec.tool_name == "delete_project" {
-                continue;
+        // Grafo de codigo NATIVO: vive en este proceso, sin MCP ni configuracion.
+        // Sustituye por completo a codebase-memory-mcp.
+        if self.codebase.is_some() {
+            for (name, desc, params) in crate::codebase_tools::tool_definitions() {
+                defs.push(tool_def(name, desc, params));
             }
-            defs.push(tool_def(
-                &spec.tool_name,
-                &spec.description,
-                spec.parameters.clone(),
-            ));
+        }
+
+        // Tools de sistema: sustituyen cadenas de comandos que costaban varias
+        // llamadas (df/free/systemctl/lspci/ip/ps, ss, outline de fichero).
+        for (name, desc, params) in crate::system_tools::tool_definitions() {
+            defs.push(tool_def(name, desc, params));
         }
 
         if policy.allow_mcp {
@@ -833,6 +928,43 @@ impl ToolRegistry {
             "bash" => {
                 if ctx.read_only {
                     bail!("bash disabled in read-only subagent");
+                }
+                // Intercepcion conservadora: si el comando es un patron
+                // inequivoco con equivalente nativo Y el fichero pertenece a un
+                // proyecto indexado, se ejecuta la tool nativa. En modo
+                // observacion solo se registra, sin sustituir.
+                if let Some(cmd) = args.get("command").and_then(|v| v.as_str())
+                    && let Some(interception) = self.detect_interception(cmd, &ctx.cwd)
+                {
+                    if self.cfg.tools.intercept_bash {
+                        tracing::info!(
+                            command = %cmd,
+                            tool = interception.tool_name(),
+                            "bash interceptado -> tool nativa"
+                        );
+                        let text = match interception {
+                            crate::bash_intercept::Interception::SearchGraph { query, file } => {
+                                self.run_intercepted_search(&query, &file, &ctx.cwd).await
+                            }
+                            crate::bash_intercept::Interception::CodeSnippet { file, start, end } => {
+                                self.run_intercepted_snippet(&file, start, end, &ctx.cwd).await
+                            }
+                            crate::bash_intercept::Interception::FileOutline { file } => {
+                                self.run_intercepted_outline(&file, &ctx.cwd).await
+                            }
+                        };
+                        if let Ok(text) = text {
+                            return Ok(ToolOutput::ok(text));
+                        }
+                        // Si la tool nativa falla, se cae al bash original.
+                        tracing::warn!(command = %cmd, "intercepcion fallo, ejecutando bash original");
+                    } else {
+                        tracing::info!(
+                            command = %cmd,
+                            tool = interception.tool_name(),
+                            "bash interceptable (modo observacion, no se sustituye)"
+                        );
+                    }
                 }
                 let action = args
                     .get("action")
@@ -1464,31 +1596,33 @@ impl ToolRegistry {
                 }
             }
             other => {
-                if self.mcp.has_codebase_tool(other).await {
-                    match self
-                        .mcp
-                        .call_direct(crate::mcp::CODEBASE_SERVER_NAME, other, args.clone())
-                        .await
-                    {
-                        Ok(text) => Ok(ToolOutput::ok(text)),
-                        Err(mcp_err) => {
-                            // Native fallback: talk to the same server over HTTP JSON-RPC.
-                            match crate::codebase::call_http(other, args.clone()).await {
-                                Ok(text) => Ok(ToolOutput::ok(text)),
-                                Err(http_err) => bail!(
-                                    "{mcp_err}\nHTTP fallback failed: {http_err}\n\n{}",
-                                    crate::codebase::recovery_hint()
-                                ),
-                            }
-                        }
-                    }
-                } else if crate::codebase::is_codebase_tool(other) {
-                    // MCP server not connected at all: go straight to the HTTP path.
-                    match crate::codebase::call_http(other, args.clone()).await {
-                        Ok(text) => Ok(ToolOutput::ok(text)),
-                        Err(err) => bail!("{err}\n\n{}", crate::codebase::recovery_hint()),
-                    }
-                } else if ctx.allow_mcp
+                // Tools de sistema nativas.
+                if crate::system_tools::is_system_tool(other) {
+                    let text = crate::system_tools::call(other, &args, &ctx.cwd).await?;
+                    return Ok(ToolOutput::ok(text));
+                }
+                // Grafo de codigo NATIVO: se ejecuta en este proceso, sin MCP
+                // ni HTTP. Es la unica ruta para estas tools.
+                if crate::codebase_tools::is_native_codebase_tool(other) {
+                    let Some(cb) = self.codebase.as_ref() else {
+                        bail!(
+                            "El grafo de codigo nativo no esta disponible en esta sesion. \
+                             Revisa los permisos de ~/.local/share/kaede-agent/."
+                        );
+                    };
+                    let text = cb.call(other, &args, &ctx.cwd).await?;
+                    return Ok(ToolOutput::ok(text));
+                }
+                // Tools del MCP antiguo que ya no existen de forma nativa:
+                // se responde con una redireccion en vez de fallar en silencio.
+                if crate::codebase::is_codebase_tool(other) {
+                    bail!(
+                        "'{other}' ya no existe: el grafo de codigo es nativo. \
+                         Usa search_graph, get_code_snippet, trace_path, get_architecture, \
+                         index_repository, index_status o list_projects."
+                    );
+                }
+                if ctx.allow_mcp
                     && let Some(res) = self.mcp.call_exposed(other, args).await
                 {
                     Ok(ToolOutput::ok(res?))
