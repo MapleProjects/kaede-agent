@@ -40,6 +40,14 @@ struct JobEntry {
     exit_code: Arc<Mutex<Option<i32>>>,
     stdin: Option<ChildStdin>,
     child: Option<Child>,
+    /// PID del proceso bash. Se persiste para poder re-adoptarlo tras un
+    /// reinicio del daemon (el Child de tokio no sobrevive al proceso padre).
+    pid: Option<u32>,
+    /// Fichero donde se vuelca la salida. A diferencia de un pipe, sobrevive
+    /// al reinicio del daemon: el hijo sigue escribiendo aunque el padre muera.
+    log_path: Option<PathBuf>,
+    /// Fichero JSON con los metadatos del job, para re-adoptarlo al arrancar.
+    persist_path: Option<PathBuf>,
 }
 
 /// Manages background shell processes with stdin interaction and exit notifications.
@@ -48,11 +56,26 @@ pub struct JobManager {
     jobs: Arc<Mutex<HashMap<String, JobEntry>>>,
     watcher_running: Arc<AtomicBool>,
     exit_tx: Arc<std::sync::Mutex<Option<mpsc::UnboundedSender<JobFinishedEvent>>>>,
+    /// Directorio donde se persisten los jobs (log + metadatos). Vacio = sin
+    /// persistencia (tests y subagentes efimeros).
+    jobs_dir: Arc<std::sync::Mutex<Option<PathBuf>>>,
 }
 
 impl JobManager {
     pub fn set_exit_notifier(&self, tx: mpsc::UnboundedSender<JobFinishedEvent>) {
         *self.exit_tx.lock().unwrap() = Some(tx);
+    }
+
+    /// Activa la persistencia en disco. Los jobs lanzados a partir de aqui
+    /// escriben su salida a un fichero y guardan metadatos para poder
+    /// re-adoptarlos si el daemon se reinicia.
+    pub fn set_jobs_dir(&self, dir: PathBuf) {
+        let _ = std::fs::create_dir_all(&dir);
+        *self.jobs_dir.lock().unwrap() = Some(dir);
+    }
+
+    fn jobs_dir(&self) -> Option<PathBuf> {
+        self.jobs_dir.lock().unwrap().clone()
     }
 
     pub async fn spawn(&self, command: &str, cwd: &Path) -> anyhow::Result<String> {
@@ -65,48 +88,240 @@ impl JobManager {
         cwd: &Path,
         session_id: Option<&str>,
     ) -> anyhow::Result<String> {
-        let mut child = Command::new("bash")
-            .arg("-lc")
-            .arg(command)
-            .current_dir(cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("failed to spawn background command")?;
+        let job_id = Uuid::new_v4().to_string()[..8].to_string();
+
+        // Con persistencia activa, la salida va a un fichero en vez de a un
+        // pipe. Un pipe muere con el proceso padre: si el daemon se reinicia,
+        // el hijo recibe SIGPIPE y se pierde la salida. Un fichero sobrevive.
+        let (log_path, persist_path) = match self.jobs_dir() {
+            Some(dir) => {
+                let log = dir.join(format!("{job_id}.log"));
+                let meta = dir.join(format!("{job_id}.json"));
+                (Some(log), Some(meta))
+            }
+            None => (None, None),
+        };
+
+        // El job debe sobrevivir a un reinicio del daemon. `setsid` NO basta:
+        // systemd usa KillMode=control-group y mata todo el cgroup del
+        // servicio, incluidos los procesos con sesion propia. La unica forma
+        // de sacarlo es lanzarlo en su PROPIO cgroup con `systemd-run --scope`,
+        // que lo registra como unidad transitoria independiente.
+        //
+        // Si systemd-run no esta disponible (contenedor, CI), se cae a setsid,
+        // que al menos evita que el job muera por SIGHUP del terminal.
+        let mut cmd = if std::path::Path::new("/usr/bin/systemd-run").exists() {
+            let mut c = Command::new("/usr/bin/systemd-run");
+            c.arg("--user")
+                .arg("--scope")
+                .arg("--quiet")
+                .arg("--collect")
+                .arg("--")
+                .arg("bash")
+                .arg("-lc")
+                .arg(command);
+            c
+        } else {
+            let mut c = Command::new("setsid");
+            c.arg("bash").arg("-lc").arg(command);
+            c
+        };
+        cmd.current_dir(cwd).stdin(Stdio::piped());
 
         let out = Arc::new(Mutex::new(String::new()));
-        let _ = attach_child_output_readers(&mut child, Arc::clone(&out));
-        self.adopt_running_child(child, out, command, cwd, session_id).await
+        let mut child = if let Some(ref log) = log_path {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log)
+                .context("no se pudo abrir el log del job")?;
+            let file_err = file.try_clone().context("no se pudo clonar el log")?;
+            cmd.stdout(Stdio::from(file))
+                .stderr(Stdio::from(file_err))
+                .spawn()
+                .context("failed to spawn background command")?
+        } else {
+            cmd.stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .context("failed to spawn background command")?
+        };
+
+        // Sin fichero, se leen los pipes como antes.
+        if log_path.is_none() {
+            let _ = attach_child_output_readers(&mut child, Arc::clone(&out));
+        }
+
+        let pid = child.id();
+        self.adopt_running_child_with(
+            child,
+            out,
+            command,
+            cwd,
+            session_id,
+            Some(job_id),
+            pid,
+            log_path,
+            persist_path,
+        )
+        .await
     }
 
     /// Register an already-running child process into the background job registry without killing it.
     pub async fn adopt_running_child(
+        &self,
+        child: Child,
+        output: Arc<Mutex<String>>,
+        command: &str,
+        cwd: &Path,
+        session_id: Option<&str>,
+    ) -> anyhow::Result<String> {
+        let pid = child.id();
+        self.adopt_running_child_with(
+            child, output, command, cwd, session_id, None, pid, None, None,
+        )
+        .await
+    }
+
+    /// Variante completa de adopcion, con job_id y rutas de persistencia.
+    #[allow(clippy::too_many_arguments)]
+    async fn adopt_running_child_with(
         &self,
         mut child: Child,
         output: Arc<Mutex<String>>,
         command: &str,
         cwd: &Path,
         session_id: Option<&str>,
+        job_id: Option<String>,
+        pid: Option<u32>,
+        log_path: Option<PathBuf>,
+        persist_path: Option<PathBuf>,
     ) -> anyhow::Result<String> {
         let stdin = child.stdin.take();
         let code = Arc::new(Mutex::new(None));
-        let job_id = Uuid::new_v4().to_string()[..8].to_string();
+        let job_id = job_id.unwrap_or_else(|| Uuid::new_v4().to_string()[..8].to_string());
+        let started_at = Utc::now();
+
         self.jobs.lock().await.insert(
             job_id.clone(),
             JobEntry {
                 session_id: session_id.map(str::to_string),
                 command: command.to_string(),
                 cwd: cwd.display().to_string(),
-                started_at: Utc::now(),
+                started_at,
                 output,
                 exit_code: code,
                 stdin,
                 child: Some(child),
+                pid,
+                log_path: log_path.clone(),
+                persist_path: persist_path.clone(),
             },
         );
+
+        // Metadatos en disco para poder re-adoptar tras un reinicio.
+        if let Some(ref meta) = persist_path {
+            let record = json!({
+                "job_id": job_id,
+                "pid": pid,
+                "session_id": session_id,
+                "command": command,
+                "cwd": cwd.display().to_string(),
+                "started_at": started_at.to_rfc3339(),
+                "log_path": log_path.as_ref().map(|p| p.display().to_string()),
+            });
+            let _ = std::fs::write(meta, serde_json::to_string_pretty(&record).unwrap_or_default());
+        }
+
         self.ensure_watcher();
         Ok(job_id)
+    }
+
+    /// Re-adopta los jobs que sobrevivieron a un reinicio del daemon.
+    ///
+    /// Lee los metadatos persistidos, comprueba con `kill(pid, 0)` si el
+    /// proceso sigue vivo y, si es asi, lo registra de nuevo leyendo su salida
+    /// del fichero de log. Los que ya terminaron se marcan con su exit code
+    /// desconocido y se dejan consultables.
+    pub async fn restore_persisted(&self) -> usize {
+        let Some(dir) = self.jobs_dir() else {
+            return 0;
+        };
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return 0;
+        };
+
+        let mut restored = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(rec) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                continue;
+            };
+            let Some(job_id) = rec.get("job_id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let pid = rec.get("pid").and_then(|v| v.as_u64()).map(|p| p as u32);
+            let command = rec.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            let cwd = rec.get("cwd").and_then(|v| v.as_str()).unwrap_or("/");
+            let session_id = rec.get("session_id").and_then(|v| v.as_str());
+            let log_path = rec
+                .get("log_path")
+                .and_then(|v| v.as_str())
+                .map(PathBuf::from);
+            let started_at = rec
+                .get("started_at")
+                .and_then(|v| v.as_str())
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(Utc::now);
+
+            let alive = pid.map(process_alive).unwrap_or(false);
+
+            // Cargar la salida ya escrita en el log.
+            let existing = log_path
+                .as_ref()
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .unwrap_or_default();
+            let out = Arc::new(Mutex::new(existing));
+            let code = Arc::new(Mutex::new(if alive { None } else { Some(-1) }));
+
+            self.jobs.lock().await.insert(
+                job_id.to_string(),
+                JobEntry {
+                    session_id: session_id.map(str::to_string),
+                    command: command.to_string(),
+                    cwd: cwd.to_string(),
+                    started_at,
+                    output: out,
+                    exit_code: code,
+                    stdin: None,
+                    // Sin Child: el proceso no es hijo nuestro tras el reinicio.
+                    // Se vigila por PID en poll_finished.
+                    child: None,
+                    pid,
+                    log_path,
+                    persist_path: Some(path.clone()),
+                },
+            );
+            restored += 1;
+            tracing::info!(
+                job_id = %job_id,
+                pid = ?pid,
+                alive,
+                "job re-adoptado tras reinicio"
+            );
+        }
+
+        if restored > 0 {
+            self.ensure_watcher();
+        }
+        restored
     }
 
     fn ensure_watcher(&self) {
@@ -141,6 +356,7 @@ impl JobManager {
         let mut any_running = false;
 
         for (id, entry) in jobs.iter_mut() {
+            // Job con Child vivo (lanzado en este proceso).
             if let Some(ref mut ch) = entry.child {
                 match ch.try_wait() {
                     Ok(Some(status)) => {
@@ -157,6 +373,7 @@ impl JobManager {
                             exit_code: c,
                             output_tail: tail_chars(&out, 2000),
                         });
+                        cleanup_job_files(entry);
                     }
                     Ok(None) => {
                         any_running = true;
@@ -165,6 +382,45 @@ impl JobManager {
                         entry.child = None;
                         entry.stdin = None;
                     }
+                }
+                continue;
+            }
+
+            // Job re-adoptado tras un reinicio: no hay Child, se vigila el PID.
+            if let Some(pid) = entry.pid {
+                let already_done = entry.exit_code.lock().await.is_some();
+                if already_done {
+                    continue;
+                }
+                if process_alive(pid) {
+                    any_running = true;
+                    // Refrescar la salida desde el fichero de log.
+                    if let Some(ref log) = entry.log_path
+                        && let Ok(text) = std::fs::read_to_string(log)
+                    {
+                        let mut guard = entry.output.lock().await;
+                        *guard = text;
+                    }
+                } else {
+                    // El proceso termino mientras no estabamos: recoger salida
+                    // final y marcar exit code desconocido (-1).
+                    if let Some(ref log) = entry.log_path
+                        && let Ok(text) = std::fs::read_to_string(log)
+                    {
+                        let mut guard = entry.output.lock().await;
+                        *guard = text;
+                    }
+                    *entry.exit_code.lock().await = Some(-1);
+                    let out = entry.output.lock().await.clone();
+                    finished.push(JobFinishedEvent {
+                        job_id: id.clone(),
+                        session_id: entry.session_id.clone(),
+                        command: entry.command.clone(),
+                        cwd: entry.cwd.clone(),
+                        exit_code: -1,
+                        output_tail: tail_chars(&out, 2000),
+                    });
+                    cleanup_job_files(entry);
                 }
             }
         }
@@ -272,13 +528,33 @@ impl JobManager {
         let entry = jobs
             .get_mut(job_id)
             .with_context(|| format!("unknown job_id '{job_id}'"))?;
+
+        // Job lanzado en este proceso: se mata por Child.
         if let Some(ref mut ch) = entry.child {
             ch.kill().await?;
             *entry.exit_code.lock().await = Some(-9);
             entry.child = None;
             entry.stdin = None;
+            cleanup_job_files(entry);
             return Ok(format!("Killed background job {job_id}"));
         }
+
+        // Job re-adoptado tras un reinicio: no hay Child, se mata por PID.
+        // El proceso vive en su propio cgroup (systemd-run --scope), asi que
+        // se usa `systemctl --user stop` sobre la unidad si existe, y si no
+        // se envia SIGTERM al grupo de procesos.
+        if let Some(pid) = entry.pid
+            && process_alive(pid)
+        {
+            let killed = kill_process_tree(pid);
+            *entry.exit_code.lock().await = Some(-9);
+            cleanup_job_files(entry);
+            if killed {
+                return Ok(format!("Killed background job {job_id} (pid {pid})"));
+            }
+            anyhow::bail!("no se pudo matar el job {job_id} (pid {pid})");
+        }
+
         Ok(format!("Background job {job_id} already finished"))
     }
 }
@@ -398,6 +674,84 @@ pub fn clip_for_model(text: &str) -> String {
         "{head}\n\n[... {omitted} caracteres omitidos de {total} totales. Acota la salida (head/tail/grep/wc) para ver el resto ...]\n\n{tail}",
         omitted = total - head_budget - tail_budget
     )
+}
+
+/// Mata un proceso y sus hijos.
+///
+/// Primero intenta `systemctl --user stop` sobre la unidad transitoria del
+/// scope (los jobs se lanzan con `systemd-run --scope`, asi que systemd sabe
+/// cual es). Si no hay unidad, envia SIGTERM al grupo y luego SIGKILL.
+fn kill_process_tree(pid: u32) -> bool {
+    // Intentar por unidad de systemd: el scope se llama run-p<pid>-i<inv>.scope
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if !name.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(cgroup) = std::fs::read_to_string(format!("/proc/{name}/cgroup")) else {
+                continue;
+            };
+            if cgroup.contains(&format!("run-p{pid}-")) {
+                if let Some(unit) = cgroup
+                    .split('/')
+                    .next_back()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| s.ends_with(".scope"))
+                {
+                    let _ = std::process::Command::new("systemctl")
+                        .args(["--user", "stop", &unit])
+                        .output();
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Fallback: SIGTERM al grupo, luego SIGKILL.
+    let _ = std::process::Command::new("kill")
+        .args(["-TERM", &format!("-{pid}")])
+        .output();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    if process_alive(pid) {
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &format!("-{pid}")])
+            .output();
+    }
+    !process_alive(pid)
+}
+
+/// True si el proceso con ese PID sigue vivo.
+///
+/// Se usa `kill(pid, 0)`, que no envia ninguna senal: solo comprueba
+/// permisos y existencia. Es la forma portable de sondear sin libc.
+fn process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // /proc/<pid> existe solo mientras el proceso vive (o es zombie).
+    let proc_dir = format!("/proc/{pid}");
+    if !std::path::Path::new(&proc_dir).exists() {
+        return false;
+    }
+    // Descartar zombies: el estado esta en /proc/<pid>/stat, campo 3.
+    if let Ok(stat) = std::fs::read_to_string(format!("{proc_dir}/stat"))
+        && let Some(rest) = stat.rsplit_once(')')
+    {
+        let state = rest.1.trim().chars().next().unwrap_or(' ');
+        return state != 'Z';
+    }
+    true
+}
+
+/// Borra los ficheros de persistencia de un job terminado.
+///
+/// El log se conserva un rato por si el agente quiere releerlo; los metadatos
+/// se borran para que no se re-adopte un job ya cerrado en el proximo arranque.
+fn cleanup_job_files(entry: &JobEntry) {
+    if let Some(ref meta) = entry.persist_path {
+        let _ = std::fs::remove_file(meta);
+    }
 }
 
 fn tail_chars(text: &str, max_chars: usize) -> String {
@@ -1043,6 +1397,98 @@ fn strip_html_tags(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn background_job_persists_output_to_file_and_survives_restart() {
+        let dir = std::env::temp_dir().join(format!("kaede-jobs-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mgr = JobManager::default();
+        mgr.set_jobs_dir(dir.clone());
+
+        // Job que escribe y termina rapido.
+        let job_id = mgr
+            .spawn_for_session("echo persist-test-output", Path::new("/tmp"), Some("s1"))
+            .await
+            .unwrap();
+
+        // El log debe existir en disco con la salida.
+        let log = dir.join(format!("{job_id}.log"));
+        assert!(log.exists(), "no se creo el log del job");
+        let meta = dir.join(format!("{job_id}.json"));
+        assert!(meta.exists(), "no se crearon los metadatos del job");
+
+        // Esperar a que termine y se limpie el JSON.
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if !meta.exists() {
+                break;
+            }
+        }
+        let content = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            content.contains("persist-test-output"),
+            "el log no tiene la salida: {content:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn restore_persisted_readopts_live_job() {
+        let dir = std::env::temp_dir().join(format!("kaede-restore-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Simular un job que sobrevivio: proceso vivo + metadatos + log.
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id().unwrap();
+        let job_id = "restore1";
+        let log = dir.join(format!("{job_id}.log"));
+        std::fs::write(&log, "salida previa\n").unwrap();
+        let meta = dir.join(format!("{job_id}.json"));
+        std::fs::write(
+            &meta,
+            serde_json::json!({
+                "job_id": job_id,
+                "pid": pid,
+                "session_id": "s1",
+                "command": "sleep 30",
+                "cwd": "/tmp",
+                "started_at": Utc::now().to_rfc3339(),
+                "log_path": log.display().to_string(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mgr = JobManager::default();
+        mgr.set_jobs_dir(dir.clone());
+        let restored = mgr.restore_persisted().await;
+        assert_eq!(restored, 1, "deberia re-adoptar 1 job");
+
+        // El job debe aparecer como running y con la salida previa cargada.
+        let status = mgr.status(job_id).await.unwrap();
+        let v: serde_json::Value = serde_json::from_str(&status).unwrap();
+        assert_eq!(v["running"], true, "el job vivo debe reportarse running");
+        assert!(
+            v["output_tail"].as_str().unwrap_or("").contains("salida previa"),
+            "no cargo la salida del log: {status}"
+        );
+
+        let _ = child.kill().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn process_alive_detects_self_and_rejects_bogus_pid() {
+        assert!(process_alive(std::process::id()), "el propio proceso debe estar vivo");
+        assert!(!process_alive(0));
+        // PID altisimo: casi seguro inexistente.
+        assert!(!process_alive(4_000_000));
+    }
 
     #[test]
     fn sanitize_cuts_binary_at_first_nul() {

@@ -257,7 +257,14 @@ impl ToolRegistry {
         cwd: &std::path::Path,
     ) -> anyhow::Result<String> {
         let cb = self.codebase.as_ref().context("grafo no disponible")?;
-        let args = serde_json::json!({ "query": query, "limit": 40 });
+        // `project` explicito: la raiz del repo del comando, no el cwd de la
+        // sesion. Sin esto, con varios proyectos indexados la resolucion
+        // fallaba con "No pude determinar el proyecto".
+        let args = serde_json::json!({
+            "query": query,
+            "limit": 40,
+            "project": cwd.display().to_string()
+        });
         let raw = cb.call("search_graph", &args, cwd).await?;
         // Filtrar al fichero que pidio el grep, para no devolver ruido de otros.
         let filtered: Vec<&str> = raw
@@ -289,7 +296,10 @@ impl ToolRegistry {
                 && ln <= start
             {
                 let name = parts[2];
-                let snip_args = serde_json::json!({ "qualified_name": name });
+                let snip_args = serde_json::json!({
+                    "qualified_name": name,
+                    "project": cwd.display().to_string()
+                });
                 if let Ok(body) = cb.call("get_code_snippet", &snip_args, cwd).await {
                     return Ok(format!(
                         "[interceptado: sed -n '{start},{end}p' {file} -> get_code_snippet({name})]\n{body}"
@@ -942,22 +952,33 @@ impl ToolRegistry {
                             tool = interception.tool_name(),
                             "bash interceptado -> tool nativa"
                         );
+                        // El repo sale del prefijo `cd X &&` del propio comando,
+                        // no del cwd de la sesion: el agente suele trabajar desde
+                        // $HOME y apuntar al repo en el comando.
+                        let repo = std::path::PathBuf::from(interception.repo());
                         let text = match interception {
-                            crate::bash_intercept::Interception::SearchGraph { query, file } => {
-                                self.run_intercepted_search(&query, &file, &ctx.cwd).await
+                            crate::bash_intercept::Interception::SearchGraph { query, file, .. } => {
+                                self.run_intercepted_search(&query, &file, &repo).await
                             }
-                            crate::bash_intercept::Interception::CodeSnippet { file, start, end } => {
-                                self.run_intercepted_snippet(&file, start, end, &ctx.cwd).await
+                            crate::bash_intercept::Interception::CodeSnippet { file, start, end, .. } => {
+                                self.run_intercepted_snippet(&file, start, end, &repo).await
                             }
-                            crate::bash_intercept::Interception::FileOutline { file } => {
-                                self.run_intercepted_outline(&file, &ctx.cwd).await
+                            crate::bash_intercept::Interception::FileOutline { file, .. } => {
+                                self.run_intercepted_outline(&file, &repo).await
                             }
                         };
-                        if let Ok(text) = text {
-                            return Ok(ToolOutput::ok(text));
+                        match text {
+                            Ok(text) => return Ok(ToolOutput::ok(text)),
+                            Err(err) => {
+                                // Si la tool nativa falla, se cae al bash original.
+                                tracing::warn!(
+                                    command = %cmd,
+                                    cwd = %ctx.cwd.display(),
+                                    error = %err,
+                                    "intercepcion fallo, ejecutando bash original"
+                                );
+                            }
                         }
-                        // Si la tool nativa falla, se cae al bash original.
-                        tracing::warn!(command = %cmd, "intercepcion fallo, ejecutando bash original");
                     } else {
                         tracing::info!(
                             command = %cmd,

@@ -373,6 +373,17 @@ impl DaemonApp {
 
         let (job_tx, mut job_rx) = mpsc::unbounded_channel::<JobFinishedEvent>();
         reg.jobs().set_exit_notifier(job_tx);
+
+        // Persistencia de jobs: la salida va a fichero y los metadatos a JSON,
+        // de forma que un reinicio del daemon no pierda las tareas en segundo
+        // plano ni deje procesos huerfanos sin tracking.
+        let jobs_dir = app.paths.blobs_dir.join("jobs");
+        reg.jobs().set_jobs_dir(jobs_dir);
+        let restored = reg.jobs().restore_persisted().await;
+        if restored > 0 {
+            tracing::info!(restored, "jobs en segundo plano re-adoptados tras reinicio");
+        }
+
         *app.registry.lock().await = Some(reg);
 
         // Reactive background-job watcher: updates live UI and wakes idle root sessions.

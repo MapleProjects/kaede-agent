@@ -25,11 +25,23 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, PartialEq)]
 pub enum Interception {
     /// `grep -n "patrón" fichero` -> búsqueda en el grafo acotada al fichero.
-    SearchGraph { query: String, file: String },
+    SearchGraph {
+        query: String,
+        file: String,
+        /// Raíz del repo resuelta (del prefijo `cd X &&` o del cwd). Se pasa
+        /// como `project` a la tool nativa para no depender de que el cwd de la
+        /// sesion coincida con el repo.
+        repo: String,
+    },
     /// `sed -n 'A,Bp' fichero` -> cuerpo del símbolo que cubre ese rango.
-    CodeSnippet { file: String, start: usize, end: usize },
+    CodeSnippet {
+        file: String,
+        start: usize,
+        end: usize,
+        repo: String,
+    },
     /// `cat fichero | head -N` -> outline del fichero.
-    FileOutline { file: String },
+    FileOutline { file: String, repo: String },
 }
 
 impl Interception {
@@ -45,24 +57,37 @@ impl Interception {
     /// Argumentos para la tool nativa.
     pub fn args(&self) -> serde_json::Value {
         match self {
-            Interception::SearchGraph { query, .. } => json!({ "query": query }),
-            Interception::CodeSnippet { file, start, .. } => {
-                json!({ "qualified_name": file, "start_line": start })
+            Interception::SearchGraph { query, repo, .. } => {
+                json!({ "query": query, "project": repo })
             }
-            Interception::FileOutline { file } => json!({ "path": file }),
+            Interception::CodeSnippet { file, start, repo, .. } => {
+                json!({ "qualified_name": file, "start_line": start, "project": repo })
+            }
+            Interception::FileOutline { file, repo } => {
+                json!({ "path": file, "project": repo })
+            }
+        }
+    }
+
+    /// Raiz del repo asociada a la intercepcion.
+    pub fn repo(&self) -> &str {
+        match self {
+            Interception::SearchGraph { repo, .. }
+            | Interception::CodeSnippet { repo, .. }
+            | Interception::FileOutline { repo, .. } => repo,
         }
     }
 
     /// Explicación legible para el log y para el soul del agente.
     pub fn describe(&self) -> String {
         match self {
-            Interception::SearchGraph { query, file } => {
+            Interception::SearchGraph { query, file, .. } => {
                 format!("grep -n '{query}' {file} -> search_graph")
             }
-            Interception::CodeSnippet { file, start, end } => {
+            Interception::CodeSnippet { file, start, end, .. } => {
                 format!("sed -n '{start},{end}p' {file} -> get_code_snippet")
             }
-            Interception::FileOutline { file } => {
+            Interception::FileOutline { file, .. } => {
                 format!("cat {file} | head -> file_outline")
             }
         }
@@ -207,6 +232,7 @@ fn detect_grep(
     Some(Interception::SearchGraph {
         query: pattern,
         file,
+        repo: cwd.display().to_string(),
     })
 }
 
@@ -241,6 +267,7 @@ fn detect_sed(cmd: &str, cwd: &Path, is_indexed: &impl Fn(&Path) -> bool) -> Opt
         file: file.clone(),
         start,
         end,
+        repo: cwd.display().to_string(),
     })
 }
 
@@ -274,6 +301,7 @@ fn detect_cat_head(
 
     Some(Interception::FileOutline {
         file: file.to_string(),
+        repo: cwd.display().to_string(),
     })
 }
 
@@ -373,7 +401,8 @@ mod tests {
             i,
             Interception::SearchGraph {
                 query: "run_turn".into(),
-                file: "crates/kaede-agentd/src/daemon.rs".into()
+                file: "crates/kaede-agentd/src/daemon.rs".into(),
+                repo: "/repo".into()
             }
         );
         assert_eq!(i.tool_name(), "search_graph");
@@ -426,7 +455,8 @@ mod tests {
             Interception::CodeSnippet {
                 file: "daemon.rs".into(),
                 start: 100,
-                end: 140
+                end: 140,
+                repo: "/repo".into()
             }
         );
         assert_eq!(i.tool_name(), "get_code_snippet");
@@ -449,7 +479,8 @@ mod tests {
         assert_eq!(
             i,
             Interception::FileOutline {
-                file: "daemon.rs".into()
+                file: "daemon.rs".into(),
+                repo: "/repo".into()
             }
         );
         assert_eq!(i.tool_name(), "file_outline");
@@ -474,7 +505,8 @@ mod tests {
             i,
             Interception::SearchGraph {
                 query: "run_turn".into(),
-                file: "crates/daemon.rs".into()
+                file: "crates/daemon.rs".into(),
+                repo: "/repo".into()
             }
         );
     }
@@ -602,7 +634,8 @@ mod tests {
             i,
             Interception::SearchGraph {
                 query: "fn run_turn".into(),
-                file: "crates/daemon.rs".into()
+                file: "crates/daemon.rs".into(),
+                repo: "/repo".into()
             }
         );
     }
@@ -612,6 +645,7 @@ mod tests {
         let i = Interception::SearchGraph {
             query: "foo".into(),
             file: "a.rs".into(),
+            repo: "/repo".into(),
         };
         assert!(i.describe().contains("grep"));
         assert!(i.describe().contains("search_graph"));
