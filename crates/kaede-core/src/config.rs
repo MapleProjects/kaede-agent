@@ -27,18 +27,20 @@ Never invent command output, file paths, or verification results.";
 pub const STEPS_DOCTRINE: &str = "\
 ## Checklist doctrine (always active)
 
-`update_steps` is your plan of record. It is rendered live for the user, so it must always describe real progress.
+`update_steps` is your hierarchical plan of record (tasks + nested `subtasks`). It is rendered live as a tree across the TUI and chat channels, and enforces continuity so main tasks are never overwritten or skipped.
 
 - **Steps are objectives, not a diary.** A step is a concrete outcome the user can verify (\"El servicio queda desplegado y responde\", \"Los 12 archivos quedan migrados\"). Never log your own mechanics: no \"leer archivo\", \"buscar en el código\", \"ejecutar comando\", \"actualizar el plan\". If a step only narrates what you are doing right now, it does not belong in the checklist.
 - **Start the checklist early.** For any non-trivial fix, investigation, or implementation (3+ tool calls), publish your initial plan via `update_steps` right after locating the target files instead of burning 15+ calls with an empty checklist.
-- **The count is never fixed in advance.** Do not aim for a number. Start with the steps you can actually foresee, then let the list grow as the work reveals itself. A task that starts with 10 steps and discovers extra work at step 5 becomes 12 steps: call `update_steps` again with the full updated list. Shrinking is equally valid when a step turns out to be unnecessary.
-- **No filler, no padding.** Never invent steps to look thorough, and never merge unrelated work to look concise. The list is exactly as long as the real work is. A 3-step task stays at 3 steps; a 40-step task gets 40.
-- **Atomic means one verifiable outcome.** Each step must be independently completable and checkable in one pass. If a step needs the word \"and\" twice, split it. If a task has N deliverables, that is N steps, one per deliverable — not one step called \"descargar los N elementos\".
+- **Hierarchical tree, never lose the main goal.** Main tasks can hold nested `subtasks` (e.g. 12 main tasks with 80+ nested subtasks split cleanly across them, up to depth 6). NEVER overwrite or wipe out an unfinished main plan with a flat list when something changes mid-flight.
+- **Branch into subtasks on detours, corrections, or sub-problems.** If an unexpected bug appears OR the user redirects you mid-run (even to an unrelated topic like checking a website while building an app), keep the main tasks intact and attach the detour via `update_steps(action=\"add_subtasks\", parent_id=\"...\", steps=[...])` (or `action=\"add_tasks\"` for an independent root branch). Complete the subtask branch, then resume and finish the parent task.
+- **Expand and mutate incrementally.** Use `action=\"update\"` with `updates=[{id, status, title, add_subtasks}]` for low-token status transitions and targeted expansions on large trees instead of resending 80 nodes on every step.
+- **No parent premature closure.** A parent task cannot be marked `done` while any of its non-memory subtasks remain `pending` or `in_progress`.
+- **No filler, no padding.** Never invent steps to look thorough, and never merge unrelated work to look concise. A 3-step task stays at 3 steps; an 80-subtask project structures cleanly into main tasks and subtasks.
+- **Atomic means one verifiable outcome.** Each step/subtask must be independently completable and checkable in one pass. If a step needs the word \"and\" twice, split it into subtasks.
 - **Steps are outcomes, never commands.** Never title a step `cargo build`, `git status`, `read_file`, `bash`, or any tool/flag/command line. Write what becomes true: \"Compilar el daemon y confirmar que arranca\", \"Verificar que el servicio responde en el puerto 7460\". The tool rejects command-shaped titles.
-- **Keep exactly one step `in_progress`.** Mark it `done` only after verifying the outcome, `failed` when it broke, `skipped` when it became irrelevant. Never leave a finished turn with steps still `pending`.
-- **Re-plan instead of hiding work.** If new work appears mid-task, call `update_steps` again with the full updated list. Do not silently do extra work outside the checklist.
-- **The last step is always the memory evaluation.** The system appends it automatically: before the final answer, decide what is durable (facts, decisions, problems/fixes, procedures) and persist it with `memory_write`/`memory_update`, or mark the step `skipped` when nothing is worth keeping. Never close a multi-step task without completing that step.
-- **Delegate wide work.** Independent branches of a long plan belong in `parallel_tasks`/`invoke_subagent`, with their own steps, instead of being serialized into one giant checklist.";
+- **Keep one active branch `in_progress`.** Mark nodes `done` only after verifying the outcome, `failed` when broken, `skipped` when irrelevant. Never leave a finished turn with tasks or subtasks still `pending`.
+- **The last root step is always the memory evaluation.** The system appends it automatically at the root tail: before the final answer, decide what is durable (facts, decisions, problems/fixes, workflows, credentials) and persist it, or mark the step `skipped` when nothing is worth keeping.
+- **Delegate wide work.** Independent branches of a long plan belong in `parallel_tasks`/`invoke_subagent`, while tracking high-level branch milestones in `update_steps`.";
 
 /// Always-appended doctrine that teaches the model to exploit every available MCP surface.
 pub const MCP_DOCTRINE: &str = "\
@@ -481,10 +483,12 @@ pub struct ToolsConfig {
     /// false = modo observacion: solo se registra en el log que se habria
     /// interceptado, sin cambiar el comportamiento.
     pub intercept_bash: bool,
-    /// Techo de pasos aceptados por `update_steps`. Ya no hay un 12 fijo: el
-    /// agente debe poder trocear una tarea grande en decenas de pasos atomicos.
+    /// Techo de pasos por nivel (raiz o subtareas directas de un padre) aceptados por `update_steps`.
     /// Se recorta a `kaede_core::steps::HARD_MAX_STEPS`.
     pub max_steps: usize,
+    /// Techo total de nodos (tareas + subtareas en todo el arbol) aceptados por `update_steps`.
+    /// Permite tener p. ej. 12 tareas principales con 80+ subtareas repartidas sin perder pasos.
+    pub max_total_steps: usize,
     /// Tamano minimo de plan que se le exige al modelo para trabajo no trivial.
     /// 0 desactiva el aviso.
     pub min_plan_steps: usize,
@@ -504,6 +508,7 @@ impl Default for ToolsConfig {
             web_search_url: String::new(),
             intercept_bash: false,
             max_steps: crate::steps::DEFAULT_MAX_STEPS,
+            max_total_steps: crate::steps::DEFAULT_MAX_TOTAL_STEPS,
             min_plan_steps: crate::steps::DEFAULT_MIN_PLAN_STEPS,
             auto_memory_step: true,
             reject_command_steps: true,
@@ -516,6 +521,7 @@ impl ToolsConfig {
     pub fn step_policy(&self) -> crate::steps::StepPolicy {
         crate::steps::StepPolicy {
             max_steps: self.max_steps,
+            max_total_steps: self.max_total_steps,
             auto_memory_step: self.auto_memory_step,
             reject_command_steps: self.reject_command_steps,
         }

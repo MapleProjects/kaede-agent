@@ -8,7 +8,8 @@ use crate::native::{
 use anyhow::{Context, bail};
 use async_trait::async_trait;
 use kaede_core::config::AgentConfig;
-use kaede_core::protocol::{ImageAttachment, MediaDelivery, QuestionSpec, StepItem, StepStatus};
+use kaede_core::protocol::{ImageAttachment, MediaDelivery, QuestionSpec};
+use kaede_core::steps::{NormalizedSteps, StepCommand};
 use kaede_llm::{CancelSignal, ToolDefinition, infer_image_mime, probe_image_file, types::ToolFunctionSpec};
 use kaede_memory::{
     DeleteRequest, KaedeMemory, RecallRequest, UpdateRequest, WriteRequest,
@@ -115,8 +116,8 @@ pub trait AgentCallbacks: Send + Sync {
     async fn update_steps(
         &self,
         session_id: &str,
-        steps: Vec<StepItem>,
-    ) -> anyhow::Result<String>;
+        command: StepCommand,
+    ) -> anyhow::Result<NormalizedSteps>;
 
     async fn ask_question(
         &self,
@@ -678,36 +679,113 @@ impl ToolRegistry {
 
         if self.callbacks.is_some() {
             if policy.depth == 0 {
+                let leaf_schema = json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string" },
+                        "title": { "type": "string" },
+                        "status": {
+                            "type": "string",
+                            "enum": ["pending", "in_progress", "done", "skipped", "failed"]
+                        }
+                    },
+                    "required": ["title", "status"]
+                });
+                let sub_schema = json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string" },
+                        "title": { "type": "string" },
+                        "status": {
+                            "type": "string",
+                            "enum": ["pending", "in_progress", "done", "skipped", "failed"]
+                        },
+                        "subtasks": {
+                            "type": "array",
+                            "items": leaf_schema
+                        }
+                    },
+                    "required": ["title", "status"]
+                });
+                let step_schema = json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string" },
+                        "title": { "type": "string" },
+                        "status": {
+                            "type": "string",
+                            "enum": ["pending", "in_progress", "done", "skipped", "failed"]
+                        },
+                        "subtasks": {
+                            "type": "array",
+                            "items": sub_schema
+                        }
+                    },
+                    "required": ["title", "status"]
+                });
                 defs.push(tool_def(
                     "update_steps",
-                    "Show or update the live graphical task checklist shown to the user. \
-                     Use it for ANY non-trivial task and split the work into many atomic, \
-                     independently verifiable steps (no 12-step ceiling; the configured limit is generous). \
-                     Each title must be a natural-language OUTCOME, never a shell command, flag, or tool name \
-                     ('Compilar el daemon y confirmar que arranca', not 'cargo build'). \
-                     Keep exactly one step in_progress and mark steps done only after verifying them. \
-                     The system always appends a final step to evaluate and persist learnings in Kaede Memory; \
-                     complete it with memory_write/memory_update (or mark it skipped if nothing is durable) \
-                     before the final answer.",
+                    "Manage the hierarchical task + subtask checklist tree shown live in TUI and chat channels. \
+                     Use nested `subtasks` so main tasks can organize up to dozens/hundreds of steps without clutter. \
+                     CRITICAL: NEVER overwrite or wipe out unfinished main tasks when handling mid-run corrections, errors, or unrelated detours (e.g., checking a site during app work). \
+                     Use action='add_subtasks' (under parent_id or active task) or action='add_tasks' to branch without losing main work, \
+                     and use action='update' with `updates` to transition statuses or add subtasks incrementally on large trees. \
+                     Each title must be a natural-language OUTCOME, never a shell command, flag, or tool name. \
+                     A parent task cannot be marked done while non-memory subtasks remain pending/in_progress.",
                     json!({
                         "type": "object",
                         "properties": {
+                            "action": {
+                                "type": "string",
+                                "enum": ["set", "add_subtasks", "add_tasks", "update", "remove", "replace"],
+                                "description": "Default 'set' sets initial plan or full tree (refused if unfinished root tasks would be lost). 'add_subtasks' nests subtasks under parent_id (or active in_progress task). 'add_tasks' appends/inserts new root tasks. 'update' applies targeted status/title/subtask patches by node id or path. 'remove' deletes nodes by id. 'replace' wipes active plan only when explicitly abandoned (requires reason)."
+                            },
                             "steps": {
                                 "type": "array",
+                                "description": "Task or subtask objects for 'set', 'add_subtasks', 'add_tasks', or 'replace'. Supports nested `subtasks`.",
+                                "items": step_schema
+                            },
+                            "parent_id": {
+                                "type": "string",
+                                "description": "For 'add_subtasks': node id (e.g. 't2'), dot-path ('2.1'), or exact title. If omitted, attaches under the current active in_progress task."
+                            },
+                            "prepend": {
+                                "type": "boolean",
+                                "description": "For 'add_subtasks' or 'update.add_subtasks': insert at front instead of end."
+                            },
+                            "after_id": {
+                                "type": "string",
+                                "description": "For 'add_tasks': optional root id/path after which to insert."
+                            },
+                            "updates": {
+                                "type": "array",
+                                "description": "For 'update': targeted node patches.",
                                 "items": {
                                     "type": "object",
                                     "properties": {
-                                        "title": { "type": "string" },
+                                        "id": { "type": "string", "description": "Node id ('t2.1'), dot-path ('2.1'), or unique title." },
                                         "status": {
                                             "type": "string",
                                             "enum": ["pending", "in_progress", "done", "skipped", "failed"]
-                                        }
+                                        },
+                                        "title": { "type": "string" },
+                                        "subtasks": { "type": "array", "items": sub_schema },
+                                        "add_subtasks": { "type": "array", "items": sub_schema },
+                                        "prepend": { "type": "boolean" }
                                     },
-                                    "required": ["title", "status"]
+                                    "required": ["id"]
                                 }
+                            },
+                            "ids": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "description": "For 'remove': node ids or paths to delete."
+                            },
+                            "reason": {
+                                "type": "string",
+                                "description": "Required when action='replace': why the previous plan was cancelled."
                             }
-                        },
-                        "required": ["steps"]
+                        }
                     }),
                 ));
                 defs.push(tool_def(
@@ -1396,41 +1474,9 @@ impl ToolRegistry {
                     .callbacks
                     .as_ref()
                     .context("update_steps requires daemon callbacks")?;
-                let arr = args
-                    .get("steps")
-                    .and_then(|v| v.as_array())
-                    .context("missing required 'steps' array")?;
-                let policy = self.cfg.tools.step_policy();
-                if arr.len() > kaede_core::steps::HARD_MAX_STEPS {
-                    bail!(
-                        "maximum {} steps allowed, got {}",
-                        kaede_core::steps::HARD_MAX_STEPS,
-                        arr.len()
-                    );
-                }
-                let mut steps = Vec::with_capacity(arr.len());
-                for item in arr {
-                    let title = req_str(item, "title")?.to_string();
-                    let status = match item
-                        .get("status")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("pending")
-                    {
-                        "pending" => StepStatus::Pending,
-                        "in_progress" => StepStatus::InProgress,
-                        "done" => StepStatus::Done,
-                        "skipped" => StepStatus::Skipped,
-                        "failed" => StepStatus::Failed,
-                        other => bail!("invalid step status '{other}'"),
-                    };
-                    steps.push(StepItem { title, status });
-                }
-                // Validacion y completado en un solo sitio: rechaza pasos que
-                // son comandos, aplica el techo configurable y garantiza que el
-                // ultimo paso sea evaluar/guardar en memoria.
-                let normalized = kaede_core::steps::normalize_steps(steps, &policy)
-                    .map_err(|err| anyhow::anyhow!(err))?;
-                let mut out = cb.update_steps(&ctx.session_id, normalized.steps.clone()).await?;
+                let cmd = StepCommand::from_json(&args).map_err(|err| anyhow::anyhow!(err))?;
+                let normalized = cb.update_steps(&ctx.session_id, cmd).await?;
+                let mut out = normalized.format_summary();
                 out.push_str(&normalized.notes(self.cfg.tools.min_plan_steps));
                 Ok(ToolOutput::ok(out))
             }

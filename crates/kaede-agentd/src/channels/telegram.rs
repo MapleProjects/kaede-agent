@@ -10,7 +10,7 @@ use crate::channels::{
 use crate::daemon::DaemonApp;
 use kaede_core::protocol::{
     ChannelKind, ControlCommand, ImageAttachment, MediaDelivery, PendingQuestion, RouteTarget,
-    ServerEvent, StepItem, StepStatus, SubagentStatus,
+    ServerEvent, StepItem, SubagentStatus,
 };
 use reqwest::{Client, multipart};
 use serde_json::{Value, json};
@@ -207,7 +207,8 @@ fn allocate_draft_id(seq: &AtomicI64) -> i64 {
 }
 
 use crate::channels::{
-    instant_from_rfc3339, resolve_bound_peers, resolve_session_target_arg, steps_progress_summary,
+    format_steps_badge, instant_from_rfc3339, resolve_bound_peers, resolve_session_target_arg,
+    steps_progress_summary,
 };
 use kaede_core::protocol::ActiveRunSnapshot;
 use std::collections::HashSet;
@@ -233,21 +234,14 @@ struct ActiveDraft {
     tool_count: usize,
     status_title: Option<String>,
     retry_note: Option<String>,
+    live_note: Option<String>,
     tick: usize,
     dirty: bool,
 }
 
 impl ActiveDraft {
     fn step_badge(&self) -> Option<String> {
-        if self.steps.is_empty() {
-            return None;
-        }
-        let done = self
-            .steps
-            .iter()
-            .filter(|s| matches!(s.status, StepStatus::Done | StepStatus::Skipped))
-            .count();
-        Some(format!("paso {done}/{}", self.steps.len()))
+        format_steps_badge(&self.steps)
     }
 }
 
@@ -432,6 +426,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                     tool_count: 0,
                                     status_title: None,
                                     retry_note: None,
+                                    live_note: None,
                                     tick: 0,
                                     dirty: true,
                                 },
@@ -478,6 +473,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                     draft.last_tool_running = false;
                                     draft.status_title = Some("Redirigiendo".to_string());
                                     draft.retry_note = Some(clip_inline_preview(&user_text, 100));
+                                    draft.live_note = None;
                                     draft.dirty = true;
                                     kick_targets.push((rid.clone(), *cid));
                                 }
@@ -542,24 +538,55 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                         source_channel,
                         route,
                         text,
+                        interim,
                     } => {
-                        {
-                            let mut guard = ev_drafts.lock().await;
-                            for ((rid, _), draft) in guard.iter_mut() {
-                                if rid == &run_id {
-                                    draft.buf.clear();
-                                    draft.activity = Activity::Thinking;
-                                    draft.dirty = true;
+                        if interim {
+                            let clipped = clip_inline_preview(text.trim(), 240);
+                            let mut kick_targets = Vec::new();
+                            {
+                                let mut guard = ev_drafts.lock().await;
+                                for ((rid, cid), draft) in guard.iter_mut() {
+                                    if rid == &run_id {
+                                        draft.buf.clear();
+                                        draft.activity = Activity::Thinking;
+                                        if !clipped.is_empty() {
+                                            draft.live_note = Some(clipped.clone());
+                                        }
+                                        draft.dirty = true;
+                                        if !draft.background
+                                            && draft.last_edit.elapsed() >= Duration::from_millis(900)
+                                        {
+                                            kick_targets.push((rid.clone(), *cid));
+                                        }
+                                    }
                                 }
                             }
+                            for (rid, cid) in kick_targets {
+                                let _ = tx.send(TgWork::FlushDraft {
+                                    run_id: rid,
+                                    chat_id: Some(cid),
+                                });
+                            }
+                        } else {
+                            {
+                                let mut guard = ev_drafts.lock().await;
+                                for ((rid, _), draft) in guard.iter_mut() {
+                                    if rid == &run_id {
+                                        draft.buf.clear();
+                                        draft.live_note = None;
+                                        draft.activity = Activity::Thinking;
+                                        draft.dirty = true;
+                                    }
+                                }
+                            }
+                            let _ = tx.send(TgWork::DeliverStepMessage {
+                                run_id,
+                                session_id,
+                                source_channel,
+                                route,
+                                text,
+                            });
                         }
-                        let _ = tx.send(TgWork::DeliverStepMessage {
-                            run_id,
-                            session_id,
-                            source_channel,
-                            route,
-                            text,
-                        });
                     }
                     ServerEvent::ToolStart {
                         run_id,
@@ -2095,21 +2122,36 @@ async fn handle_telegram_slash_command(
                     escape_html_text(&s.id)
                 );
                 if !s.steps.is_empty() {
-                    let (done, total, _) = steps_progress_summary(&s.steps);
-                    let pct = (done * 100) / total.max(1);
-                    let filled = (done * 10) / total.max(1);
+                    let stats = kaede_core::steps::tree_stats(&s.steps);
+                    let pct = (stats.done * 100) / stats.total.max(1);
+                    let filled = (stats.done * 10) / stats.total.max(1);
                     let bar = format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled));
+                    let sub_info = if stats.subtask_total > 0 {
+                        format!(
+                            " · {}/{} principales · {}/{} subtareas",
+                            stats.root_done, stats.root_total, stats.subtask_done, stats.subtask_total
+                        )
+                    } else {
+                        String::new()
+                    };
                     let _ = write!(
                         html,
-                        "\n<b>Progreso:</b> <code>[{bar}]</code> {done}/{total} ({pct}%)"
+                        "\n<b>Progreso:</b> <code>[{bar}]</code> {}/{} ({pct}%){sub_info}",
+                        stats.done, stats.total
                     );
-                    for st in &s.steps {
-                        let _ = write!(
-                            html,
-                            "\n• {} {}",
-                            st.status.symbol(),
-                            escape_html_text(&st.title)
-                        );
+                    let tree = kaede_core::steps::render_tree_lines(
+                        &s.steps,
+                        &kaede_core::steps::TreeRenderOpts {
+                            pending_only: false,
+                            show_ids: true,
+                            show_branch_counts: true,
+                            max_title_chars: 72,
+                            max_lines: None,
+                            max_chars: None,
+                        },
+                    );
+                    for line in tree.lines {
+                        let _ = write!(html, "\n{}", escape_html_text(&line));
                     }
                 }
                 if !subs.is_empty() {
@@ -2202,7 +2244,16 @@ async fn handle_telegram_slash_command(
             }
 
             let markup = (!kb_rows.is_empty()).then(|| json!({ "inline_keyboard": kb_rows }));
-            let _ = send_html_reliable(http, base, app, chat_id, &html, markup).await;
+            if html.chars().count() <= 3800 {
+                let _ = send_html_reliable(http, base, app, chat_id, &html, markup).await;
+            } else {
+                let chunks = split_html_lines_chunks(&html, 3600);
+                let last_idx = chunks.len().saturating_sub(1);
+                for (i, chunk) in chunks.into_iter().enumerate() {
+                    let m = if i == last_idx { markup.clone() } else { None };
+                    let _ = send_html_reliable(http, base, app, chat_id, &chunk, m).await;
+                }
+            }
             true
         }
         "/status" => {
@@ -2216,11 +2267,8 @@ async fn handle_telegram_slash_command(
                 .insert(chat_id, active_session.clone());
             if let Ok(Some(s)) = app.store.get_session(&active_session) {
                 let running = app.is_session_running(&active_session).await;
-                let done = s
-                    .steps
-                    .iter()
-                    .filter(|st| matches!(st.status, StepStatus::Done | StepStatus::Skipped))
-                    .count();
+                let stats = kaede_core::steps::tree_stats(&s.steps);
+                let done = stats.done;
                 let cache_pct = s.usage.cache_hit_ratio() * 100.0;
                 let last_cache_pct = s.usage.last_cache_hit_ratio() * 100.0;
                 let total_prompt = s.usage.total_prompt_tokens();
@@ -2248,7 +2296,7 @@ async fn handle_telegram_slash_command(
                     s.route,
                     s.message_count,
                     done,
-                    s.steps.len(),
+                    stats.total,
                     active_ctx,
                     max_ctx,
                     ctx_pct,
@@ -2568,16 +2616,33 @@ async fn build_resume_summary_html(app: &DaemonApp, sid: &str, switched: bool) -
     }
 
     if !s.steps.is_empty() {
-        let (done, total, _) = steps_progress_summary(&s.steps);
-        let pct = (done * 100) / total.max(1);
-        let _ = write!(html, "\n\n<b>Tareas ({done}/{total} · {pct}%):</b>");
-        for st in s.steps.iter().take(6) {
+        let stats = kaede_core::steps::tree_stats(&s.steps);
+        let pct = (stats.done * 100) / stats.total.max(1);
+        let _ = write!(html, "\n\n<b>Tareas ({}/{} · {pct}%):</b>", stats.done, stats.total);
+        let tree = kaede_core::steps::render_tree_lines(
+            &s.steps,
+            &kaede_core::steps::TreeRenderOpts {
+                pending_only: true,
+                show_ids: false,
+                show_branch_counts: true,
+                max_title_chars: 58,
+                max_lines: Some(28),
+                max_chars: Some(1600),
+            },
+        );
+        if tree.collapsed_done_roots > 0 {
             let _ = write!(
                 html,
-                "\n• {} {}",
-                st.status.symbol(),
-                escape_html_text(&st.title)
+                "\n<i>✓ {} tarea(s) principal(es) completada(s)</i>",
+                tree.collapsed_done_roots
             );
+        }
+        if tree.lines.is_empty() {
+            html.push_str("\n<i>Todas las tareas completadas.</i>");
+        } else {
+            for line in tree.lines {
+                let _ = write!(html, "\n{}", escape_html_text(&line));
+            }
         }
     }
     if !subs.is_empty() || !jobs.is_empty() {
@@ -2683,13 +2748,9 @@ async fn build_sessions_picker(
         let tasks_tag = if s.steps.is_empty() {
             String::new()
         } else {
-            let done = s
-                .steps
-                .iter()
-                .filter(|st| matches!(st.status, StepStatus::Done | StepStatus::Skipped))
-                .count();
-            let pct = (done * 100) / s.steps.len().max(1);
-            format!(" · plan {done}/{} ({pct}%)", s.steps.len())
+            let stats = kaede_core::steps::tree_stats(&s.steps);
+            let pct = (stats.done * 100) / stats.total.max(1);
+            format!(" · plan {}/{} ({pct}%)", stats.done, stats.total)
         };
         let run_tag = run_info
             .map(|r| format!(" · {}", format_channel_label(r.origin_channel)))
@@ -2929,6 +2990,7 @@ fn draft_from_active_run(
         tool_count: snap.tool_count,
         status_title: snap.status_title,
         retry_note: snap.retry_note,
+        live_note: None,
         tick: 0,
         dirty: true,
     }
@@ -3018,32 +3080,75 @@ fn render_preview(draft: &ActiveDraft) -> String {
         );
     }
 
-    if !draft.steps.is_empty() {
-        let total = draft.steps.len();
-        let done = draft
-            .steps
-            .iter()
-            .filter(|st| matches!(st.status, StepStatus::Done | StepStatus::Skipped))
-            .count();
-        let pct = (done * 100) / total.max(1);
-        let active_title = draft
-            .steps
-            .iter()
-            .find(|st| matches!(st.status, StepStatus::InProgress))
-            .or_else(|| draft.steps.iter().find(|st| matches!(st.status, StepStatus::Pending)))
-            .or_else(|| draft.steps.last())
-            .map(|st| clip_inline_preview(&st.title, 76))
-            .unwrap_or_default();
-        let remaining = total.saturating_sub(done);
-        let meta = if remaining == 0 {
-            "Etapas completadas".to_string()
-        } else {
-            format!("{done} completadas · {remaining} pendientes")
-        };
+    if let Some(ref live_note) = draft.live_note
+        && !live_note.trim().is_empty()
+    {
         let _ = write!(
             html,
-            "\n\n<b>Plan · {done}/{total} ({pct}%)</b>\n<blockquote><b>{}</b>\n<i>{meta}</i></blockquote>",
-            escape_html_text(&active_title)
+            "\n\n<b>En curso</b>\n<blockquote><i>{}</i></blockquote>",
+            escape_html_text(&clip_inline_preview(live_note, 240))
+        );
+    }
+
+    if !draft.steps.is_empty() {
+        let stats = kaede_core::steps::tree_stats(&draft.steps);
+        let done = stats.done;
+        let total = stats.total;
+        let pct = (done * 100) / total.max(1);
+        let remaining = total.saturating_sub(done);
+        let tree = kaede_core::steps::render_tree_lines(
+            &draft.steps,
+            &kaede_core::steps::TreeRenderOpts {
+                pending_only: true,
+                show_ids: false,
+                show_branch_counts: true,
+                max_title_chars: 56,
+                max_lines: Some(36),
+                max_chars: Some(2100),
+            },
+        );
+        let breakdown = if stats.subtask_total > 0 {
+            format!(
+                " ({}/{} principales · {}/{} subtareas)",
+                stats.root_done, stats.root_total, stats.subtask_done, stats.subtask_total
+            )
+        } else {
+            String::new()
+        };
+        let meta = if remaining == 0 {
+            format!("Etapas completadas{breakdown}")
+        } else {
+            format!("{done} completadas · {remaining} pendientes{breakdown}")
+        };
+        let mut block_lines = Vec::new();
+        if tree.collapsed_done_roots > 0 && remaining > 0 {
+            block_lines.push(format!(
+                "<i>✓ {} tarea(s) principal(es) completada(s)</i>",
+                tree.collapsed_done_roots
+            ));
+        }
+        if tree.lines.is_empty() {
+            if let Some(last) = draft.steps.last() {
+                block_lines.push(format!(
+                    "<b>{}</b>",
+                    escape_html_text(&clip_inline_preview(&last.title, 76))
+                ));
+            }
+        } else {
+            for line in &tree.lines {
+                let escaped = escape_html_text(line);
+                if line.contains(" ◐ ") {
+                    block_lines.push(format!("<b>{escaped}</b>"));
+                } else {
+                    block_lines.push(escaped);
+                }
+            }
+        }
+        block_lines.push(format!("<i>{}</i>", escape_html_text(&meta)));
+        let _ = write!(
+            html,
+            "\n\n<b>Plan · {done}/{total} ({pct}%)</b>\n<blockquote>{}</blockquote>",
+            block_lines.join("\n")
         );
     }
 
@@ -3115,6 +3220,25 @@ fn format_error_card_html(draft: Option<&ActiveDraft>, error: &str) -> String {
 
 fn escape_html_text(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn split_html_lines_chunks(html: &str, max_chars: usize) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut cur = String::new();
+    for line in html.lines() {
+        let need = line.chars().count() + usize::from(!cur.is_empty());
+        if !cur.is_empty() && cur.chars().count() + need > max_chars {
+            chunks.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() {
+            cur.push('\n');
+        }
+        cur.push_str(line);
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    chunks
 }
 
 fn tail_chars(text: &str, max: usize) -> String {
@@ -3895,6 +4019,7 @@ async fn collect_telegram_attachments(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kaede_core::protocol::StepStatus;
 
     fn draft(buf: &str, activity: Activity) -> ActiveDraft {
         let (last_tool_name, last_tool_running) = match &activity {
@@ -3922,6 +4047,7 @@ mod tests {
             tool_count: 0,
             status_title: None,
             retry_note: None,
+            live_note: None,
             tick: 0,
             dirty: false,
         }
@@ -3944,14 +4070,8 @@ mod tests {
             retry_note: None,
         };
         let steps = vec![
-            StepItem {
-                title: "Analizar código".into(),
-                status: StepStatus::Done,
-            },
-            StepItem {
-                title: "Editar adaptadores".into(),
-                status: StepStatus::InProgress,
-            },
+            StepItem::new("Analizar código", StepStatus::Done),
+            StepItem::new("Editar adaptadores", StepStatus::InProgress),
         ];
         let mut d = draft_from_active_run("cli-s1", "Fix multi-canal", steps, 55, 9, snap, true);
         assert_eq!(d.session_id, "cli-s1");
@@ -4097,14 +4217,8 @@ mod tests {
         });
         d.last_tool_command = Some("git status -s\nline2".into());
         d.steps = vec![
-            StepItem {
-                title: "Paso uno".into(),
-                status: StepStatus::Done,
-            },
-            StepItem {
-                title: "Auditar código".into(),
-                status: StepStatus::InProgress,
-            },
+            StepItem::new("Paso uno", StepStatus::Done),
+            StepItem::new("Auditar código", StepStatus::InProgress),
         ];
         d.recent_actions.push(("✓ bash".into(), 3));
         d.tool_count = 3;
@@ -4172,10 +4286,7 @@ mod tests {
     #[test]
     fn clearing_buf_restores_progress_cards_after_step_message() {
         let mut d = draft("Mensaje intermedio", Activity::Writing);
-        d.steps = vec![StepItem {
-            title: "Medir RAM".into(),
-            status: StepStatus::InProgress,
-        }];
+        d.steps = vec![StepItem::new("Medir RAM", StepStatus::InProgress)];
         let as_text = render_preview(&d);
         assert!(as_text.contains("Mensaje intermedio"));
         assert!(!as_text.contains("Plan · 0/1"));
@@ -4197,6 +4308,43 @@ mod tests {
     fn tool_name_is_shortened() {
         assert_eq!(short_tool_name("mcp__codebase_memory__search_graph"), "search_graph");
         assert_eq!(short_tool_name("bash"), "bash");
+    }
+
+    #[test]
+    fn preview_renders_full_pending_task_and_subtask_tree() {
+        let mut d = draft("", Activity::Thinking);
+        d.steps = vec![
+            StepItem::new("Inicializar entorno", StepStatus::Done),
+            StepItem::with_subtasks(
+                "Construir app principal",
+                StepStatus::InProgress,
+                vec![
+                    StepItem::new("Crear servidor", StepStatus::Done),
+                    StepItem::new("Revisar web incidental", StepStatus::InProgress),
+                    StepItem::new("Finalizar vistas", StepStatus::Pending),
+                ],
+            ),
+            StepItem::new("Desplegar producción", StepStatus::Pending),
+        ];
+        let out = render_preview(&d);
+        assert!(out.contains("<b>Plan · 2/6 (33%)</b>"), "got: {out}");
+        assert!(out.contains("Construir app principal"), "got: {out}");
+        assert!(out.contains("Revisar web incidental"), "got: {out}");
+        assert!(out.contains("Finalizar vistas"), "got: {out}");
+        assert!(out.contains("Desplegar producción"), "got: {out}");
+        assert!(!out.contains("Inicializar entorno"), "done root collapsed: {out}");
+        assert!(!out.contains("●"), "no dot emoji/circle: {out}");
+    }
+
+    #[test]
+    fn preview_renders_live_note_alongside_plan_tree() {
+        let mut d = draft("", Activity::Thinking);
+        d.live_note = Some("Verificando compilación de zbus 6.6 offline".into());
+        d.steps = vec![StepItem::new("Corregir listener D-Bus", StepStatus::InProgress)];
+        let out = render_preview(&d);
+        assert!(out.contains("<b>En curso</b>"), "got: {out}");
+        assert!(out.contains("Verificando compilación de zbus 6.6 offline"), "got: {out}");
+        assert!(out.contains("<b>Plan · 0/1 (0%)</b>"), "got: {out}");
     }
 
     #[test]

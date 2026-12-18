@@ -767,9 +767,16 @@ impl TuiState {
                 if !r.trim().is_empty() {
                     self.push(EntryKind::Reasoning, r);
                 }
-                if !text.trim().is_empty() {
-                    // Mensaje intermedio del turno: burbuja propia, igual que en
-                    // Telegram, para que el progreso se lea sin esperar al final.
+                let trimmed = text.trim();
+                let duplicate = !trimmed.is_empty()
+                    && self
+                        .entries
+                        .last()
+                        .is_some_and(|e| {
+                        matches!(e.kind, EntryKind::Interim) && e.body.trim() == trimmed
+                    });
+                if !trimmed.is_empty() && !duplicate {
+                    // Mensaje intermedio del turno: burbuja propia en scrollback TUI.
                     self.push(EntryKind::Interim, text);
                 }
             }
@@ -3267,29 +3274,174 @@ fn render_feed(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
     f.render_widget(feed, area);
 }
 
-/// Recorta el checklist a una ventana legible centrada en el paso activo.
-///
-/// Devuelve `(ventana, ocultos_antes, ocultos_despues)`. Con planes largos
-/// (decenas de pasos atomicos) el panel debe seguir mostrando el trabajo real
-/// en curso sin perder el total, que se refleja en la barra de progreso.
-fn step_window(steps: &[StepItem], max_visible: usize) -> (&[StepItem], usize, usize) {
+/// Window a flat slice centered on the active item without hiding real progress totals.
+fn slice_window_by_status<T>(
+    items: &[T],
+    max_visible: usize,
+    status_of: impl Fn(&T) -> StepStatus,
+) -> (&[T], usize, usize) {
     let max_visible = max_visible.max(1);
-    if steps.len() <= max_visible {
-        return (steps, 0, 0);
+    if items.len() <= max_visible {
+        return (items, 0, 0);
     }
-    // Ancla: el paso en curso; si no hay, el primer pendiente; si no, el final.
-    let anchor = steps
+    let anchor = items
         .iter()
-        .position(|s| s.status == StepStatus::InProgress)
-        .or_else(|| steps.iter().position(|s| s.status == StepStatus::Pending))
-        .unwrap_or(steps.len() - 1);
+        .position(|s| status_of(s) == StepStatus::InProgress)
+        .or_else(|| items.iter().position(|s| status_of(s) == StepStatus::Pending))
+        .unwrap_or(items.len() - 1);
     let half = max_visible / 2;
     let mut start = anchor.saturating_sub(half);
-    if start + max_visible > steps.len() {
-        start = steps.len() - max_visible;
+    if start + max_visible > items.len() {
+        start = items.len() - max_visible;
     }
     let end = start + max_visible;
-    (&steps[start..end], start, steps.len() - end)
+    (&items[start..end], start, items.len() - end)
+}
+
+/// Recorta el checklist a una ventana legible centrada en el paso activo.
+#[allow(dead_code)]
+fn step_window(steps: &[StepItem], max_visible: usize) -> (&[StepItem], usize, usize) {
+    slice_window_by_status(steps, max_visible, |s| s.status)
+}
+
+#[derive(Debug, Clone)]
+struct TuiTreeRow {
+    indent_prefix: String,
+    title: String,
+    status: StepStatus,
+    depth: usize,
+}
+
+fn flatten_tui_tree_rows(steps: &[StepItem]) -> Vec<TuiTreeRow> {
+    fn branch_open(item: &StepItem) -> bool {
+        matches!(
+            item.status,
+            StepStatus::Pending | StepStatus::InProgress | StepStatus::Failed
+        ) || item.subtasks.iter().any(branch_open)
+    }
+
+    fn count_sub_stats(item: &StepItem) -> (usize, usize) {
+        let mut done = 0usize;
+        let mut total = 0usize;
+        for c in &item.subtasks {
+            total += 1;
+            if matches!(c.status, StepStatus::Done | StepStatus::Skipped) {
+                done += 1;
+            }
+            let (cd, ct) = count_sub_stats(c);
+            done += cd;
+            total += ct;
+        }
+        (done, total)
+    }
+
+    fn walk(
+        items: &[StepItem],
+        ancestor_prefix: &str,
+        num_prefix: &str,
+        depth: usize,
+        out: &mut Vec<TuiTreeRow>,
+    ) {
+        let count = items.len();
+        for (idx, item) in items.iter().enumerate() {
+            let is_last = idx + 1 == count;
+            let num = if num_prefix.is_empty() {
+                format!("{}", idx + 1)
+            } else {
+                format!("{num_prefix}.{}", idx + 1)
+            };
+            let (sd, st) = if item.subtasks.is_empty() {
+                (0, 0)
+            } else {
+                count_sub_stats(item)
+            };
+            let suffix = if st > 0 { format!(" [{sd}/{st}]") } else { String::new() };
+            let indent_prefix = if depth == 0 {
+                format!(" {num}. ")
+            } else {
+                let conn = if is_last { "└─" } else { "├─" };
+                format!(" {ancestor_prefix}{conn} ")
+            };
+            out.push(TuiTreeRow {
+                indent_prefix,
+                title: format!("{}{suffix}", item.title),
+                status: item.status,
+                depth,
+            });
+
+            // Collapse fully-completed root branches cleanly while expanding active/pending trees.
+            if !item.subtasks.is_empty() && (depth > 0 || branch_open(item)) {
+                let child_prefix = if depth == 0 {
+                    "  ".to_string()
+                } else if is_last {
+                    format!("{ancestor_prefix}  ")
+                } else {
+                    format!("{ancestor_prefix}│ ")
+                };
+                let visible: Vec<&StepItem> = if branch_open(item) {
+                    item.subtasks.iter().filter(|c| branch_open(c)).collect()
+                } else {
+                    item.subtasks.iter().collect()
+                };
+                let vis_len = visible.len();
+                for (vi, child) in visible.into_iter().enumerate() {
+                    let is_vlast = vi + 1 == vis_len;
+                    let cnum = format!("{num}.{}", vi + 1);
+                    walk_single(child, &child_prefix, &cnum, depth + 1, is_vlast, out);
+                }
+            }
+        }
+    }
+
+    fn walk_single(
+        item: &StepItem,
+        ancestor_prefix: &str,
+        num: &str,
+        depth: usize,
+        is_last: bool,
+        out: &mut Vec<TuiTreeRow>,
+    ) {
+        let (sd, st) = if item.subtasks.is_empty() {
+            (0, 0)
+        } else {
+            count_sub_stats(item)
+        };
+        let suffix = if st > 0 { format!(" [{sd}/{st}]") } else { String::new() };
+        let conn = if is_last { "└─" } else { "├─" };
+        out.push(TuiTreeRow {
+            indent_prefix: format!(" {ancestor_prefix}{conn} "),
+            title: format!("{}{suffix}", item.title),
+            status: item.status,
+            depth,
+        });
+        if !item.subtasks.is_empty() && branch_open(item) {
+            let child_prefix = if is_last {
+                format!("{ancestor_prefix}  ")
+            } else {
+                format!("{ancestor_prefix}│ ")
+            };
+            let visible: Vec<&StepItem> = item
+                .subtasks
+                .iter()
+                .filter(|c| branch_open(c))
+                .collect();
+            let vis_len = visible.len();
+            for (vi, child) in visible.into_iter().enumerate() {
+                walk_single(
+                    child,
+                    &child_prefix,
+                    &format!("{num}.{}", vi + 1),
+                    depth + 1,
+                    vi + 1 == vis_len,
+                    out,
+                );
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    walk(steps, "", "", 0, &mut out);
+    out
 }
 
 fn render_tasks_panel(
@@ -3319,11 +3471,9 @@ fn render_tasks_panel(
 
     let steps = state.effective_steps();
     if !steps.is_empty() {
-        let total = steps.len();
-        let done = steps
-            .iter()
-            .filter(|s| matches!(s.status, StepStatus::Done | StepStatus::Skipped))
-            .count();
+        let stats = kaede_core::steps::tree_stats(steps);
+        let total = stats.total;
+        let done = stats.done;
         let pct = (done * 100) / total.max(1);
         let bar_w = area.width.saturating_sub(14).clamp(6, 22) as usize;
         let filled = (done * bar_w) / total.max(1);
@@ -3339,20 +3489,29 @@ fn render_tasks_panel(
                     .add_modifier(Modifier::BOLD),
             ),
         ]));
-        lines.push(Line::from(""));
-
-        // Ventana de pasos: con planes largos se pinta el bloque alrededor del
-        // paso activo en vez de recortar el plan. El progreso (barra y
-        // contadores) siempre refleja el total real.
-        let (window, hidden_before, hidden_after) = step_window(steps, STEP_WINDOW);
-        if hidden_before > 0 {
+        if stats.subtask_total > 0 {
             lines.push(Line::from(Span::styled(
-                format!("  … {hidden_before} paso(s) anteriores"),
+                format!(
+                    " {}/{} principales · {}/{} subtareas",
+                    stats.root_done, stats.root_total, stats.subtask_done, stats.subtask_total
+                ),
                 Style::default().fg(Color::DarkGray),
             )));
         }
-        for st in window {
-            let (icon, col, txt_style) = match st.status {
+        lines.push(Line::from(""));
+
+        let flat_rows = flatten_tui_tree_rows(steps);
+        let dyn_window = ((area.height as usize).saturating_sub(8)).max(STEP_WINDOW);
+        let (window, hidden_before, hidden_after) =
+            slice_window_by_status(&flat_rows, dyn_window, |r| r.status);
+        if hidden_before > 0 {
+            lines.push(Line::from(Span::styled(
+                format!("  … {hidden_before} nodo(s) anteriores"),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        for row in window {
+            let (icon, col, txt_style) = match row.status {
                 StepStatus::Done => (
                     "✓".to_string(),
                     Color::Green,
@@ -3361,14 +3520,20 @@ fn render_tasks_panel(
                 StepStatus::InProgress => (
                     spin.to_string(),
                     Color::Yellow,
-                    Style::default()
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
+                    if row.depth == 0 {
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                            .fg(Color::LightCyan)
+                            .add_modifier(Modifier::BOLD)
+                    },
                 ),
                 StepStatus::Pending => (
                     "○".to_string(),
                     Color::DarkGray,
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(if row.depth == 0 { Color::Gray } else { Color::DarkGray }),
                 ),
                 StepStatus::Skipped => (
                     "–".to_string(),
@@ -3382,16 +3547,17 @@ fn render_tasks_panel(
                 ),
             };
             lines.push(Line::from(vec![
+                Span::styled(row.indent_prefix.clone(), Style::default().fg(Color::DarkGray)),
                 Span::styled(
-                    format!(" {icon} "),
+                    format!("{icon} "),
                     Style::default().fg(col).add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(st.title.clone(), txt_style),
+                Span::styled(row.title.clone(), txt_style),
             ]));
         }
         if hidden_after > 0 {
             lines.push(Line::from(Span::styled(
-                format!("  … {hidden_after} paso(s) siguientes"),
+                format!("  … {hidden_after} nodo(s) siguientes (/tasks)"),
                 Style::default().fg(Color::DarkGray),
             )));
         }
@@ -3802,13 +3968,10 @@ fn render_bottom_statusline(
 
     let steps = state.effective_steps();
     if !steps.is_empty() {
-        let done = steps
-            .iter()
-            .filter(|s| matches!(s.status, StepStatus::Done | StepStatus::Skipped))
-            .count();
+        let stats = kaede_core::steps::tree_stats(steps);
         parts.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
         parts.push(Span::styled(
-            format!("steps {done}/{}", steps.len()),
+            format!("steps {}/{}", stats.done, stats.total),
             Style::default().fg(Color::Cyan),
         ));
     }
@@ -4082,17 +4245,19 @@ fn render_compressed_trajectory(
     }
 
     if is_live_tail {
-        if let Some((idx, active_step)) = steps
-            .iter()
-            .enumerate()
-            .find(|(_, s)| s.status == StepStatus::InProgress)
-        {
+        if let Some(info) = kaede_core::steps::active_node_info(steps) {
+            let stats = kaede_core::steps::tree_stats(steps);
+            let label = if let Some(parent) = info.parent_title {
+                format!("{parent} › {}", info.title)
+            } else {
+                info.title
+            };
             lines.push(Line::from(vec![
                 Span::styled(
-                    format!("  ◐ Step {}/{}: ", idx + 1, steps.len()),
+                    format!("  ◐ Step {} ({}/{}): ", info.path, stats.done, stats.total),
                     Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(active_step.title.clone(), Style::default().fg(Color::White)),
+                Span::styled(label, Style::default().fg(Color::White)),
             ]));
         }
         // Show compact progress of completed calls + full current active command.
@@ -4429,13 +4594,9 @@ fn render_session_picker(
             let task_tag = if s.steps.is_empty() {
                 "-".to_string()
             } else {
-                let done = s
-                    .steps
-                    .iter()
-                    .filter(|st| matches!(st.status, StepStatus::Done | StepStatus::Skipped))
-                    .count();
-                let pct = (done * 100) / s.steps.len().max(1);
-                format!("{done}/{} ({pct}%)", s.steps.len())
+                let stats = kaede_core::steps::tree_stats(&s.steps);
+                let pct = (stats.done * 100) / stats.total.max(1);
+                format!("{}/{} ({pct}%)", stats.done, stats.total)
             };
             let style = if is_sel {
                 Style::default()
@@ -4598,8 +4759,28 @@ fn render_tasks_modal(
             Style::default().fg(Color::DarkGray),
         )));
     } else {
-        for st in &state.steps {
-            lines.push(Line::from(format!("  {} {}", st.status.symbol(), st.title)));
+        let stats = kaede_core::steps::tree_stats(&state.steps);
+        let pct = (stats.done * 100) / stats.total.max(1);
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  Progress: {}/{} ({pct}%) — {}/{} main, {}/{} subtasks",
+                stats.done, stats.total, stats.root_done, stats.root_total, stats.subtask_done, stats.subtask_total
+            ),
+            Style::default().fg(Color::Gray),
+        )));
+        let tree = kaede_core::steps::render_tree_lines(
+            &state.steps,
+            &kaede_core::steps::TreeRenderOpts {
+                pending_only: false,
+                show_ids: true,
+                show_branch_counts: true,
+                max_title_chars: 0,
+                max_lines: None,
+                max_chars: None,
+            },
+        );
+        for line in tree.lines {
+            lines.push(Line::from(format!("  {line}")));
         }
     }
 
@@ -5008,15 +5189,17 @@ mod tests {
     #[test]
     fn step_window_centers_on_active_step_and_keeps_totals() {
         let steps: Vec<StepItem> = (0..40)
-            .map(|i| StepItem {
-                title: format!("Paso {i}"),
-                status: if i == 25 {
-                    StepStatus::InProgress
-                } else if i < 25 {
-                    StepStatus::Done
-                } else {
-                    StepStatus::Pending
-                },
+            .map(|i| {
+                StepItem::new(
+                    format!("Paso {i}"),
+                    if i == 25 {
+                        StepStatus::InProgress
+                    } else if i < 25 {
+                        StepStatus::Done
+                    } else {
+                        StepStatus::Pending
+                    },
+                )
             })
             .collect();
         let (window, before, after) = step_window(&steps, 10);
@@ -5073,12 +5256,33 @@ mod tests {
         st.track_auto_step("read_file", r#"{"path":"a.rs"}"#);
         assert!(st.effective_steps().is_empty());
         // Si el modelo llama a update_steps, esos son los pasos.
-        st.steps = vec![StepItem {
-            title: "Paso del modelo".to_string(),
-            status: StepStatus::InProgress,
-        }];
+        st.steps = vec![StepItem::new("Paso del modelo", StepStatus::InProgress)];
         assert_eq!(st.effective_steps().len(), 1);
         assert_eq!(st.effective_steps()[0].title, "Paso del modelo");
+    }
+
+    #[test]
+    fn flatten_tui_tree_expands_open_subtasks_and_collapses_done_roots() {
+        let steps = vec![
+            StepItem::new("Fase inicial completada", StepStatus::Done),
+            StepItem::with_subtasks(
+                "App principal",
+                StepStatus::InProgress,
+                vec![
+                    StepItem::new("Login", StepStatus::Done),
+                    StepItem::new("Subtarea web", StepStatus::InProgress),
+                ],
+            ),
+            StepItem::new("Desplegar app", StepStatus::Pending),
+        ];
+        let rows = flatten_tui_tree_rows(&steps);
+        let text: Vec<String> = rows.iter().map(|r| format!("{}{}", r.indent_prefix, r.title)).collect();
+        let joined = text.join("\n");
+        assert!(joined.contains("1. Fase inicial completada"));
+        assert!(joined.contains("2. App principal [1/2]"));
+        assert!(joined.contains("└─ Subtarea web"));
+        assert!(joined.contains("3. Desplegar app"));
+        assert!(!joined.contains("Login"));
     }
 
     #[test]

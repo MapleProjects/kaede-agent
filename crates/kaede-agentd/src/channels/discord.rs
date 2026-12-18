@@ -1,17 +1,17 @@
 use crate::channels::{
     MAX_ATTACHMENT_BYTES, THINKING_VERBS, auto_read_text, clip_inline_preview, ext_from_mime,
-    extract_tool_command_preview, format_channel_label, format_elapsed, instant_from_rfc3339,
-    is_textual_mime, load_persisted_cooldowns, parse_control_command, parse_question_reply,
-    persist_cooldown, resolve_bound_peers, resolve_session_target_arg, route_includes,
-    sanitize_file_name, short_tool_name, split_markdown_strict, steps_progress_summary,
-    tool_action_verb,
+    extract_tool_command_preview, format_channel_label, format_elapsed, format_steps_badge,
+    instant_from_rfc3339, is_textual_mime, load_persisted_cooldowns, parse_control_command,
+    parse_question_reply, persist_cooldown, resolve_bound_peers, resolve_session_target_arg,
+    route_includes, sanitize_file_name, short_tool_name, split_markdown_strict,
+    steps_progress_summary, tool_action_verb,
 };
 use crate::daemon::{DaemonApp, SubmitOutcome};
 use futures::{SinkExt, StreamExt};
 use kaede_core::config::DiscordConfig;
 use kaede_core::protocol::{
     ActiveRunInfo, ActiveRunSnapshot, ChannelKind, ControlCommand, ImageAttachment, MediaDelivery,
-    PendingQuestion, RouteTarget, ServerEvent, StepItem, StepStatus, SubagentStatus,
+    PendingQuestion, RouteTarget, ServerEvent, StepItem, SubagentStatus,
 };
 use reqwest::{Client, StatusCode, multipart};
 use serde_json::{Value, json};
@@ -346,21 +346,14 @@ struct ActiveDraft {
     tool_count: usize,
     status_title: Option<String>,
     retry_note: Option<String>,
+    live_note: Option<String>,
     tick: usize,
     dirty: bool,
 }
 
 impl ActiveDraft {
     fn step_badge(&self) -> Option<String> {
-        if self.steps.is_empty() {
-            return None;
-        }
-        let done = self
-            .steps
-            .iter()
-            .filter(|s| matches!(s.status, StepStatus::Done | StepStatus::Skipped))
-            .count();
-        Some(format!("paso {done}/{}", self.steps.len()))
+        format_steps_badge(&self.steps)
     }
 }
 
@@ -641,6 +634,7 @@ pub async fn run_discord_adapter(app: Arc<DaemonApp>, token: String) {
                                     tool_count: 0,
                                     status_title: None,
                                     retry_note: None,
+                                    live_note: None,
                                     tick: 0,
                                     dirty: true,
                                 },
@@ -687,6 +681,7 @@ pub async fn run_discord_adapter(app: Arc<DaemonApp>, token: String) {
                                     draft.last_tool_running = false;
                                     draft.status_title = Some("Redirigiendo".to_string());
                                     draft.retry_note = Some(clip_inline_preview(&user_text, 100));
+                                    draft.live_note = None;
                                     draft.dirty = true;
                                     kick_targets.push((rid.clone(), cid.clone()));
                                 }
@@ -751,25 +746,57 @@ pub async fn run_discord_adapter(app: Arc<DaemonApp>, token: String) {
                         source_channel,
                         route,
                         text,
+                        interim,
                     } => {
-                        {
-                            let mut guard = ev_drafts.lock().await;
-                            for ((rid, _), draft) in guard.iter_mut() {
-                                if rid == &run_id {
-                                    draft.buf.clear();
-                                    draft.last_pushed_text.clear();
-                                    draft.activity = Activity::Thinking;
-                                    draft.dirty = true;
+                        if interim {
+                            let clipped = clip_inline_preview(text.trim(), 220);
+                            let mut kick_targets = Vec::new();
+                            {
+                                let mut guard = ev_drafts.lock().await;
+                                for ((rid, cid), draft) in guard.iter_mut() {
+                                    if rid == &run_id {
+                                        draft.buf.clear();
+                                        draft.last_pushed_text.clear();
+                                        draft.activity = Activity::Thinking;
+                                        if !clipped.is_empty() {
+                                            draft.live_note = Some(clipped.clone());
+                                        }
+                                        draft.dirty = true;
+                                        if !draft.background
+                                            && draft.last_edit.elapsed() >= Duration::from_millis(900)
+                                        {
+                                            kick_targets.push((rid.clone(), cid.clone()));
+                                        }
+                                    }
                                 }
                             }
+                            for (rid, cid) in kick_targets {
+                                let _ = tx.send(DiscordWork::FlushDraft {
+                                    run_id: rid,
+                                    channel_id: Some(cid),
+                                });
+                            }
+                        } else {
+                            {
+                                let mut guard = ev_drafts.lock().await;
+                                for ((rid, _), draft) in guard.iter_mut() {
+                                    if rid == &run_id {
+                                        draft.buf.clear();
+                                        draft.last_pushed_text.clear();
+                                        draft.live_note = None;
+                                        draft.activity = Activity::Thinking;
+                                        draft.dirty = true;
+                                    }
+                                }
+                            }
+                            let _ = tx.send(DiscordWork::DeliverStepMessage {
+                                run_id,
+                                session_id,
+                                source_channel,
+                                route,
+                                text,
+                            });
                         }
-                        let _ = tx.send(DiscordWork::DeliverStepMessage {
-                            run_id,
-                            session_id,
-                            source_channel,
-                            route,
-                            text,
-                        });
                     }
                     ServerEvent::ToolStart {
                         run_id,
@@ -2189,12 +2216,20 @@ async fn handle_interaction_create(
             )
             .await;
             let (text, components) = reply.unwrap_or_else(|| ("Comando procesado.".to_string(), None));
-            let first = split_discord_chunks(&text)
-                .into_iter()
+            let chunks = split_discord_chunks(&text);
+            let mut chunk_iter = chunks.into_iter();
+            let first = chunk_iter
                 .next()
                 .unwrap_or_else(|| "Listo.".to_string());
-            edit_interaction_followup_with_components(http, app_id, inter_token, &first, components)
+            let rest: Vec<String> = chunk_iter.collect();
+            let first_comps = if rest.is_empty() { components.clone() } else { None };
+            edit_interaction_followup_with_components(http, app_id, inter_token, &first, first_comps)
                 .await;
+            let rest_last = rest.len().saturating_sub(1);
+            for (idx, chunk) in rest.into_iter().enumerate() {
+                let comps = (idx == rest_last).then(|| components.clone()).flatten();
+                let _ = dc_send_message(http, token, app, cid, &chunk, comps).await;
+            }
         }
         // Message Component (Buttons for ask_question / resume / pagination)
         3 => {
@@ -2569,6 +2604,7 @@ fn draft_from_active_run(
         tool_count: snap.tool_count,
         status_title: snap.status_title,
         retry_note: snap.retry_note,
+        live_note: None,
         tick: 0,
         dirty: true,
     }
@@ -2939,13 +2975,36 @@ async fn handle_discord_slash_command(
                 let jobs = app.list_background_tasks_for_session(active_sid).await;
                 let _ = write!(md, "\n**Sesión actual:** **{}** (`{}`)", s.title, s.id);
                 if !s.steps.is_empty() {
-                    let (done, total, _) = steps_progress_summary(&s.steps);
-                    let pct = (done * 100) / total.max(1);
-                    let filled = (done * 10) / total.max(1);
+                    let stats = kaede_core::steps::tree_stats(&s.steps);
+                    let pct = (stats.done * 100) / stats.total.max(1);
+                    let filled = (stats.done * 10) / stats.total.max(1);
                     let bar = format!("{}{}", "█".repeat(filled), "░".repeat(10 - filled));
-                    let _ = write!(md, "\n**Progreso:** `[{bar}]` {done}/{total} ({pct}%)");
-                    for st in &s.steps {
-                        let _ = write!(md, "\n• {} {}", st.status.symbol(), st.title);
+                    let sub_info = if stats.subtask_total > 0 {
+                        format!(
+                            " · {}/{} principales · {}/{} subtareas",
+                            stats.root_done, stats.root_total, stats.subtask_done, stats.subtask_total
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let _ = write!(
+                        md,
+                        "\n**Progreso:** `[{bar}]` {}/{} ({pct}%){sub_info}",
+                        stats.done, stats.total
+                    );
+                    let tree = kaede_core::steps::render_tree_lines(
+                        &s.steps,
+                        &kaede_core::steps::TreeRenderOpts {
+                            pending_only: false,
+                            show_ids: true,
+                            show_branch_counts: true,
+                            max_title_chars: 72,
+                            max_lines: None,
+                            max_chars: None,
+                        },
+                    );
+                    for line in tree.lines {
+                        let _ = write!(md, "\n{line}");
                     }
                 }
                 if !subs.is_empty() {
@@ -3253,11 +3312,33 @@ async fn build_resume_summary_md(app: &DaemonApp, sid: &str, switched: bool) -> 
         );
     }
     if !s.steps.is_empty() {
-        let (done, total, _) = steps_progress_summary(&s.steps);
-        let pct = (done * 100) / total.max(1);
-        let _ = write!(md, "\n\n**Tareas ({done}/{total} · {pct}%):**");
-        for st in s.steps.iter().take(6) {
-            let _ = write!(md, "\n• {} {}", st.status.symbol(), st.title);
+        let stats = kaede_core::steps::tree_stats(&s.steps);
+        let pct = (stats.done * 100) / stats.total.max(1);
+        let _ = write!(md, "\n\n**Tareas ({}/{} · {pct}%):**", stats.done, stats.total);
+        let tree = kaede_core::steps::render_tree_lines(
+            &s.steps,
+            &kaede_core::steps::TreeRenderOpts {
+                pending_only: true,
+                show_ids: false,
+                show_branch_counts: true,
+                max_title_chars: 52,
+                max_lines: Some(20),
+                max_chars: Some(1100),
+            },
+        );
+        if tree.collapsed_done_roots > 0 {
+            let _ = write!(
+                md,
+                "\n*✓ {} tarea(s) principal(es) completada(s)*",
+                tree.collapsed_done_roots
+            );
+        }
+        if tree.lines.is_empty() {
+            md.push_str("\n*Todas las tareas completadas.*");
+        } else {
+            for line in tree.lines {
+                let _ = write!(md, "\n{line}");
+            }
         }
     }
     if !subs.is_empty() || !jobs.is_empty() {
@@ -3404,41 +3485,70 @@ fn render_discord_preview(draft: &ActiveDraft) -> String {
 
     let mut sections: Vec<String> = vec![action_line];
 
+    if let Some(ref live_note) = draft.live_note
+        && !live_note.trim().is_empty()
+    {
+        sections.push(format!(
+            "> **En curso:** *{}*",
+            clip_inline_preview(live_note, 220)
+        ));
+    }
+
     if !draft.steps.is_empty() {
-        let total = draft.steps.len();
-        let done = draft
-            .steps
-            .iter()
-            .filter(|s| matches!(s.status, StepStatus::Done | StepStatus::Skipped))
-            .count();
+        let stats = kaede_core::steps::tree_stats(&draft.steps);
+        let done = stats.done;
+        let total = stats.total;
         let pct = (done * 100) / total.max(1);
-        let active = draft
-            .steps
-            .iter()
-            .find(|s| s.status == StepStatus::InProgress);
-        let pending = draft
-            .steps
-            .iter()
-            .filter(|s| s.status == StepStatus::Pending)
-            .count();
+        let tree = kaede_core::steps::render_tree_lines(
+            &draft.steps,
+            &kaede_core::steps::TreeRenderOpts {
+                pending_only: true,
+                show_ids: false,
+                show_branch_counts: true,
+                max_title_chars: 50,
+                max_lines: Some(16),
+                max_chars: Some(880),
+            },
+        );
 
         let mut plan_block = format!("> **Plan · {done}/{total} ({pct}%)**");
-        if let Some(cur) = active {
+        if tree.collapsed_done_roots > 0 && stats.done < stats.total {
             let _ = write!(
                 plan_block,
-                "\n> **En curso:** {}",
-                clip_inline_preview(&cur.title, 76)
+                "\n> *✓ {} tarea(s) principal(es) completada(s)*",
+                tree.collapsed_done_roots
             );
         }
-        let mut status_bits = Vec::new();
-        if done > 0 {
-            status_bits.push(format!("{done} completadas"));
+        if tree.lines.is_empty() {
+            if let Some(last) = draft.steps.last() {
+                let _ = write!(
+                    plan_block,
+                    "\n> **{}**",
+                    clip_inline_preview(&last.title, 72)
+                );
+            }
+        } else {
+            for line in &tree.lines {
+                if line.contains(" ◐ ") {
+                    let _ = write!(plan_block, "\n> **{line}**");
+                } else {
+                    let _ = write!(plan_block, "\n> {line}");
+                }
+            }
         }
-        if pending > 0 {
-            status_bits.push(format!("{pending} pendientes"));
-        }
-        if !status_bits.is_empty() {
-            let _ = write!(plan_block, "\n> *{}*", status_bits.join(" · "));
+        let remaining = total.saturating_sub(done);
+        let breakdown = if stats.subtask_total > 0 {
+            format!(
+                " ({}/{} princ. · {}/{} sub.)",
+                stats.root_done, stats.root_total, stats.subtask_done, stats.subtask_total
+            )
+        } else {
+            String::new()
+        };
+        if remaining == 0 {
+            let _ = write!(plan_block, "\n> *Etapas completadas{breakdown}*");
+        } else {
+            let _ = write!(plan_block, "\n> *{done} completadas · {remaining} pendientes{breakdown}*");
         }
         sections.push(plan_block);
     }
@@ -4050,6 +4160,7 @@ async fn register_global_commands(http: &Client, token: &str, app_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kaede_core::protocol::StepStatus;
 
     fn owner_only_cfg() -> DiscordConfig {
         DiscordConfig {
@@ -4238,14 +4349,12 @@ mod tests {
             last_tool_name: Some("bash".to_string()),
             last_tool_command: Some("cargo test --workspace".to_string()),
             last_tool_running: false,
-            steps: vec![StepItem {
-                title: "Implementar Discord".to_string(),
-                status: StepStatus::InProgress,
-            }],
+            steps: vec![StepItem::new("Implementar Discord", StepStatus::InProgress)],
             recent_actions: vec![("✓ bash".to_string(), 2)],
             tool_count: 2,
             status_title: None,
             retry_note: None,
+            live_note: None,
             tick: 0,
             dirty: true,
         };
@@ -4273,14 +4382,8 @@ mod tests {
             retry_note: None,
         };
         let steps = vec![
-            StepItem {
-                title: "Paso 1".into(),
-                status: StepStatus::Done,
-            },
-            StepItem {
-                title: "Paso 2".into(),
-                status: StepStatus::InProgress,
-            },
+            StepItem::new("Paso 1", StepStatus::Done),
+            StepItem::new("Paso 2", StepStatus::InProgress),
         ];
         let mut d = draft_from_active_run("cli-dc", "Sync task", steps, "888", snap);
         let fg = render_discord_preview(&d);
@@ -4292,6 +4395,52 @@ mod tests {
         assert!(bg.contains("En segundo plano"));
         assert!(bg.contains("Plan 1/2 (50%)"));
         assert!(bg.contains("cli-dc"));
+    }
+
+    #[test]
+    fn discord_preview_renders_hierarchical_pending_subtasks() {
+        let d = ActiveDraft {
+            session_id: "dc-tree".to_string(),
+            title: "App task".to_string(),
+            channel_id: "99".to_string(),
+            message_id: None,
+            last_pushed_text: String::new(),
+            background: false,
+            buf: String::new(),
+            last_edit: Instant::now(),
+            started: Instant::now(),
+            activity: Activity::Thinking,
+            last_tool_name: None,
+            last_tool_command: None,
+            last_tool_running: false,
+            steps: vec![
+                StepItem::new("Preparar repo", StepStatus::Done),
+                StepItem::with_subtasks(
+                    "Desarrollar app",
+                    StepStatus::InProgress,
+                    vec![
+                        StepItem::new("Crear login", StepStatus::Done),
+                        StepItem::new("Revisar web ajena", StepStatus::InProgress),
+                    ],
+                ),
+                StepItem::new("Publicar release", StepStatus::Pending),
+            ],
+            recent_actions: Vec::new(),
+            tool_count: 1,
+            status_title: None,
+            retry_note: None,
+            live_note: None,
+            tick: 0,
+            dirty: true,
+        };
+        let rendered = render_discord_preview(&d);
+        assert!(rendered.contains("Plan · 2/5 (40%)"), "got: {rendered}");
+        assert!(rendered.contains("Desarrollar app"), "got: {rendered}");
+        assert!(rendered.contains("Revisar web ajena"), "got: {rendered}");
+        assert!(rendered.contains("Publicar release"), "got: {rendered}");
+        assert!(!rendered.contains("Preparar repo"), "done root collapsed: {rendered}");
+        assert!(rendered.chars().count() <= DISCORD_PREVIEW_MAX_CHARS);
+        let _ = d.step_badge();
     }
 
     #[test]

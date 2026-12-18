@@ -618,24 +618,39 @@ pub fn instant_from_rfc3339(ts: &str) -> Instant {
     }
 }
 
-/// Summarize completion progress across checklist steps: `(done, total, active_step_title)`.
+fn deepest_in_progress_title(steps: &[kaede_core::protocol::StepItem]) -> Option<&str> {
+    for step in steps {
+        if !step.subtasks.is_empty()
+            && let Some(sub) = deepest_in_progress_title(&step.subtasks)
+        {
+            return Some(sub);
+        }
+        if step.status == kaede_core::protocol::StepStatus::InProgress {
+            return Some(step.title.as_str());
+        }
+    }
+    None
+}
+
+/// Summarize completion progress across hierarchical checklist steps: `(done, total, active_step_title)`.
 pub fn steps_progress_summary(
     steps: &[kaede_core::protocol::StepItem],
 ) -> (usize, usize, Option<&str>) {
-    let total = steps.len();
-    let done = steps
-        .iter()
-        .filter(|s| {
-            matches!(
-                s.status,
-                kaede_core::protocol::StepStatus::Done
-                    | kaede_core::protocol::StepStatus::Skipped
-            )
-        })
-        .count();
-    let active = steps
-        .iter()
-        .find(|s| s.status == kaede_core::protocol::StepStatus::InProgress)
-        .map(|s| s.title.as_str());
-    (done, total, active)
+    let stats = kaede_core::steps::tree_stats(steps);
+    let active = deepest_in_progress_title(steps);
+    (stats.done, stats.total, active)
+}
+
+/// Format compact inline progress badge (`paso done/total` or subtask `id · done/total`).
+pub fn format_steps_badge(steps: &[kaede_core::protocol::StepItem]) -> Option<String> {
+    if steps.is_empty() {
+        return None;
+    }
+    let stats = kaede_core::steps::tree_stats(steps);
+    if let Some(info) = kaede_core::steps::active_node_info(steps)
+        && info.is_subtask
+    {
+        return Some(format!("{} · {}/{}", info.id, stats.done, stats.total));
+    }
+    Some(format!("paso {}/{}", stats.done, stats.total))
 }

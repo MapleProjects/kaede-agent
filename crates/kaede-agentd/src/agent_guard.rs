@@ -362,9 +362,9 @@ pub fn build_turn_memory_gate(
                 }
                 out.push_str(&format!(
                     "\n<kaede_workflow_directive>\n\
-                     Active workflow match(es) for this request:\n{}\n\
-                     Follow the matched workflow steps in `update_steps` while avoiding listed pitfalls. \
-                     If you discover errors, changes, or a shorter sequence during execution, update and minimize it with `workflow(action=\"optimize\", id=\"...\")` before finishing.\n\
+                     Candidate workflow match(es) retrieved:\n{}\n\
+                     Verify FIRST whether a listed workflow actually matches this request. If unrelated, ignore it silently without mentioning or repeating that it is a false positive. \
+                     Only if genuinely relevant, follow its steps in `update_steps` while avoiding listed pitfalls, and optimize/minimize steps with `workflow(action=\"optimize\", id=\"...\")` if you find shorter/better paths before finishing.\n\
                      </kaede_workflow_directive>",
                     wf_lines.join("\n")
                 ));

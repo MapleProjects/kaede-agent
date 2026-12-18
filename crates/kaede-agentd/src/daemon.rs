@@ -15,6 +15,7 @@ use kaede_core::protocol::{
     ServerEvent, SessionMode, SessionSummary, StepItem, StepStatus, StoredMessage, SubagentInfo,
     SubagentStatus, UsageMetrics,
 };
+use kaede_core::steps::{NormalizedSteps, StepCommand, TreeRenderOpts};
 use kaede_core::store::{ScheduledJob, StateStore};
 use kaede_llm::{
     ApiToolCall, ApiToolFunction, CancelSignal, ChatMessage, CompletionRequest, CompletionResult,
@@ -536,16 +537,16 @@ impl DaemonApp {
                 .map(|s| s.title.clone())
                 .unwrap_or_else(|| sid.clone());
             let steps = sess.map(|s| s.steps).unwrap_or_default();
-            let total_steps = steps.len();
-            let done_steps = steps
-                .iter()
-                .filter(|st| matches!(st.status, StepStatus::Done | StepStatus::Skipped))
-                .count();
-            let active_step_title = steps
-                .iter()
-                .find(|st| st.status == StepStatus::InProgress)
-                .or_else(|| steps.iter().find(|st| st.status == StepStatus::Pending))
-                .map(|st| st.title.clone());
+            let stats = kaede_core::steps::tree_stats(&steps);
+            let total_steps = stats.total;
+            let done_steps = stats.done;
+            let active_step_title = kaede_core::steps::active_node_info(&steps).map(|info| {
+                if let Some(parent) = info.parent_title {
+                    format!("{parent} › {}", info.title)
+                } else {
+                    info.title
+                }
+            });
             let active_tool = ctrl.live.lock().unwrap().active_tool_name.clone();
             out.push(ActiveRunInfo {
                 session_id: sid,
@@ -799,6 +800,7 @@ impl DaemonApp {
                 source_channel: ctrl.active_channel(),
                 route,
                 text: final_text.clone(),
+                interim: false,
             });
         }
 
@@ -1487,13 +1489,24 @@ impl DaemonApp {
 
         let preflight = self.memory.preflight("user", &combined_text).await;
         let vault_hint = self.memory.vault_category_summary();
-        let preflight_ctx = build_turn_memory_gate(
+        let mut preflight_ctx = build_turn_memory_gate(
             &combined_text,
             preflight.as_ref(),
             vault_hint.as_deref(),
             !matches!(steer_channel, ChannelKind::System | ChannelKind::Subagent),
             self.cfg.memory.enabled,
         );
+        if let Ok(Some(sess_now)) = self.store.get_session(session_id)
+            && let Some(guard_note) = format_active_plan_guard(&sess_now.steps, true)
+        {
+            match &mut preflight_ctx {
+                Some(ctx) => {
+                    ctx.push('\n');
+                    ctx.push_str(&guard_note);
+                }
+                None => preflight_ctx = Some(guard_note),
+            }
+        }
         if let Some(ref pf) = preflight {
             self.emit(ServerEvent::MemoryPreflight {
                 session_id: session_id.to_string(),
@@ -1660,13 +1673,24 @@ impl DaemonApp {
             .as_ref()
             .map(|p| p.matched_workflows.clone())
             .unwrap_or_default();
-        let preflight_ctx = build_turn_memory_gate(
+        let mut preflight_ctx = build_turn_memory_gate(
             user_text,
             preflight.as_ref(),
             vault_hint.as_deref(),
             is_human_turn,
             self.cfg.memory.enabled,
         );
+        if is_human_turn
+            && let Some(guard_note) = format_active_plan_guard(&session.steps, false)
+        {
+            match &mut preflight_ctx {
+                Some(ctx) => {
+                    ctx.push('\n');
+                    ctx.push_str(&guard_note);
+                }
+                None => preflight_ctx = Some(guard_note),
+            }
+        }
         if let Some(ref pf) = preflight {
             self.emit(ServerEvent::MemoryPreflight {
                 session_id: session_id.to_string(),
@@ -1719,9 +1743,10 @@ impl DaemonApp {
         // mensaje de error, se empuja al modelo a contestar. Bounded para no
         // entrar en bucle si el proveedor esta roto de verdad.
         const MAX_EMPTY_COMPLETION_RETRIES: usize = 2;
-        const MAX_COMPLETION_AUDIT_NUDGES: usize = 1;
+        const MAX_COMPLETION_AUDIT_NUDGES: usize = 3;
         let mut empty_retries = 0usize;
         let mut completion_audit_nudges = 0usize;
+        let mut last_interim_step_text = String::new();
 
         loop {
             if self.cfg.daemon.max_turns > 0 && step >= self.cfg.daemon.max_turns {
@@ -1926,6 +1951,7 @@ impl DaemonApp {
                                 source_channel: active_channel,
                                 route,
                                 text: completion.content.clone(),
+                                interim: false,
                             });
                         }
                         active_channel = self
@@ -1981,19 +2007,15 @@ impl DaemonApp {
                     }
                 }
 
-                // Auto-mark the checklist memory step if memory was persisted during this turn,
-                // then perform a bounded completion/memory audit before closing cleanly.
+                // Auto-mark the checklist memory step if memory was persisted during this turn
+                // and all non-memory tasks/subtasks are already completed, then perform a
+                // bounded completion/memory audit before closing cleanly.
                 if !abort.load(Ordering::SeqCst) && !ctrl.has_pending_steer() {
                     if let Ok(Some(sess_now)) = self.store.get_session(session_id) {
                         if wrote_memory_this_turn
                             && !sess_now.steps.is_empty()
-                            && sess_now.steps.iter().any(|s| {
-                                kaede_core::steps::is_memory_step(&s.title)
-                                    && matches!(
-                                        s.status,
-                                        StepStatus::Pending | StepStatus::InProgress
-                                    )
-                            })
+                            && !kaede_core::steps::has_open_non_memory_nodes(&sess_now.steps)
+                            && kaede_core::steps::has_pending_memory_step(&sess_now.steps)
                         {
                             let mut patched = sess_now.steps.clone();
                             for s in &mut patched {
@@ -2006,7 +2028,7 @@ impl DaemonApp {
                                     s.status = StepStatus::Done;
                                 }
                             }
-                            let _ = self.update_steps(session_id, patched).await;
+                            let _ = self.persist_steps(session_id, &patched);
                         }
                     }
 
@@ -2020,24 +2042,9 @@ impl DaemonApp {
                             .flatten()
                             .map(|s| s.steps)
                             .unwrap_or_default();
-                        let pending_non_mem: Vec<String> = current_steps
-                            .iter()
-                            .filter(|s| {
-                                !kaede_core::steps::is_memory_step(&s.title)
-                                    && matches!(
-                                        s.status,
-                                        StepStatus::Pending | StepStatus::InProgress
-                                    )
-                            })
-                            .map(|s| s.title.clone())
-                            .collect();
-                        let mem_pending = current_steps.iter().any(|s| {
-                            kaede_core::steps::is_memory_step(&s.title)
-                                && matches!(s.status, StepStatus::Pending | StepStatus::InProgress)
-                        });
-                        let has_in_progress = current_steps
-                            .iter()
-                            .any(|s| matches!(s.status, StepStatus::InProgress));
+                        let pending_nodes = kaede_core::steps::collect_pending_nodes(&current_steps);
+                        let mem_pending = kaede_core::steps::has_pending_memory_step(&current_steps);
+                        let has_in_progress = kaede_core::steps::has_any_in_progress(&current_steps);
                         let user_lower = user_text.to_lowercase();
                         let user_asked_memory = user_lower.contains("guarda en memoria")
                             || user_lower.contains("guardar en memoria")
@@ -2060,10 +2067,9 @@ impl DaemonApp {
                             && !monitor.wrote_workflow
                             && (!monitor.failures_summary.is_empty()
                                 || monitor.total_calls >= (min_wf_steps * 2).max(6));
-                        let actionable_steps = current_steps
-                            .iter()
-                            .filter(|s| !kaede_core::steps::is_memory_step(&s.title))
-                            .count();
+                        let actionable_steps = kaede_core::steps::tree_stats(&current_steps)
+                            .total
+                            .saturating_sub(usize::from(mem_pending));
                         let suggest_wf_save = self.cfg.memory.enabled
                             && matched_workflows.is_empty()
                             && !monitor.wrote_workflow
@@ -2074,8 +2080,8 @@ impl DaemonApp {
                             || needs_wf_opt_nudge
                             || (!current_steps.is_empty()
                                 && (has_in_progress
-                                    || (checklist_touched_this_turn
-                                        && (!pending_non_mem.is_empty() || mem_pending))
+                                    || !pending_nodes.is_empty()
+                                    || (checklist_touched_this_turn && mem_pending)
                                     || (mem_pending && (used_tools || user_asked_memory))));
 
                         if needs_nudge {
@@ -2093,15 +2099,19 @@ impl DaemonApp {
                                     source_channel: active_channel,
                                     route,
                                     text: final_text.clone(),
+                                    interim: false,
                                 });
                             }
                             let mut parts = Vec::new();
-                            if !pending_non_mem.is_empty() {
-                                let preview: Vec<&str> =
-                                    pending_non_mem.iter().take(6).map(String::as_str).collect();
+                            if !pending_nodes.is_empty() {
+                                let preview: Vec<String> = pending_nodes
+                                    .iter()
+                                    .take(8)
+                                    .map(|n| format!("[{}] {}", n.id, n.title))
+                                    .collect();
                                 parts.push(format!(
-                                    "Checklist still has {} unfinished step(s): {}. Complete them or mark each one done/skipped with update_steps.",
-                                    pending_non_mem.len(),
+                                    "Checklist tree still has {} unfinished task(s)/subtask(s): {}. Complete remaining parent/subtask work (do not abandon or skip unfinished main tasks) and update their status via `update_steps(action=\"update\", updates=[...])`.",
+                                    pending_nodes.len(),
                                     preview.join(" | ")
                                 ));
                             }
@@ -2189,6 +2199,7 @@ impl DaemonApp {
                             source_channel: active_channel,
                             route,
                             text: final_text.clone(),
+                            interim: false,
                         });
                     }
                     active_channel = self
@@ -2206,7 +2217,9 @@ impl DaemonApp {
                 break;
             }
 
-            if !completion.content.trim().is_empty() {
+            let trimmed_step = completion.content.trim();
+            if !trimmed_step.is_empty() && trimmed_step != last_interim_step_text {
+                last_interim_step_text = trimmed_step.to_string();
                 let route = self
                     .store
                     .get_session(session_id)?
@@ -2219,7 +2232,10 @@ impl DaemonApp {
                     source_channel: active_channel,
                     route,
                     text: completion.content.clone(),
+                    interim: true,
                 });
+            } else if !trimmed_step.is_empty() {
+                ctrl.clear_step_buffers();
             }
 
             used_tools = true;
@@ -2346,9 +2362,12 @@ impl DaemonApp {
                         "update_steps" => {
                             checklist_touched_this_turn = true;
                             if is_human_turn && self.cfg.memory.enabled && !monitor.consulted_memory {
-                                let step_count = serde_json::from_str::<Value>(&tc.arguments)
+                                let step_count = self
+                                    .store
+                                    .get_session(session_id)
                                     .ok()
-                                    .and_then(|v| v.get("steps").and_then(|s| s.as_array()).map(|a| a.len()))
+                                    .flatten()
+                                    .map(|s| kaede_core::steps::tree_stats(&s.steps).total)
                                     .unwrap_or(0);
                                 if step_count >= 3 {
                                     out.text.push_str(
@@ -2705,6 +2724,13 @@ impl DaemonApp {
             name: None,
         });
 
+        let latest_preflight_idx = history.iter().rposition(|m| {
+            m.role == "user"
+                && m.preflight_context
+                    .as_deref()
+                    .is_some_and(|c| !c.trim().is_empty())
+        });
+
         let mut pending_tool_images: Vec<(String, ImageAttachment)> = Vec::new();
         for (idx, msg) in history.iter().enumerate() {
             if msg.role == "tool" {
@@ -2738,11 +2764,6 @@ impl DaemonApp {
             // Flush any queued tool image attachments after the contiguous tool result block.
             self.flush_pending_tool_images(&mut out, &mut pending_tool_images);
 
-            // El preflight de memoria NO se inyecta dentro del mensaje del
-            // usuario: eso cambia el contenido de un mensaje ya enviado en cada
-            // turno y rompe el prefijo de cache del proveedor (la cache solo
-            // acierta sobre el prefijo estable). Se acumula aparte y se emite
-            // como un mensaje de sistema al final, que no invalida nada previo.
             let text_body = msg.content.clone();
 
             let content = if msg.role == "user" && !msg.images.is_empty() {
@@ -2780,27 +2801,17 @@ impl DaemonApp {
                 tool_call_id: msg.tool_call_id.as_deref().map(collapse_repeated_call_id),
                 name: msg.tool_name.clone(),
             });
-        }
-        self.flush_pending_tool_images(&mut out, &mut pending_tool_images);
 
-        // Memoria relevante como mensaje de sistema al final del historial.
-        // Va al final a proposito: el prefijo anterior queda intacto y la cache
-        // del proveedor sigue acertando sobre todo lo ya enviado.
-        let memory_blocks: Vec<String> = history
-            .iter()
-            .filter(|m| m.role == "user")
-            .filter_map(|m| m.preflight_context.as_ref())
-            .filter(|c| !c.is_empty())
-            .cloned()
-            .collect();
-        if !memory_blocks.is_empty() {
-            // Solo el bloque mas reciente: los anteriores ya estan en el
-            // historial de conversacion y repetirlos infla el contexto.
-            if let Some(latest) = memory_blocks.last() {
-                let text = if latest.starts_with("<kaede_memory") {
-                    latest.clone()
+            // Anclar la memoria del turno justo despues del mensaje de usuario actual:
+            // asi permanece estable como prefijo cacheable entre tool calls y nunca se
+            // re-inyecta tras cada tool como si fuera una directiva nueva.
+            if Some(idx) == latest_preflight_idx
+                && let Some(ref pre) = msg.preflight_context
+            {
+                let text = if pre.starts_with("<kaede_memory") {
+                    pre.clone()
                 } else {
-                    format!("<kaede_memory>\n{latest}\n</kaede_memory>")
+                    format!("<kaede_memory>\n{pre}\n</kaede_memory>")
                 };
                 out.push(ChatMessage {
                     role: "system".to_string(),
@@ -2812,6 +2823,7 @@ impl DaemonApp {
                 });
             }
         }
+        self.flush_pending_tool_images(&mut out, &mut pending_tool_images);
 
         ensure_matching_tool_responses(out)
     }
@@ -2856,16 +2868,18 @@ impl DaemonApp {
         }
         if !info.pending_steps.is_empty() {
             lines.push("Checklist pendiente:".to_string());
-            for st in &info.pending_steps {
-                let mark = match st.status {
-                    StepStatus::InProgress => "en curso",
-                    StepStatus::Pending => "pendiente",
-                    StepStatus::Done => "hecho",
-                    StepStatus::Skipped => "omitido",
-                    StepStatus::Failed => "falló",
-                };
-                lines.push(format!("- [{}] {}", mark, st.title));
-            }
+            let tree = kaede_core::steps::render_tree_lines(
+                &info.pending_steps,
+                &TreeRenderOpts {
+                    pending_only: true,
+                    show_ids: true,
+                    show_branch_counts: true,
+                    max_title_chars: 0,
+                    max_lines: None,
+                    max_chars: None,
+                },
+            );
+            lines.extend(tree.lines);
         }
         lines.push(String::new());
         lines.push(
@@ -3425,38 +3439,38 @@ impl DaemonApp {
     }
 }
 
-#[async_trait]
-impl AgentCallbacks for DaemonApp {
-    async fn update_steps(
-        &self,
-        session_id: &str,
-        steps: Vec<StepItem>,
-    ) -> anyhow::Result<String> {
-        // Segunda barrera (la primera esta en el registry): cualquier caller,
-        // incluido un subagente, pasa por aqui. `normalize_steps` es
-        // idempotente, asi que re-aplicarla no duplica el paso de memoria.
-        let policy = self.cfg.tools.step_policy();
-        let normalized = kaede_core::steps::normalize_steps(steps, &policy)
-            .map_err(|err| anyhow::anyhow!(err))?;
-        let steps = normalized.steps;
-        self.store.update_session_steps(session_id, &steps)?;
+impl DaemonApp {
+    fn persist_steps(&self, session_id: &str, steps: &[StepItem]) -> anyhow::Result<()> {
+        self.store.update_session_steps(session_id, steps)?;
         self.emit(ServerEvent::StepsUpdated {
             session_id: session_id.to_string(),
-            steps: steps.clone(),
+            steps: steps.to_vec(),
         });
         if let Some(updated) = self.store.get_session(session_id)? {
             self.emit(ServerEvent::SessionUpdated { session: updated });
         }
         self.emit_active_runs();
-        let done = steps
-            .iter()
-            .filter(|s| matches!(s.status, kaede_core::protocol::StepStatus::Done))
-            .count();
-        Ok(format!(
-            "Updated {} checklist steps ({done}/{} done)",
-            steps.len(),
-            steps.len()
-        ))
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl AgentCallbacks for DaemonApp {
+    async fn update_steps(
+        &self,
+        session_id: &str,
+        command: StepCommand,
+    ) -> anyhow::Result<NormalizedSteps> {
+        let policy = self.cfg.tools.step_policy();
+        let existing = self
+            .store
+            .get_session(session_id)?
+            .map(|s| s.steps)
+            .unwrap_or_default();
+        let normalized = kaede_core::steps::apply_step_command(existing, command, &policy)
+            .map_err(|err| anyhow::anyhow!(err))?;
+        self.persist_steps(session_id, &normalized.steps)?;
+        Ok(normalized)
     }
 
     async fn ask_question(
@@ -4517,6 +4531,37 @@ pub async fn run_daemon(cfg: AgentConfig, paths: KaedePaths) -> anyhow::Result<(
     ws::serve(app).await
 }
 
+fn format_active_plan_guard(steps: &[StepItem], is_steer: bool) -> Option<String> {
+    if !kaede_core::steps::has_open_non_memory_nodes(steps) {
+        return None;
+    }
+    let tree = kaede_core::steps::render_tree_lines(
+        steps,
+        &TreeRenderOpts {
+            pending_only: true,
+            show_ids: true,
+            show_branch_counts: true,
+            max_title_chars: 76,
+            max_lines: Some(24),
+            max_chars: Some(1500),
+        },
+    );
+    let reason = if is_steer {
+        "Mid-turn redirection arrived while the active main checklist tree still has unfinished work."
+    } else {
+        "This session still has unfinished main checklist tasks from an ongoing plan."
+    };
+    Some(format!(
+        "<kaede_active_plan_guard>\n{reason}\n{}\n\
+         Rule: Do NOT overwrite or discard these main tasks via a flat `update_steps(steps=[...])` replacement. \
+         If this user request is a correction, sub-problem, or incidental detour (even an unrelated topic like checking a website), \
+         nest it via `update_steps(action=\"add_subtasks\", parent_id=\"...\", steps=[...])` under the active task (or `action=\"add_tasks\"` if independent), \
+         complete the new subtask branch first, and then resume and complete the remaining parent/main tasks.\n\
+         </kaede_active_plan_guard>",
+        tree.lines.join("\n")
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5113,6 +5158,136 @@ mod tests {
         let runs = app.list_active_runs();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].session_id, "cli-live");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn daemon_update_steps_enforces_subtasks_and_active_plan_guard() {
+        let root = std::env::temp_dir().join(format!("kaede-steps-guard-{}", Uuid::new_v4()));
+        let paths = test_paths(&root);
+        let cfg = AgentConfig::default();
+        let app = DaemonApp::initialize(cfg, paths).await.unwrap();
+        let sid = "guard-sess";
+        let _ = app.store.ensure_session(sid, "Guard test", "/tmp", "test-model").unwrap();
+
+        let first = app
+            .update_steps(
+                sid,
+                StepCommand::Set {
+                    steps: vec![
+                        StepItem::new("Diseñar arquitectura de la app", StepStatus::Done),
+                        StepItem::new("Implementar módulo de pagos", StepStatus::InProgress),
+                        StepItem::new("Ejecutar pruebas end-to-end", StepStatus::Pending),
+                    ],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.steps.len(), 4);
+
+        let guard = format_active_plan_guard(&first.steps, true).unwrap();
+        assert!(guard.contains("t2"));
+        assert!(guard.contains("add_subtasks"));
+
+        // Overwriting main plan mid-steer must fail cleanly.
+        let err = app
+            .update_steps(
+                sid,
+                StepCommand::Set {
+                    steps: vec![StepItem::new("Revisar página web ajena", StepStatus::InProgress)],
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Refused destructive overwrite"), "err: {err}");
+
+        // Nesting the website check as subtasks preserves main tasks.
+        let nested = app
+            .update_steps(
+                sid,
+                StepCommand::AddSubtasks {
+                    parent_id: None,
+                    steps: vec![
+                        StepItem::new("Inspeccionar página web solicitada", StepStatus::InProgress),
+                        StepItem::new("Resumir hallazgos al usuario", StepStatus::Pending),
+                    ],
+                    prepend: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(nested.steps.len(), 4);
+        assert_eq!(nested.steps[1].subtasks.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn preflight_context_anchors_after_user_turn_not_after_tools() {
+        let root = std::env::temp_dir().join(format!("kaede-preflight-anchor-{}", Uuid::new_v4()));
+        let paths = test_paths(&root);
+        let cfg = AgentConfig::default();
+        let app = DaemonApp::initialize(cfg, paths).await.unwrap();
+        let sid = "anchor-sess";
+        let _ = app.store.ensure_session(sid, "Anchor test", "/tmp", "test-model").unwrap();
+
+        app.store
+            .append_message(
+                sid,
+                "user",
+                "Arreglar el monitor de recursos",
+                "",
+                &[],
+                None,
+                None,
+                &[],
+                Some("<kaede_memory>\n1. [fact 0.9] Dato relevante\n</kaede_memory>"),
+                ChannelKind::Telegram,
+            )
+            .unwrap();
+        app.store
+            .append_message(
+                sid,
+                "assistant",
+                "Voy a revisar.",
+                "",
+                &[kaede_core::protocol::ToolCallRecord {
+                    id: "call_1".into(),
+                    name: "read_file".into(),
+                    arguments: "{}".into(),
+                }],
+                None,
+                None,
+                &[],
+                None,
+                ChannelKind::Telegram,
+            )
+            .unwrap();
+        app.store
+            .append_message(
+                sid,
+                "tool",
+                "file content",
+                "",
+                &[],
+                Some("call_1"),
+                Some("read_file"),
+                &[],
+                None,
+                ChannelKind::Telegram,
+            )
+            .unwrap();
+
+        let history = app.store.get_messages(sid, None).unwrap();
+        let msgs = app.build_api_messages_with_image_limit("SYS", &history, 1);
+        // Expected order: [system(SYS), user, system(preflight), assistant(tool_call), tool(result)]
+        assert_eq!(msgs[0].role, "system");
+        assert_eq!(msgs[1].role, "user");
+        assert_eq!(msgs[2].role, "system");
+        assert_eq!(msgs[3].role, "assistant");
+        assert_eq!(msgs[4].role, "tool");
+        assert_eq!(msgs.len(), 5, "preflight must not be repeated after tool output");
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

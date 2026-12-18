@@ -224,11 +224,44 @@ impl StepStatus {
 }
 
 /// Live checklist item displayed in TUI and channel summaries.
+///
+/// Supports arbitrary hierarchical nesting (`subtasks`) so main tasks are never
+/// overwritten or lost when mid-task issues, expansions, or topic detours arise.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub title: String,
     #[serde(default)]
     pub status: StepStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subtasks: Vec<StepItem>,
+}
+
+impl StepItem {
+    /// Create a leaf checklist step without subtasks.
+    pub fn new(title: impl Into<String>, status: StepStatus) -> Self {
+        Self {
+            id: None,
+            title: title.into(),
+            status,
+            subtasks: Vec::new(),
+        }
+    }
+
+    /// Create a checklist step pre-populated with child subtasks.
+    pub fn with_subtasks(
+        title: impl Into<String>,
+        status: StepStatus,
+        subtasks: Vec<StepItem>,
+    ) -> Self {
+        Self {
+            id: None,
+            title: title.into(),
+            status,
+            subtasks,
+        }
+    }
 }
 
 /// Execution mode for a session.
@@ -603,6 +636,8 @@ pub enum ServerEvent {
         source_channel: ChannelKind,
         route: RouteTarget,
         text: String,
+        #[serde(default)]
+        interim: bool,
     },
     ToolStart {
         session_id: String,

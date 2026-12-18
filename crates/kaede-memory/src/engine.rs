@@ -60,7 +60,10 @@ const CANDIDATE_LIMIT: usize = 3;
 const PREFLIGHT_SCORE_NO_ENTITY: f32 = 0.40;
 const PREFLIGHT_SCORE_ENTITY: f32 = 0.37;
 const PREFLIGHT_BASE_ENTITY: f32 = 0.33;
-const WORKFLOW_PREFLIGHT_MIN_SCORE: f32 = 0.32;
+/// Strong semantic score required to surface a workflow without lexical entity/keyword overlap.
+const WORKFLOW_PREFLIGHT_MIN_SCORE_NO_ENTITY: f32 = 0.44;
+/// Minimum semantic score when the query already shares an entity, tag, or title/trigger keyword.
+const WORKFLOW_PREFLIGHT_MIN_SCORE_WITH_MATCH: f32 = 0.34;
 const WORKFLOW_FULL_SCORE: f32 = 0.30;
 const CACHE_TTL_SECS: u64 = 900;
 const CACHE_MAX_ENTRIES: usize = 256;
@@ -534,7 +537,7 @@ impl KaedeMemory {
             .unwrap_or_default();
         let wf_hits: Vec<RecallHit> = wf_hits_raw
             .into_iter()
-            .filter(|h| h.score >= WORKFLOW_PREFLIGHT_MIN_SCORE)
+            .filter(|h| workflow_preflight_passes(text, &matched_entities, h))
             .collect();
 
         let mut merged_hits: Vec<RecallHit> = Vec::new();
@@ -1783,6 +1786,49 @@ impl KaedeMemory {
     }
 }
 
+fn workflow_preflight_passes(query: &str, matched_entities: &[String], hit: &RecallHit) -> bool {
+    let up = hit.summary.to_ascii_uppercase();
+    if up.contains("[OBSOLETO]") || up.contains("DEPRECATED") {
+        return false;
+    }
+
+    let query_lower = query.to_lowercase();
+    let entity_overlap = matched_entities
+        .iter()
+        .any(|e| hit.entities.iter().any(|he| he == e));
+    let mut tag_overlap = false;
+    if let Some(tags) = hit.payload.get("tags").and_then(|v| v.as_array()) {
+        for tag in tags {
+            if let Some(t) = tag.as_str() {
+                let norm = t.trim().to_lowercase();
+                if norm.chars().count() >= 3 && query_lower.contains(&norm) {
+                    tag_overlap = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Meaningful non-stopword keyword overlap (>= 4 chars) against summary/entities.
+    const STOP: &[&str] = &[
+        "para", "como", "esta", "este", "esto", "falta", "cuando", "sobre", "tiene", "hacer",
+        "puede", "donde", "recuerda", "ejemplo", "funciona", "integrado", "workflow", "flujo",
+        "pasos", "error", "problema", "that", "with", "this", "from", "have", "does", "work",
+    ];
+    let hay = format!("{} {}", hit.summary.to_lowercase(), hit.entities.join(" "));
+    let keyword_overlap = query_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 4 && !STOP.contains(w))
+        .any(|w| hay.contains(w));
+
+    let threshold = if entity_overlap || tag_overlap || keyword_overlap {
+        WORKFLOW_PREFLIGHT_MIN_SCORE_WITH_MATCH
+    } else {
+        WORKFLOW_PREFLIGHT_MIN_SCORE_NO_ENTITY
+    };
+    hit.score >= threshold
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2217,5 +2263,35 @@ mod tests {
             KaedeMemory::compact_verdict(&a, &b, 0.89, &ents(&["dell-g15-fan-control"]), &ents(&["dell-g15-fan-control"])),
             None
         );
+    }
+
+    #[test]
+    fn workflow_preflight_filters_low_score_false_positives_without_overlap() {
+        let mut wf = RecallHit {
+            id: "wf-twintail".into(),
+            kind: "workflow".into(),
+            score: 0.359,
+            base: 0.359,
+            text: "Pasos de Twintail Launcher".into(),
+            summary: "Workflow: Twintail Launcher no actualiza Genshin".into(),
+            entities: vec!["twintail".into(), "genshin".into()],
+            payload: json!({ "tags": ["gaming", "launcher"] })
+                .as_object()
+                .cloned()
+                .unwrap(),
+            via: "vec".into(),
+        };
+        assert!(!workflow_preflight_passes(
+            "falta implementar más, el monitor de recursos ahí integrado no funciona",
+            &[],
+            &wf
+        ));
+        assert!(workflow_preflight_passes(
+            "Twintail no actualiza el juego",
+            &["twintail".into()],
+            &wf
+        ));
+        wf.score = 0.48;
+        assert!(workflow_preflight_passes("consulta genérica", &[], &wf));
     }
 }

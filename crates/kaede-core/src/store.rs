@@ -1,6 +1,6 @@
 use crate::protocol::{
     ChannelKind, ImageAttachment, InterruptedSession, RouteTarget, SessionMode, SessionSummary,
-    StepItem, StepStatus, StoredMessage, ToolCallRecord, UsageMetrics,
+    StepItem, StoredMessage, ToolCallRecord, UsageMetrics,
 };
 use anyhow::Context;
 use chrono::Utc;
@@ -435,11 +435,8 @@ impl StateStore {
                 continue;
             }
             let steps: Vec<StepItem> = serde_json::from_str(&steps_raw).unwrap_or_default();
-            let pending_steps: Vec<StepItem> = steps
-                .iter()
-                .filter(|s| matches!(s.status, StepStatus::InProgress | StepStatus::Pending))
-                .cloned()
-                .collect();
+            let pending_steps: Vec<StepItem> = crate::steps::extract_open_subtrees(&steps);
+            let pending_node_count = crate::steps::collect_pending_nodes(&steps).len();
 
             let mut reasons: Vec<String> = Vec::new();
             match last_role.as_deref() {
@@ -484,7 +481,7 @@ impl StateStore {
             if !reasons.is_empty() && !pending_steps.is_empty() {
                 reasons.push(format!(
                     "checklist con {} paso(s) sin terminar",
-                    pending_steps.len()
+                    pending_node_count.max(pending_steps.len())
                 ));
             }
             if reasons.is_empty() {
@@ -1358,6 +1355,7 @@ impl StateStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::StepStatus;
     use uuid::Uuid;
 
     #[test]
@@ -1451,14 +1449,8 @@ mod tests {
         assert!(s2.id.starts_with("tg-"));
 
         let steps = vec![
-            StepItem {
-                title: "Map architecture".to_string(),
-                status: crate::protocol::StepStatus::Done,
-            },
-            StepItem {
-                title: "Edit daemon".to_string(),
-                status: crate::protocol::StepStatus::InProgress,
-            },
+            StepItem::new("Map architecture", crate::protocol::StepStatus::Done),
+            StepItem::new("Edit daemon", crate::protocol::StepStatus::InProgress),
         ];
         store.update_session_steps(&s1.id, &steps).unwrap();
         store.update_session_mode(&s1.id, SessionMode::Plan).unwrap();
@@ -1643,8 +1635,8 @@ mod tests {
             .update_session_steps(
                 "s1",
                 &[
-                    StepItem { title: "compilar".to_string(), status: StepStatus::Done },
-                    StepItem { title: "desplegar".to_string(), status: StepStatus::InProgress },
+                    StepItem::new("compilar", StepStatus::Done),
+                    StepItem::new("desplegar", StepStatus::InProgress),
                 ],
             )
             .unwrap();

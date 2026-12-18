@@ -185,9 +185,11 @@ pub async fn run_whatsapp_adapter(app: Arc<DaemonApp>) {
                         source_channel,
                         route,
                         text,
+                        interim,
                         ..
                     } => {
-                        if !route_includes(&route, ChannelKind::WhatsApp, source_channel)
+                        if interim
+                            || !route_includes(&route, ChannelKind::WhatsApp, source_channel)
                             || text.trim().is_empty()
                         {
                             continue;
@@ -506,8 +508,13 @@ pub async fn run_whatsapp_adapter(app: Arc<DaemonApp>) {
                                 } else {
                                     String::new()
                                 };
+                                let step_note = r
+                                    .active_step_title
+                                    .as_deref()
+                                    .map(|st| format!(" · {}", clip_inline_preview(st, 60)))
+                                    .unwrap_or_default();
                                 lines.push(format!(
-                                    "- {} ({}) · {} · {elapsed}{progress}",
+                                    "- {} ({}) · {} · {elapsed}{progress}{step_note}",
                                     r.title,
                                     r.session_id,
                                     format_channel_label(r.origin_channel)
@@ -779,11 +786,37 @@ async fn format_whatsapp_resume_view(app: &DaemonApp, sid: &str, header: &str) -
         lines.push(format!("Activos: {} subagentes, {} procesos", subs.len(), jobs.len()));
     }
     if !s.steps.is_empty() {
-        let (done, total, _) = steps_progress_summary(&s.steps);
-        let pct = (done * 100) / total.max(1);
-        lines.push(format!("Tareas ({done}/{total} · {pct}%):"));
-        for st in s.steps.iter().take(6) {
-            lines.push(format!("  {} {}", st.status.symbol(), st.title));
+        let stats = kaede_core::steps::tree_stats(&s.steps);
+        let pct = (stats.done * 100) / stats.total.max(1);
+        let breakdown = if stats.subtask_total > 0 {
+            format!(
+                " ({}/{} principales, {}/{} subtareas)",
+                stats.root_done, stats.root_total, stats.subtask_done, stats.subtask_total
+            )
+        } else {
+            String::new()
+        };
+        lines.push(format!("Tareas ({}/{} · {pct}%){breakdown}:", stats.done, stats.total));
+        let tree = kaede_core::steps::render_tree_lines(
+            &s.steps,
+            &kaede_core::steps::TreeRenderOpts {
+                pending_only: true,
+                show_ids: false,
+                show_branch_counts: true,
+                max_title_chars: 64,
+                max_lines: Some(60),
+                max_chars: Some(2800),
+            },
+        );
+        if tree.collapsed_done_roots > 0 {
+            lines.push(format!("  ✓ {} tarea(s) principal(es) completada(s)", tree.collapsed_done_roots));
+        }
+        if tree.lines.is_empty() {
+            lines.push("  Todas las tareas y subtareas completadas.".to_string());
+        } else {
+            for line in tree.lines {
+                lines.push(format!("  {line}"));
+            }
         }
     }
     let msgs = app.store.get_messages(sid, Some(12)).unwrap_or_default();
