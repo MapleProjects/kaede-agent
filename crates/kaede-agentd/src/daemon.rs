@@ -1,3 +1,4 @@
+use crate::agent_guard::{TurnProgressMonitor, build_turn_memory_gate};
 use crate::channels::{
     clip_inline_preview, discord, extract_tool_command_preview, short_tool_name, telegram,
     whatsapp,
@@ -5,7 +6,7 @@ use crate::channels::{
 use crate::ws;
 use anyhow::Context;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use kaede_core::config::AgentConfig;
 use kaede_core::paths::KaedePaths;
 use kaede_core::protocol::{
@@ -20,7 +21,7 @@ use kaede_llm::{
     ContentPart, LlmClient, MessageContent, StreamObserver, StreamOutcome, build_payload,
     encode_image_attachment, types::ImageUrlRef,
 };
-use kaede_memory::{KaedeMemory, WriteRequest};
+use kaede_memory::{KaedeMemory, WorkflowSaveRequest, WriteRequest};
 use kaede_tools::{
     AgentCallbacks, JobFinishedEvent, McpManager, ParallelTaskSpec, ToolExecutionContext,
     ToolPolicy, ToolRegistry, next_cron_epoch,
@@ -292,16 +293,38 @@ impl DaemonApp {
 
         let qdrant_key = cfg.resolve_secret(&cfg.memory.qdrant_api_key, &cfg.memory.qdrant_api_key_env, &env_map);
         let embed_key = cfg.resolve_secret(&cfg.memory.embed_api_key, &cfg.memory.embed_api_key_env, &env_map);
-        let memory = Arc::new(KaedeMemory::open(
-            cfg.memory.clone(),
-            &paths.memory_db,
-            qdrant_key,
-            embed_key,
-        )?);
+        let shared_embed = crate::embed_server::prepare_shared_local_embedder(&cfg).await;
+        let memory = if let Some((_, ref local_emb)) = shared_embed {
+            let mut m = KaedeMemory::open_with_embedder(
+                cfg.memory.clone(),
+                qdrant_key,
+                local_emb.clone(),
+            )?;
+            let vault = kaede_memory::CredentialVault::open(&paths.vault_db, &paths.vault_key)?;
+            m = m.with_vault(Arc::new(vault));
+            Arc::new(m)
+        } else {
+            Arc::new(KaedeMemory::open_with_vault(
+                cfg.memory.clone(),
+                &paths.vault_db,
+                &paths.vault_key,
+                qdrant_key,
+                embed_key,
+            )?)
+        };
+        if let Some((addr, local_emb)) = shared_embed {
+            crate::embed_server::spawn_embed_listener(
+                addr,
+                cfg.clone(),
+                local_emb,
+                Arc::clone(&memory),
+            )
+            .await;
+        }
         if cfg.memory.enabled
             && let Err(err) = memory.ensure_ready().await
         {
-            tracing::warn!(error = %err, "Kaede Memory backend not ready at startup; will retry lazily");
+            tracing::warn!(error = %err, "Kaede Memory backend (Qdrant) not ready at startup; native memory tools require Qdrant running");
         }
 
         let primary_key = cfg.resolve_secret(&cfg.provider.api_key, &cfg.provider.api_key_env, &env_map);
@@ -405,6 +428,20 @@ impl DaemonApp {
                         ),
                     });
                     if !sid.contains(":sub:") && ev.exit_code != -9 {
+                        let has_active_turn =
+                            watch_app.active_runs.lock().unwrap().contains_key(sid);
+                        if has_active_turn && watch_app.cfg.daemon.wait_for_background_jobs {
+                            continue;
+                        }
+                        if !watch_app
+                            .tool_registry()
+                            .await
+                            .jobs()
+                            .try_claim_report(&ev.job_id)
+                            .await
+                        {
+                            continue;
+                        }
                         let wake_app = Arc::clone(&watch_app);
                         let sid_copy = sid.clone();
                         tokio::spawn(async move {
@@ -638,8 +675,7 @@ impl DaemonApp {
     ///
     /// Mientras espera no se gastan tokens: solo se sondea el estado de los
     /// jobs y, cada `background_nudge_secs`, se emite un aviso de progreso para
-    /// que el usuario sepa que el agente sigue vivo. Es el equivalente al
-    /// `background_task_idle_nudge` de Antigravity: el turno no termina hasta
+    /// que el usuario sepa que el agente sigue vivo. El turno no termina hasta
     /// que el trabajo de fondo acaba, aunque tarde una hora.
     async fn await_background_jobs(
         &self,
@@ -649,80 +685,88 @@ impl DaemonApp {
         final_text: &mut String,
     ) -> bool {
         let mut tasks = self.list_background_tasks_for_session(session_id).await;
-        if !tasks.iter().any(|t| t.running) {
+        if tasks.iter().any(|t| t.running) {
+            let max_wait = self.cfg.daemon.background_wait_max_secs;
+            let nudge_every = self.cfg.daemon.background_nudge_secs;
+            let started = std::time::Instant::now();
+            let mut last_nudge = std::time::Instant::now();
+
+            ctrl.set_phase(RunPhase::ExecutingTools);
+            ctrl.set_notice(
+                "Esperando tareas",
+                format!(
+                    "{} tarea(s) en segundo plano",
+                    tasks.iter().filter(|t| t.running).count()
+                ),
+            );
+
+            loop {
+                tokio::time::sleep(Duration::from_millis(700)).await;
+
+                // Stop waiting immediately on user abort or pending steer message.
+                if ctrl.hard_abort.load(Ordering::SeqCst) || ctrl.has_pending_steer() {
+                    return false;
+                }
+
+                tasks = self.list_background_tasks_for_session(session_id).await;
+                let running: Vec<&BackgroundTaskInfo> =
+                    tasks.iter().filter(|t| t.running).collect();
+                if running.is_empty() {
+                    break;
+                }
+
+                if max_wait > 0 && started.elapsed().as_secs() >= max_wait {
+                    self.emit(ServerEvent::Notice {
+                        session_id: session_id.to_string(),
+                        level: "warn".to_string(),
+                        message: format!(
+                            "Se agoto la espera de {max_wait}s con {} tarea(s) aun en curso; el turno continua sin sus resultados.",
+                            running.len()
+                        ),
+                    });
+                    return false;
+                }
+
+                if nudge_every > 0 && last_nudge.elapsed().as_secs() >= nudge_every {
+                    last_nudge = std::time::Instant::now();
+                    let elapsed = started.elapsed().as_secs();
+                    let names: Vec<String> = running
+                        .iter()
+                        .take(3)
+                        .map(|t| {
+                            let cmd: String = t.command.chars().take(40).collect();
+                            cmd
+                        })
+                        .collect();
+                    let msg = format!(
+                        "Esperando {} tarea(s) en segundo plano ({elapsed}s): {}",
+                        running.len(),
+                        names.join(", ")
+                    );
+                    ctrl.set_notice("Esperando tareas", msg.clone());
+                    self.emit(ServerEvent::Notice {
+                        session_id: session_id.to_string(),
+                        level: "info".to_string(),
+                        message: msg,
+                    });
+                    self.emit(ServerEvent::BackgroundTaskUpdated {
+                        session_id: session_id.to_string(),
+                        tasks: tasks.clone(),
+                    });
+                }
+            }
+        }
+
+        if ctrl.hard_abort.load(Ordering::SeqCst) || ctrl.has_pending_steer() {
             return false;
         }
 
-        let max_wait = self.cfg.daemon.background_wait_max_secs;
-        let nudge_every = self.cfg.daemon.background_nudge_secs;
-        let started = std::time::Instant::now();
-        let mut last_nudge = std::time::Instant::now();
-
-        ctrl.set_phase(RunPhase::ExecutingTools);
-        ctrl.set_notice(
-            "Esperando tareas",
-            format!("{} tarea(s) en segundo plano", tasks.iter().filter(|t| t.running).count()),
-        );
-
-        loop {
-            tokio::time::sleep(Duration::from_millis(700)).await;
-
-            // El usuario puede abortar o mandar un mensaje nuevo mientras se
-            // espera: en ambos casos se corta la espera sin bloquear el turno.
-            if ctrl.has_pending_steer() {
-                break;
-            }
-
-            tasks = self.list_background_tasks_for_session(session_id).await;
-            let running: Vec<&BackgroundTaskInfo> = tasks.iter().filter(|t| t.running).collect();
-            if running.is_empty() {
-                break;
-            }
-
-            if max_wait > 0 && started.elapsed().as_secs() >= max_wait {
-                self.emit(ServerEvent::Notice {
-                    session_id: session_id.to_string(),
-                    level: "warn".to_string(),
-                    message: format!(
-                        "Se agoto la espera de {max_wait}s con {} tarea(s) aun en curso; el turno continua sin sus resultados.",
-                        running.len()
-                    ),
-                });
-                return false;
-            }
-
-            if nudge_every > 0 && last_nudge.elapsed().as_secs() >= nudge_every {
-                last_nudge = std::time::Instant::now();
-                let elapsed = started.elapsed().as_secs();
-                let names: Vec<String> = running
-                    .iter()
-                    .take(3)
-                    .map(|t| {
-                        let cmd: String = t.command.chars().take(40).collect();
-                        cmd
-                    })
-                    .collect();
-                let msg = format!(
-                    "Esperando {} tarea(s) en segundo plano ({elapsed}s): {}",
-                    running.len(),
-                    names.join(", ")
-                );
-                ctrl.set_notice("Esperando tareas", msg.clone());
-                self.emit(ServerEvent::Notice {
-                    session_id: session_id.to_string(),
-                    level: "info".to_string(),
-                    message: msg,
-                });
-                self.emit(ServerEvent::BackgroundTaskUpdated {
-                    session_id: session_id.to_string(),
-                    tasks: tasks.clone(),
-                });
-            }
-        }
-
-        // Se recoge la salida de cada job terminado y se inyecta como contexto
-        // para que el modelo la procese en el siguiente paso.
-        let finished: Vec<&BackgroundTaskInfo> = tasks.iter().filter(|t| !t.running).collect();
+        let finished = self
+            .tool_registry()
+            .await
+            .jobs()
+            .collect_unreported_finished(session_id)
+            .await;
         if finished.is_empty() {
             return false;
         }
@@ -730,28 +774,16 @@ impl DaemonApp {
         let mut report = String::from(
             "[Tareas en segundo plano terminadas. Procesa estos resultados antes de responder.]\n",
         );
-        let jobs = self.tool_registry().await.jobs().clone();
-        for t in finished.iter().take(8) {
-            let cmd: String = t.command.chars().take(120).collect();
-            report.push_str(&format!(
-                "\n- job `{}` (`{}`) exit={}\n",
-                t.id,
-                cmd,
-                t.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "?".into())
-            ));
-            // La salida se pide al JobManager: BackgroundTaskInfo no la lleva.
-            if let Ok(raw) = jobs.status(&t.id).await
-                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
-                && let Some(tail) = val.get("output_tail").and_then(|v| v.as_str())
-                && !tail.trim().is_empty()
-            {
+        for (job_id, command, code, tail) in finished.iter().take(8) {
+            let cmd: String = command.chars().take(120).collect();
+            report.push_str(&format!("\n- job `{job_id}` (`{cmd}`) exit={code}\n"));
+            if !tail.trim().is_empty() {
                 report.push_str(tail);
                 report.push('\n');
             }
         }
 
-        // El texto final previo se conserva como mensaje intermedio para no
-        // perder lo que el agente ya habia dicho.
+        // Preserve prior partial text as a step message before resuming the turn.
         if !final_text.trim().is_empty() {
             let route = self
                 .store
@@ -1200,8 +1232,9 @@ impl DaemonApp {
             && is_codebase_missing_project_error(&lower)
         {
             if let Some(cb) = registry.codebase() {
-                // Objetivo: la ruta/proyecto que pidio el agente, o el cwd.
-                let target = auto_index_target(raw_args, &ctx.cwd);
+                // Objetivo: la ruta/proyecto que pidio el agente (subiendo hasta la raiz del repo), o el cwd.
+                let raw_target = auto_index_target(raw_args, &ctx.cwd);
+                let target = resolve_auto_index_root(&raw_target);
                 if is_safe_auto_index_repo(&target) {
                     let repo = target.display().to_string();
                     tracing::info!(repo = %repo, tool = %tool_name, "grafo nativo: proyecto ausente, indexando");
@@ -1453,7 +1486,14 @@ impl DaemonApp {
         }
 
         let preflight = self.memory.preflight("user", &combined_text).await;
-        let preflight_ctx = preflight.as_ref().map(|p| p.block.clone());
+        let vault_hint = self.memory.vault_category_summary();
+        let preflight_ctx = build_turn_memory_gate(
+            &combined_text,
+            preflight.as_ref(),
+            vault_hint.as_deref(),
+            !matches!(steer_channel, ChannelKind::System | ChannelKind::Subagent),
+            self.cfg.memory.enabled,
+        );
         if let Some(ref pf) = preflight {
             self.emit(ServerEvent::MemoryPreflight {
                 session_id: session_id.to_string(),
@@ -1489,6 +1529,7 @@ impl DaemonApp {
             channel: steer_channel,
             user_text: combined_text,
             timestamp: Utc::now().to_rfc3339(),
+            images: combined_images,
         });
         self.emit_active_runs();
 
@@ -1504,17 +1545,18 @@ impl DaemonApp {
         if !self.cfg.mcp.auto_index {
             return;
         }
-        let path = PathBuf::from(cwd);
+        let raw_path = PathBuf::from(cwd);
+        let path = resolve_auto_index_root(&raw_path);
         if !is_safe_auto_index_repo(&path) {
             return;
         }
         let Some(cb) = self.tool_registry_handle() else {
             return;
         };
-        let cwd_owned = cwd.to_string();
+        let root_owned = path.display().to_string();
         tokio::spawn(async move {
-            let args = serde_json::json!({ "path": cwd_owned });
-            match cb.call("index_repository", &args, Path::new(&cwd_owned)).await {
+            let args = serde_json::json!({ "path": root_owned });
+            match cb.call("index_repository", &args, Path::new(&root_owned)).await {
                 Ok(report) => {
                     let first = report.lines().next().unwrap_or("").to_string();
                     tracing::debug!(report = %first, "auto-index de sesion completado");
@@ -1583,6 +1625,7 @@ impl DaemonApp {
             channel,
             user_text: user_text.to_string(),
             timestamp: Utc::now().to_rfc3339(),
+            images: images.clone(),
         });
         self.emit_active_runs();
 
@@ -1610,8 +1653,20 @@ impl DaemonApp {
         // practicamente nada.
         self.spawn_auto_index_if_needed(&session.cwd);
 
+        let is_human_turn = !matches!(channel, ChannelKind::System | ChannelKind::Subagent);
         let preflight = self.memory.preflight("user", user_text).await;
-        let preflight_ctx = preflight.as_ref().map(|p| p.block.clone());
+        let vault_hint = self.memory.vault_category_summary();
+        let mut matched_workflows = preflight
+            .as_ref()
+            .map(|p| p.matched_workflows.clone())
+            .unwrap_or_default();
+        let preflight_ctx = build_turn_memory_gate(
+            user_text,
+            preflight.as_ref(),
+            vault_hint.as_deref(),
+            is_human_turn,
+            self.cfg.memory.enabled,
+        );
         if let Some(ref pf) = preflight {
             self.emit(ServerEvent::MemoryPreflight {
                 session_id: session_id.to_string(),
@@ -1652,10 +1707,21 @@ impl DaemonApp {
         let mut final_text: String;
         let mut collected_media: Vec<MediaDelivery> = Vec::new();
         let mut seen_tool_calls: HashSet<String> = HashSet::new();
+        let mut monitor = TurnProgressMonitor::new(preflight.as_ref());
         let mut used_tools = false;
+        let mut wrote_memory_this_turn = false;
+        let mut checklist_touched_this_turn = false;
         let mut step = 0usize;
         let mut active_channel = channel;
         const MAX_MEDIA_PER_TURN: usize = 16;
+        // Un turno que termina sin texto visible ni tools es un fallo del
+        // proveedor, no una respuesta. En vez de cerrar el turno con un
+        // mensaje de error, se empuja al modelo a contestar. Bounded para no
+        // entrar en bucle si el proveedor esta roto de verdad.
+        const MAX_EMPTY_COMPLETION_RETRIES: usize = 2;
+        const MAX_COMPLETION_AUDIT_NUDGES: usize = 1;
+        let mut empty_retries = 0usize;
+        let mut completion_audit_nudges = 0usize;
 
         loop {
             if self.cfg.daemon.max_turns > 0 && step >= self.cfg.daemon.max_turns {
@@ -1820,6 +1886,7 @@ impl DaemonApp {
                         session_id: session_id.to_string(),
                         message: msg.clone(),
                     });
+                    let _ = self.store.mark_turn_in_progress(session_id, false);
                     return Err(err);
                 }
             };
@@ -1843,7 +1910,251 @@ impl DaemonApp {
             )?;
 
             if completion.tool_calls.is_empty() {
-                // Atomically check leftover steer vs unregistering active run so zero race messages drop.
+                if !abort.load(Ordering::SeqCst) {
+                    let leftover = ctrl.drain_steer();
+                    if !leftover.is_empty() {
+                        if !completion.content.trim().is_empty() {
+                            let route = self
+                                .store
+                                .get_session(session_id)?
+                                .map(|s| s.route)
+                                .unwrap_or_else(|| session.route.clone());
+                            ctrl.clear_step_buffers();
+                            self.emit(ServerEvent::StepMessage {
+                                session_id: session_id.to_string(),
+                                run_id: run_id.clone(),
+                                source_channel: active_channel,
+                                route,
+                                text: completion.content.clone(),
+                            });
+                        }
+                        active_channel = self
+                            .inject_steer_batch(
+                                session_id,
+                                &run_id,
+                                &ctrl,
+                                None,
+                                leftover,
+                                &mut seen_tool_calls,
+                            )
+                            .await?;
+                        continue;
+                    }
+                }
+                final_text = if completion.content.trim().is_empty() {
+                    if empty_retries < MAX_EMPTY_COMPLETION_RETRIES {
+                        empty_retries += 1;
+                        let nudge = build_empty_completion_nudge(&completion, empty_retries);
+                        let _ = self.store.append_message(
+                            session_id,
+                            "system",
+                            &nudge,
+                            "",
+                            &[],
+                            None,
+                            None,
+                            &[],
+                            None,
+                            ChannelKind::System,
+                        );
+                        self.emit(ServerEvent::Notice {
+                            session_id: session_id.to_string(),
+                            level: "warn".into(),
+                            message: format!(
+                                "El modelo no produjo respuesta visible; reintentando ({empty_retries}/{MAX_EMPTY_COMPLETION_RETRIES})."
+                            ),
+                        });
+                        continue;
+                    }
+                    describe_empty_completion(&completion, step)
+                } else {
+                    empty_retries = 0;
+                    completion.content
+                };
+
+                if self.cfg.daemon.wait_for_background_jobs {
+                    let waited = self
+                        .await_background_jobs(session_id, &run_id, &ctrl, &mut final_text)
+                        .await;
+                    if waited {
+                        continue;
+                    }
+                }
+
+                // Auto-mark the checklist memory step if memory was persisted during this turn,
+                // then perform a bounded completion/memory audit before closing cleanly.
+                if !abort.load(Ordering::SeqCst) && !ctrl.has_pending_steer() {
+                    if let Ok(Some(sess_now)) = self.store.get_session(session_id) {
+                        if wrote_memory_this_turn
+                            && !sess_now.steps.is_empty()
+                            && sess_now.steps.iter().any(|s| {
+                                kaede_core::steps::is_memory_step(&s.title)
+                                    && matches!(
+                                        s.status,
+                                        StepStatus::Pending | StepStatus::InProgress
+                                    )
+                            })
+                        {
+                            let mut patched = sess_now.steps.clone();
+                            for s in &mut patched {
+                                if kaede_core::steps::is_memory_step(&s.title)
+                                    && matches!(
+                                        s.status,
+                                        StepStatus::Pending | StepStatus::InProgress
+                                    )
+                                {
+                                    s.status = StepStatus::Done;
+                                }
+                            }
+                            let _ = self.update_steps(session_id, patched).await;
+                        }
+                    }
+
+                    if completion_audit_nudges < MAX_COMPLETION_AUDIT_NUDGES
+                        && !matches!(channel, ChannelKind::System | ChannelKind::Subagent)
+                    {
+                        let current_steps = self
+                            .store
+                            .get_session(session_id)
+                            .ok()
+                            .flatten()
+                            .map(|s| s.steps)
+                            .unwrap_or_default();
+                        let pending_non_mem: Vec<String> = current_steps
+                            .iter()
+                            .filter(|s| {
+                                !kaede_core::steps::is_memory_step(&s.title)
+                                    && matches!(
+                                        s.status,
+                                        StepStatus::Pending | StepStatus::InProgress
+                                    )
+                            })
+                            .map(|s| s.title.clone())
+                            .collect();
+                        let mem_pending = current_steps.iter().any(|s| {
+                            kaede_core::steps::is_memory_step(&s.title)
+                                && matches!(s.status, StepStatus::Pending | StepStatus::InProgress)
+                        });
+                        let has_in_progress = current_steps
+                            .iter()
+                            .any(|s| matches!(s.status, StepStatus::InProgress));
+                        let user_lower = user_text.to_lowercase();
+                        let user_asked_memory = user_lower.contains("guarda en memoria")
+                            || user_lower.contains("guardar en memoria")
+                            || user_lower.contains("save to memory")
+                            || user_lower.contains("store in memory")
+                            || (user_lower.contains("memoria")
+                                && (user_lower.contains("guard")
+                                    || user_lower.contains("save")
+                                    || user_lower.contains("finaliz")
+                                    || user_lower.contains("termin")));
+
+                        let min_wf_steps = matched_workflows
+                            .iter()
+                            .map(|w| w.steps_count)
+                            .filter(|&n| n > 0)
+                            .min()
+                            .unwrap_or(3);
+                        let needs_wf_opt_nudge = self.cfg.memory.enabled
+                            && !matched_workflows.is_empty()
+                            && !monitor.wrote_workflow
+                            && (!monitor.failures_summary.is_empty()
+                                || monitor.total_calls >= (min_wf_steps * 2).max(6));
+                        let actionable_steps = current_steps
+                            .iter()
+                            .filter(|s| !kaede_core::steps::is_memory_step(&s.title))
+                            .count();
+                        let suggest_wf_save = self.cfg.memory.enabled
+                            && matched_workflows.is_empty()
+                            && !monitor.wrote_workflow
+                            && !monitor.wrote_memory
+                            && (monitor.total_calls >= 6 || actionable_steps >= 4);
+
+                        let needs_nudge = (user_asked_memory && !wrote_memory_this_turn)
+                            || needs_wf_opt_nudge
+                            || (!current_steps.is_empty()
+                                && (has_in_progress
+                                    || (checklist_touched_this_turn
+                                        && (!pending_non_mem.is_empty() || mem_pending))
+                                    || (mem_pending && (used_tools || user_asked_memory))));
+
+                        if needs_nudge {
+                            completion_audit_nudges += 1;
+                            if !final_text.trim().is_empty() {
+                                let route = self
+                                    .store
+                                    .get_session(session_id)?
+                                    .map(|s| s.route)
+                                    .unwrap_or_else(|| session.route.clone());
+                                ctrl.clear_step_buffers();
+                                self.emit(ServerEvent::StepMessage {
+                                    session_id: session_id.to_string(),
+                                    run_id: run_id.clone(),
+                                    source_channel: active_channel,
+                                    route,
+                                    text: final_text.clone(),
+                                });
+                            }
+                            let mut parts = Vec::new();
+                            if !pending_non_mem.is_empty() {
+                                let preview: Vec<&str> =
+                                    pending_non_mem.iter().take(6).map(String::as_str).collect();
+                                parts.push(format!(
+                                    "Checklist still has {} unfinished step(s): {}. Complete them or mark each one done/skipped with update_steps.",
+                                    pending_non_mem.len(),
+                                    preview.join(" | ")
+                                ));
+                            }
+                            if needs_wf_opt_nudge && let Some(wf) = matched_workflows.first() {
+                                let err_note = if monitor.failures_summary.is_empty() {
+                                    format!("took {} tool calls", monitor.total_calls)
+                                } else {
+                                    format!("hit failure(s): {}", monitor.failures_summary.join("; "))
+                                };
+                                parts.push(format!(
+                                    "Matched workflow '{}' (id={}) {}. Evaluate whether it was 100% exact: call `workflow(action=\"optimize\", id=\"{}\", ...)` to minimize steps and save observations/avoid rules so future runs skip extra steps or errors (or confirm `record_run` if truly optimal).",
+                                    wf.title, wf.id, err_note, wf.id
+                                ));
+                            } else if (mem_pending || user_asked_memory) && !wrote_memory_this_turn {
+                                if let Some(wf) = matched_workflows.first() {
+                                    parts.push(format!(
+                                        "Evaluate durable findings with `memory_write`/`credential` AND analyze matched workflow '{}' (id={}): confirm whether it served 100% (`workflow(action=\"record_run\", id=\"{}\")`) or optimize/shorten it (`workflow(action=\"optimize\", id=\"{}\", ...)`) if anything could have saved steps, and note that in your final answer.",
+                                        wf.title, wf.id, wf.id, wf.id
+                                    ));
+                                } else if suggest_wf_save {
+                                    parts.push(
+                                        "If this multi-step task is repeatable, save its minimal verified sequence via `workflow(action=\"save\", ...)` (plus durable facts via `memory_write`), or mark the memory checklist step skipped if nothing durable remains."
+                                            .to_string(),
+                                    );
+                                } else {
+                                    parts.push(
+                                        "Evaluate durable findings with memory_write/memory_update/credential (or mark the memory checklist step skipped if nothing durable remains) before concluding.".to_string()
+                                    );
+                                }
+                            }
+                            parts.push(
+                                "After updating the checklist/memory, state clearly whether the task is finished and summarize what changed.".to_string()
+                            );
+                            let audit_msg =
+                                format!("[System Completion Audit] {}", parts.join(" "));
+                            let _ = self.store.append_message(
+                                session_id,
+                                "system",
+                                &audit_msg,
+                                "",
+                                &[],
+                                None,
+                                None,
+                                &[],
+                                None,
+                                ChannelKind::System,
+                            );
+                            continue;
+                        }
+                    }
+                }
+
+                // Atomically verify no new steer arrived while finishing checks before unregistering active_runs.
                 let (leftover, removed_run) = {
                     let mut runs = self.active_runs.lock().unwrap();
                     let pending = ctrl.drain_steer();
@@ -1865,7 +2176,7 @@ impl DaemonApp {
                     self.emit_active_runs();
                 }
                 if !leftover.is_empty() {
-                    if !completion.content.trim().is_empty() {
+                    if !final_text.trim().is_empty() {
                         let route = self
                             .store
                             .get_session(session_id)?
@@ -1877,7 +2188,7 @@ impl DaemonApp {
                             run_id: run_id.clone(),
                             source_channel: active_channel,
                             route,
-                            text: completion.content.clone(),
+                            text: final_text.clone(),
                         });
                     }
                     active_channel = self
@@ -1891,26 +2202,6 @@ impl DaemonApp {
                         )
                         .await?;
                     continue;
-                }
-                final_text = if completion.content.trim().is_empty() {
-                    describe_empty_completion(&completion, step)
-                } else {
-                    completion.content
-                };
-                // Antes de cerrar el turno, esperar a las tareas en segundo
-                // plano. Si no, el agente responde y el resultado del job
-                // llega cuando ya nadie lo lee (el sintoma que reporto el
-                // usuario). Patron equivalente al background_task_idle_nudge
-                // de Antigravity.
-                if self.cfg.daemon.wait_for_background_jobs {
-                    let waited = self
-                        .await_background_jobs(session_id, &run_id, &ctrl, &mut final_text)
-                        .await;
-                    if waited {
-                        // Hubo tareas: se reabre el turno para que el modelo
-                        // procese sus salidas con contexto fresco.
-                        continue;
-                    }
                 }
                 break;
             }
@@ -1933,6 +2224,8 @@ impl DaemonApp {
 
             used_tools = true;
             ctrl.set_phase(RunPhase::ExecutingTools);
+            let mut batch_hints: Vec<String> = Vec::new();
+            let mut mutated_memory_in_batch = false;
             for tc in &completion.tool_calls {
                 if abort.load(Ordering::SeqCst) || ctrl.has_pending_steer() {
                     let reason = if abort.load(Ordering::SeqCst) {
@@ -1986,7 +2279,7 @@ impl DaemonApp {
                         | "manage_subagents"
                         | "bash"
                 );
-                let out = if tc.name == "send_media" && collected_media.len() >= MAX_MEDIA_PER_TURN {
+                let mut out = if tc.name == "send_media" && collected_media.len() >= MAX_MEDIA_PER_TURN {
                     kaede_tools::ToolOutput {
                         text: format!(
                             "Media delivery limit ({MAX_MEDIA_PER_TURN} per turn) reached. send_media only delivers files to the user; use view_image if you need to inspect an image yourself."
@@ -2022,6 +2315,57 @@ impl DaemonApp {
                         .await
                 };
 
+                if out.ok {
+                    match tc.name.as_str() {
+                        "memory_write" | "memory_update" => {
+                            wrote_memory_this_turn = true;
+                            mutated_memory_in_batch = true;
+                        }
+                        "memory_delete" => {
+                            mutated_memory_in_batch = true;
+                        }
+                        "workflow" => {
+                            if serde_json::from_str::<Value>(&tc.arguments)
+                                .ok()
+                                .and_then(|v| v.get("action").and_then(|a| a.as_str()).map(|s| matches!(s, "save" | "optimize" | "record_run")))
+                                .unwrap_or(false)
+                            {
+                                wrote_memory_this_turn = true;
+                                mutated_memory_in_batch = true;
+                            }
+                        }
+                        "credential" => {
+                            if serde_json::from_str::<Value>(&tc.arguments)
+                                .ok()
+                                .and_then(|v| v.get("action").and_then(|a| a.as_str()).map(|s| matches!(s, "save" | "update" | "link" | "unlink" | "delete")))
+                                .unwrap_or(false)
+                            {
+                                mutated_memory_in_batch = true;
+                            }
+                        }
+                        "update_steps" => {
+                            checklist_touched_this_turn = true;
+                            if is_human_turn && self.cfg.memory.enabled && !monitor.consulted_memory {
+                                let step_count = serde_json::from_str::<Value>(&tc.arguments)
+                                    .ok()
+                                    .and_then(|v| v.get("steps").and_then(|s| s.as_array()).map(|a| a.len()))
+                                    .unwrap_or(0);
+                                if step_count >= 3 {
+                                    out.text.push_str(
+                                        "\n[runtime] Memory/workflows have not been queried in this turn. \
+                                         If this task relates to prior work or recurring flows, run `workflow(action=\"find\")` or `memory_recall` before executing long steps.",
+                                    );
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if is_human_turn
+                    && let Some(hint) = monitor.observe_tool(&tc.name, &tc.arguments, out.ok, &out.text)
+                {
+                    batch_hints.push(hint);
+                }
                 collected_media.extend(out.media.clone());
                 let res_preview: String = out.text.chars().take(160).collect();
                 ctrl.record_tool_result(&tc.name, out.ok);
@@ -2051,6 +2395,49 @@ impl DaemonApp {
                 )?;
             }
 
+            // Refresh the trailing preflight context immediately after mid-turn memory/workflow/vault
+            // mutations so subsequent steps inside this turn see the live revision instead of stale text.
+            if mutated_memory_in_batch
+                && self.cfg.memory.enabled
+                && let Some(latest_user) = self.store.latest_user_prompt(session_id)
+            {
+                let refreshed_pf = self.memory.preflight("user", &latest_user).await;
+                matched_workflows = refreshed_pf
+                    .as_ref()
+                    .map(|p| p.matched_workflows.clone())
+                    .unwrap_or_default();
+                let vault_hint = self.memory.vault_category_summary();
+                let refreshed_ctx = build_turn_memory_gate(
+                    &latest_user,
+                    refreshed_pf.as_ref(),
+                    vault_hint.as_deref(),
+                    is_human_turn,
+                    true,
+                );
+                let _ = self
+                    .store
+                    .update_latest_preflight_context(session_id, refreshed_ctx.as_deref());
+                monitor.consulted_memory = true;
+            }
+
+            if !abort.load(Ordering::SeqCst)
+                && !ctrl.has_pending_steer()
+                && let Some(hint) = batch_hints.pop()
+            {
+                let _ = self.store.append_message(
+                    session_id,
+                    "system",
+                    &hint,
+                    "",
+                    &[],
+                    None,
+                    None,
+                    &[],
+                    None,
+                    ChannelKind::System,
+                );
+            }
+
             if !abort.load(Ordering::SeqCst) {
                 let post_tool_steers = ctrl.drain_steer();
                 if !post_tool_steers.is_empty() {
@@ -2077,6 +2464,7 @@ impl DaemonApp {
         }
 
         if abort.load(Ordering::SeqCst) {
+            registry.jobs().mark_session_finished_reported(session_id).await;
             let _ = self.store.repair_dangling_tool_calls(session_id);
             if matches!(
                 self.store.tail_role(session_id).ok().flatten().as_deref(),
@@ -2114,15 +2502,36 @@ impl DaemonApp {
             });
         }
 
-        if self.cfg.memory.enabled && self.cfg.memory.auto_learn && (used_tools || user_text.len() > 80)
+        if self.cfg.memory.enabled && !matched_workflows.is_empty() && !monitor.wrote_workflow {
+            let mem = Arc::clone(&self.memory);
+            let ids: Vec<String> = matched_workflows.iter().map(|w| w.id.clone()).collect();
+            tokio::spawn(async move {
+                for id in ids {
+                    let _ = mem.record_workflow_run(&id).await;
+                }
+            });
+        }
+
+        if self.cfg.memory.enabled
+            && self.cfg.memory.auto_learn
+            && !(monitor.wrote_workflow && monitor.wrote_memory)
+            && (used_tools || user_text.len() > 80)
         {
             let app_clone = Arc::clone(self);
             let user_copy = user_text.to_string();
             let reply_copy = final_text.clone();
             let sid_copy = session_id.to_string();
+            let trace_copy = monitor.action_trace.clone();
+            let fails_copy = monitor.failures_summary.clone();
             tokio::spawn(async move {
                 if let Err(err) = app_clone
-                    .extract_and_store_learnings(&sid_copy, &user_copy, &reply_copy)
+                    .extract_and_store_learnings(
+                        &sid_copy,
+                        &user_copy,
+                        &reply_copy,
+                        &trace_copy,
+                        &fails_copy,
+                    )
                     .await
                 {
                     tracing::debug!(error = %err, "background auto_learn skipped");
@@ -2326,7 +2735,7 @@ impl DaemonApp {
                 continue;
             }
 
-            // Flush any queued tool image attachments after the contiguous tool result block (OpenCode pattern).
+            // Flush any queued tool image attachments after the contiguous tool result block.
             self.flush_pending_tool_images(&mut out, &mut pending_tool_images);
 
             // El preflight de memoria NO se inyecta dentro del mensaje del
@@ -2388,11 +2797,14 @@ impl DaemonApp {
             // Solo el bloque mas reciente: los anteriores ya estan en el
             // historial de conversacion y repetirlos infla el contexto.
             if let Some(latest) = memory_blocks.last() {
+                let text = if latest.starts_with("<kaede_memory") {
+                    latest.clone()
+                } else {
+                    format!("<kaede_memory>\n{latest}\n</kaede_memory>")
+                };
                 out.push(ChatMessage {
                     role: "system".to_string(),
-                    content: Some(MessageContent::Text(format!(
-                        "<kaede_memory>\n{latest}\n</kaede_memory>"
-                    ))),
+                    content: Some(MessageContent::Text(text)),
                     reasoning_content: None,
                     tool_calls: None,
                     tool_call_id: None,
@@ -2411,8 +2823,8 @@ impl DaemonApp {
             .and_then(|p| std::fs::metadata(&p).ok().map(|m| (p, m)))
             .and_then(|(p, m)| {
                 m.modified().ok().map(|t| {
-                    let dt: DateTime<Utc> = t.into();
-                    format!("{} (compilado {})", p.display(), dt.format("%Y-%m-%d %H:%M:%S UTC"))
+                    let dt: DateTime<Local> = t.into();
+                    format!("{} (compilado {})", p.display(), dt.format("%Y-%m-%d %H:%M:%S"))
                 })
             })
             .unwrap_or_else(|| "kaede".to_string());
@@ -2431,7 +2843,7 @@ impl DaemonApp {
         lines.push(format!(
             "Último mensaje persistido: rol '{}' (sesión actualizada {}{}).",
             info.last_role,
-            info.updated_at,
+            local_timestamp(&info.updated_at),
             if attempt > 1 {
                 format!(", intento de reanudación #{attempt}")
             } else {
@@ -2546,15 +2958,85 @@ impl DaemonApp {
             });
             let app = Arc::clone(self);
             let sid = info.session_id.clone();
+            let title = info.title.clone();
+            // Se registra el arranque ANTES de esperar al turno. El log de
+            // "resumed" solo se emitia cuando el turno entero terminaba, asi que
+            // una reanudacion que duraba minutos parecia no haber ocurrido
+            // nunca. Con este log el journal siempre muestra que arranco.
+            tracing::info!(
+                session = %sid,
+                channel = %resume_ch,
+                title = %title,
+                attempt,
+                "resuming interrupted session now"
+            );
             tokio::spawn(async move {
-                match app
+                // NO se envuelve en `tokio::time::timeout`: `submit_user_message`
+                // no retorna hasta que el turno ENTERO termina, asi que un timeout
+                // aqui no detecta un cuelgue, mata el turno a mitad de camino.
+                // Paso exactamente eso: el turno arrancaba bien, trabajaba 2 min y
+                // el timeout lo abortaba dejando la tarea sin terminar.
+                //
+                // En su lugar se vigila el PROGRESO: un monitor aparte mira si la
+                // sesion sigue escribiendo mensajes. Si se estanca, deja un aviso
+                // en el log pero NO toca el turno (puede estar en un bash largo).
+                let stall_secs = app.cfg.daemon.resume_stall_secs;
+                let monitor = if stall_secs > 0 {
+                    let app_w = Arc::clone(&app);
+                    let sid_w = sid.clone();
+                    Some(tokio::spawn(async move {
+                        let mut last_seen = app_w
+                            .store
+                            .get_messages(&sid_w, Some(1))
+                            .ok()
+                            .and_then(|m| m.last().map(|x| x.id))
+                            .unwrap_or(0);
+                        let mut idle = 0u64;
+                        loop {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            let now_id = app_w
+                                .store
+                                .get_messages(&sid_w, Some(1))
+                                .ok()
+                                .and_then(|m| m.last().map(|x| x.id))
+                                .unwrap_or(last_seen);
+                            if now_id != last_seen {
+                                last_seen = now_id;
+                                idle = 0;
+                                continue;
+                            }
+                            idle += 30;
+                            if idle >= stall_secs {
+                                tracing::warn!(
+                                    session = %sid_w,
+                                    idle_secs = idle,
+                                    "resumed session has produced no new messages; turn still alive"
+                                );
+                                idle = 0;
+                            }
+                        }
+                    }))
+                } else {
+                    None
+                };
+                let outcome = app
                     .submit_user_message(&sid, &prompt, Vec::new(), resume_ch, None)
-                    .await
-                {
-                    Ok(_) => tracing::info!(session = %sid, channel = %resume_ch, "interrupted session resumed"),
-                    Err(err) => {
-                        tracing::warn!(session = %sid, error = %err, "failed to resume interrupted session")
-                    }
+                    .await;
+                if let Some(h) = monitor {
+                    h.abort();
+                }
+                match outcome {
+                    Ok(_) => tracing::info!(
+                        session = %sid,
+                        channel = %resume_ch,
+                        "interrupted session resumed"
+                    ),
+                    Err(err) => tracing::warn!(
+                        session = %sid,
+                        channel = %resume_ch,
+                        error = %err,
+                        "failed to resume interrupted session"
+                    ),
                 }
             });
             resumed += 1;
@@ -2610,6 +3092,8 @@ impl DaemonApp {
         session_id: &str,
         user_text: &str,
         assistant_text: &str,
+        action_trace: &[String],
+        failures_summary: &[String],
     ) -> anyhow::Result<()> {
         if assistant_text.trim().is_empty() || user_text.len() < 30 {
             return Ok(());
@@ -2619,10 +3103,22 @@ impl DaemonApp {
         } else {
             self.cfg.memory.learn_model.clone()
         };
+        let trace_block = if action_trace.is_empty() {
+            String::new()
+        } else {
+            format!("\nTOOLS TRACE: {}", action_trace.join(" -> "))
+        };
+        let fail_block = if failures_summary.is_empty() {
+            String::new()
+        } else {
+            format!("\nTOOL ERRORS SEEN: {}", failures_summary.join(" | "))
+        };
         let prompt = format!(
-            "Extract 0 to 2 durable technical facts, decisions, problems/fixes, or reusable procedures from this exchange. \
-             Skip trivial chat or transient state. Return ONLY a JSON array of objects with keys: kind (fact|decision|problem|procedure|trace), summary, text, entities (array of strings).\n\n\
-             USER: {}\nASSISTANT: {}",
+            "Extract 0 to 2 durable technical facts, decisions, problems/fixes, or reusable workflows from this exchange. \
+             Skip trivial chat or transient state. Never store passwords, tokens, or API keys in memory. Return ONLY a JSON array of objects with keys: \
+             kind (fact|decision|problem|procedure|workflow|trace), summary, text, entities (array of strings), \
+             and optionally for kind='workflow': steps (array of minimal atomic strings), trigger, avoid (array of strings).\n\n\
+             USER: {}{trace_block}{fail_block}\nASSISTANT: {}",
             user_text.chars().take(1500).collect::<String>(),
             assistant_text.chars().take(2500).collect::<String>()
         );
@@ -2639,7 +3135,7 @@ impl DaemonApp {
                     name: None,
                 }],
                 0.1,
-                700,
+                800,
             )
             .await?;
 
@@ -2650,12 +3146,6 @@ impl DaemonApp {
             .unwrap_or("[]");
         let items: Vec<Value> = serde_json::from_str(json_slice).unwrap_or_default();
         for item in items.into_iter().take(2) {
-            let Some(text) = item.get("text").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            if text.trim().len() < 20 {
-                continue;
-            }
             let kind = item
                 .get("kind")
                 .and_then(|v| v.as_str())
@@ -2665,7 +3155,7 @@ impl DaemonApp {
                 .get("summary")
                 .and_then(|v| v.as_str())
                 .map(str::to_string);
-            let entities = item
+            let entities: Vec<String> = item
                 .get("entities")
                 .and_then(|v| v.as_array())
                 .map(|a| {
@@ -2674,6 +3164,59 @@ impl DaemonApp {
                         .collect()
                 })
                 .unwrap_or_default();
+            if kind == "workflow" {
+                let steps: Vec<String> = item
+                    .get("steps")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let title = summary
+                    .clone()
+                    .unwrap_or_else(|| "Learned workflow".to_string());
+                if !steps.is_empty() {
+                    let trigger = item
+                        .get("trigger")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let avoid: Vec<String> = item
+                        .get("avoid")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|x| x.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let _ = self
+                        .memory
+                        .save_workflow(WorkflowSaveRequest {
+                            title,
+                            trigger,
+                            steps,
+                            observations: Vec::new(),
+                            avoid,
+                            entities,
+                            tags: vec!["auto_learn".to_string()],
+                            scope: "global".to_string(),
+                            project: None,
+                            reason: Some("Auto-learned from completed turn".to_string()),
+                            source: Some(format!("session:{session_id}")),
+                        })
+                        .await;
+                    continue;
+                }
+            }
+            let Some(text) = item.get("text").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if text.trim().len() < 20 {
+                continue;
+            }
             let _ = self
                 .memory
                 .write_node(WriteRequest {
@@ -2889,6 +3432,13 @@ impl AgentCallbacks for DaemonApp {
         session_id: &str,
         steps: Vec<StepItem>,
     ) -> anyhow::Result<String> {
+        // Segunda barrera (la primera esta en el registry): cualquier caller,
+        // incluido un subagente, pasa por aqui. `normalize_steps` es
+        // idempotente, asi que re-aplicarla no duplica el paso de memoria.
+        let policy = self.cfg.tools.step_policy();
+        let normalized = kaede_core::steps::normalize_steps(steps, &policy)
+            .map_err(|err| anyhow::anyhow!(err))?;
+        let steps = normalized.steps;
         self.store.update_session_steps(session_id, &steps)?;
         self.emit(ServerEvent::StepsUpdated {
             session_id: session_id.to_string(),
@@ -2902,7 +3452,11 @@ impl AgentCallbacks for DaemonApp {
             .iter()
             .filter(|s| matches!(s.status, kaede_core::protocol::StepStatus::Done))
             .count();
-        Ok(format!("Updated {} checklist steps ({done}/{} done)", steps.len(), steps.len()))
+        Ok(format!(
+            "Updated {} checklist steps ({done}/{} done)",
+            steps.len(),
+            steps.len()
+        ))
     }
 
     async fn ask_question(
@@ -3514,35 +4068,58 @@ fn is_codebase_missing_project_error(lower_text: &str) -> bool {
     n.contains("no hay proyecto indexado")
         || n.contains("no esta indexado")
         || n.contains("no pude determinar el proyecto")
-        || n.contains("no encontre") && n.contains("en el grafo")
+        || (n.contains("no encontre") && n.contains("en el grafo"))
+        || (n.contains("no encontrado") && n.contains("en el grafo"))
+        || n.contains("not indexed")
 }
 
 /// Decide qué ruta indexar cuando falta un proyecto.
 ///
 /// Prioridad:
-/// 1. `path` del propio tool call (si el agente pidió indexar/consultar algo).
-/// 2. `project` como ruta absoluta existente.
+/// 1. `path` del propio tool call (soporta `~/` y rutas relativas; si apunta a un fichero o subdirectorio, sube al padre).
+/// 2. `project` como ruta existente.
 /// 3. El cwd de la sesión.
-///
-/// Esto es lo que permite consultar un repo complementario sin indexarlo a
-/// mano: si el agente pasa `project: "/ruta/otro-repo"`, se indexa ese.
 fn auto_index_target(raw_args: &str, cwd: &Path) -> PathBuf {
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_args) {
         for key in ["path", "repo_path", "project"] {
             if let Some(s) = v.get(key).and_then(|x| x.as_str()) {
-                let p = PathBuf::from(s);
-                if p.is_absolute() && p.is_dir() {
+                let s = s.trim();
+                if s.is_empty() {
+                    continue;
+                }
+                let p = kaede_tools::native::resolve_path(s, cwd);
+                if p.is_dir() {
                     return p;
                 }
-                // Ruta relativa al cwd.
-                let joined = cwd.join(&p);
-                if joined.is_dir() {
-                    return joined;
+                if p.is_file()
+                    && let Some(parent) = p.parent()
+                {
+                    return parent.to_path_buf();
                 }
             }
         }
     }
     cwd.to_path_buf()
+}
+
+/// Walks up ancestors looking for a safe repo root (`.git` preferred, or project markers like `pubspec.yaml` / `Cargo.toml`)
+/// so querying inside a subcrate or subdirectory indexes the enclosing repo root rather than creating a shadow index.
+fn resolve_auto_index_root(dir: &Path) -> PathBuf {
+    if !dir.join(".git").exists()
+        && let Some(git_root) = dir
+            .ancestors()
+            .skip(1)
+            .take(6)
+            .find(|parent| parent.join(".git").exists() && is_safe_auto_index_repo(parent))
+    {
+        return git_root.to_path_buf();
+    }
+    for ancestor in dir.ancestors().take(6) {
+        if is_safe_auto_index_repo(ancestor) {
+            return ancestor.to_path_buf();
+        }
+    }
+    dir.to_path_buf()
 }
 
 /// Prevents accidental multi-gigabyte auto-indexing of `$HOME`, `/` or `/tmp`.
@@ -3573,6 +4150,10 @@ fn is_safe_auto_index_repo(dir: &Path) -> bool {
         "pubspec.yaml",
         "CMakeLists.txt",
         "Makefile",
+        "build.gradle",
+        "build.gradle.kts",
+        "pom.xml",
+        "deno.json",
     ]
     .iter()
     .any(|marker| dir.join(marker).exists())
@@ -3619,6 +4200,56 @@ fn ensure_matching_tool_responses(msgs: Vec<ChatMessage>) -> Vec<ChatMessage> {
         }
     }
     fixed
+}
+
+/// Formatea un timestamp RFC3339 en hora local del usuario.
+///
+/// El prompt de reanudación mostraba la hora en UTC crudo, así que un reinicio
+/// a las 16:29 locales aparecía como "21:29 UTC" y el usuario no reconocía su
+/// propia sesión. Si el timestamp no parsea se devuelve tal cual: mejor mostrar
+/// el valor original que inventar una hora.
+fn local_timestamp(raw: &str) -> String {
+    match DateTime::parse_from_rfc3339(raw) {
+        Ok(dt) => dt
+            .with_timezone(&Local)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string(),
+        Err(_) => raw.to_string(),
+    }
+}
+
+/// Empuja al modelo a emitir una respuesta visible cuando devolvio un turno
+/// vacio (sin texto y sin tools).
+///
+/// Se inyecta como mensaje de sistema para que el modelo sepa exactamente que
+/// fallo y que se espera de el, en vez de recibir un "sin respuesta visible"
+/// que el usuario no puede accionar.
+fn build_empty_completion_nudge(completion: &kaede_llm::CompletionResult, attempt: usize) -> String {
+    let finish = completion.finish_reason.trim();
+    let reasoning_chars = completion.reasoning.chars().count();
+    let mut out = String::from(
+        "[kaede] Tu respuesta anterior llego vacia: no emitiste texto visible ni llamadas a herramientas.\n",
+    );
+    out.push_str(&format!(
+        "Diagnostico: finish_reason={} · razonamiento={} caracteres · tokens de salida={} · intento {}.\n",
+        if finish.is_empty() { "(vacio)" } else { finish },
+        reasoning_chars,
+        completion.usage.output_tokens,
+        attempt
+    ));
+    if finish == "degenerate_reasoning" {
+        out.push_str(
+            "Causa: entraste en un bucle de razonamiento repitiendo las mismas frases.\n",
+        );
+    } else if finish == "length" {
+        out.push_str("Causa: se agoto el presupuesto de salida antes de escribir contenido.\n");
+    } else if reasoning_chars > 2_000 {
+        out.push_str("Causa probable: el razonamiento consumio el presupuesto de salida.\n");
+    }
+    out.push_str(
+        "Ahora responde de forma DIRECTA y VISIBLE: escribe el texto de la respuesta o llama a la herramienta necesaria. No vuelvas a razonar en circulos ni repitas el plan; actua.",
+    );
+    out
 }
 
 /// Collapses repeated tool call IDs caused by legacy SSE delta concatenation bug.
@@ -3897,7 +4528,8 @@ mod tests {
             config_file: root.join("cfg/config.toml"),
             env_file: root.join("cfg/.env"),
             state_db: root.join("data/state.db"),
-            memory_db: root.join("data/memory.db"),
+            vault_db: root.join("data/vault.db"),
+            vault_key: root.join("cfg/vault.key"),
             daemon_socket: root.join("data/kaede.sock"),
             blobs_dir: root.join("data/blobs"),
             wa_data_dir: root.join("data/wa"),
@@ -3963,6 +4595,26 @@ mod tests {
         );
         assert!(is_payload_too_large_error(&err));
         assert!(!is_payload_too_large_error(&anyhow::anyhow!("503 Service Unavailable")));
+    }
+
+    #[test]
+    fn resume_prompt_shows_local_time_not_raw_utc() {
+        // El prompt mostraba la hora en UTC crudo: un reinicio a las 16:29
+        // locales aparecia como "21:29 UTC" y el usuario no reconocia su sesion.
+        let raw = "2026-12-17T21:29:50.079606396+00:00";
+        let shown = local_timestamp(raw);
+        assert!(!shown.contains('T'), "no debe quedar el formato RFC3339: {shown}");
+        assert!(!shown.contains("UTC"), "no debe decir UTC: {shown}");
+        assert!(!shown.contains("+00:00"), "no debe llevar offset: {shown}");
+        // La hora mostrada debe ser la local, no la UTC.
+        let expected = DateTime::parse_from_rfc3339(raw)
+            .unwrap()
+            .with_timezone(&Local)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        assert_eq!(shown, expected);
+        // Un valor no parseable se devuelve intacto en vez de inventar una hora.
+        assert_eq!(local_timestamp("no-es-fecha"), "no-es-fecha");
     }
 
     #[tokio::test]
@@ -4271,29 +4923,69 @@ mod tests {
             .unwrap();
         app.store.mark_turn_in_progress("tg-cut", true).unwrap();
 
+        // Interactive TUI session (cli-*) must also resume; one-shot CLI must stay excluded.
+        app.store.ensure_session("cli-tui-cut", "TUI Task", &root.display().to_string(), "mock-model").unwrap();
+        app.store
+            .append_message("cli-tui-cut", "user", "sigue TUI", "", &[], None, None, &[], None, ChannelKind::Tui)
+            .unwrap();
+        app.store
+            .append_message(
+                "cli-tui-cut",
+                "assistant",
+                "",
+                "",
+                &[ToolCallRecord {
+                    id: "call_cut_1".to_string(),
+                    name: "bash".to_string(),
+                    arguments: "{\"command\":\"kaede restart\"}".to_string(),
+                }],
+                None,
+                None,
+                &[],
+                None,
+                ChannelKind::Tui,
+            )
+            .unwrap();
+        app.store.mark_turn_in_progress("cli-tui-cut", true).unwrap();
+
+        app.store.ensure_session("cli-shot-cut", "CLI Shot", &root.display().to_string(), "mock-model").unwrap();
+        app.store
+            .append_message("cli-shot-cut", "user", "ping", "", &[], None, None, &[], None, ChannelKind::Cli)
+            .unwrap();
+        app.store.mark_turn_in_progress("cli-shot-cut", true).unwrap();
+
         let mut ev_rx = app.events.subscribe();
         let resumed = app.resume_interrupted_sessions().await.unwrap();
-        assert_eq!(resumed, 1);
+        assert_eq!(resumed, 2);
 
-        let mut complete_ch = None;
-        while let Ok(ev) = tokio::time::timeout(Duration::from_secs(4), ev_rx.recv()).await {
+        let mut complete_tg = None;
+        let mut complete_tui = None;
+        while let Ok(ev) = tokio::time::timeout(Duration::from_secs(6), ev_rx.recv()).await {
             if let Ok(ServerEvent::TurnComplete {
                 session_id,
                 source_channel,
                 final_text,
                 ..
             }) = ev
-                && session_id == "tg-cut"
             {
-                assert_eq!(final_text, "Resumed cleanly after restart.");
-                complete_ch = Some(source_channel);
-                break;
+                if session_id == "tg-cut" {
+                    assert_eq!(final_text, "Resumed cleanly after restart.");
+                    complete_tg = Some(source_channel);
+                } else if session_id == "cli-tui-cut" {
+                    assert_eq!(final_text, "Resumed cleanly after restart.");
+                    complete_tui = Some(source_channel);
+                }
+                if complete_tg.is_some() && complete_tui.is_some() {
+                    break;
+                }
             }
         }
-        assert_eq!(complete_ch, Some(ChannelKind::Telegram));
+        assert_eq!(complete_tg, Some(ChannelKind::Telegram));
+        assert_eq!(complete_tui, Some(ChannelKind::Tui));
         let msgs = app.store.get_messages("tg-cut", None).unwrap();
         let roles: Vec<&str> = msgs.iter().map(|m| m.role.as_str()).collect();
         assert_eq!(roles, vec!["user", "assistant", "tool", "user", "assistant"]);
+        // Only the excluded one-shot cli session remains untouched.
         assert!(app.store.list_interrupted_sessions(24, 3).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -4313,7 +5005,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("kaede-iso-{}", Uuid::new_v4()));
         let mut cfg = AgentConfig::default();
         cfg.memory.enabled = false;
-        cfg.channels.telegram.home_chat_id = Some(1491147811);
+        cfg.channels.telegram.home_chat_id = Some(1000000001);
         cfg.channels.discord.home_channel_id = "dc-home".to_string();
         cfg.channels.whatsapp.home_jid = "51999@s.whatsapp.net".to_string();
 
@@ -4326,7 +5018,7 @@ mod tests {
             .ensure_session("tg-s1", "TG Task", &root.display().to_string(), "m")
             .unwrap();
         app.store
-            .set_channel_binding(ChannelKind::Telegram, "1491147811", "tg-s1", true)
+            .set_channel_binding(ChannelKind::Telegram, "1000000001", "tg-s1", true)
             .unwrap();
 
         assert!(crate::channels::resolve_bound_peers(&app, ChannelKind::Telegram, "cli-s1").is_empty());
@@ -4335,7 +5027,7 @@ mod tests {
 
         assert_eq!(
             crate::channels::resolve_bound_peers(&app, ChannelKind::Telegram, "tg-s1"),
-            vec!["1491147811".to_string()]
+            vec!["1000000001".to_string()]
         );
         assert!(crate::channels::resolve_bound_peers(&app, ChannelKind::Discord, "tg-s1").is_empty());
 
@@ -4348,11 +5040,11 @@ mod tests {
         assert!(app.store.get_session("no-existe").unwrap().is_none());
 
         app.store
-            .set_channel_binding(ChannelKind::Telegram, "1491147811", "cli-s1", true)
+            .set_channel_binding(ChannelKind::Telegram, "1000000001", "cli-s1", true)
             .unwrap();
         assert_eq!(
             crate::channels::resolve_bound_peers(&app, ChannelKind::Telegram, "cli-s1"),
-            vec!["1491147811".to_string()]
+            vec!["1000000001".to_string()]
         );
         assert!(crate::channels::resolve_bound_peers(&app, ChannelKind::Telegram, "tg-s1").is_empty());
 

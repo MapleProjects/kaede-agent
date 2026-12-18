@@ -1,4 +1,6 @@
 mod markdown;
+mod mcp_memory;
+mod setup;
 mod tui;
 
 use anyhow::{Context, bail};
@@ -8,7 +10,11 @@ use kaede_core::config::AgentConfig;
 use kaede_core::paths::KaedePaths;
 use kaede_core::protocol::{ChannelKind, ClientFrame, ImageAttachment, ServerEvent, SessionMode};
 use kaede_core::store::StateStore;
-use kaede_memory::{DeleteRequest, KaedeMemory, RecallRequest, WriteRequest};
+use kaede_memory::{
+    CredentialSaveRequest, CredentialUpdateRequest, DeleteRequest, KaedeMemory, RecallRequest,
+    WriteRequest,
+};
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::Command;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -75,10 +81,15 @@ enum Commands {
     },
     /// Run the central kaede-agentd daemon in foreground
     Daemon,
-    /// Initialize portable configuration, .env template, and optional user systemd unit
+    /// Initialize portable configuration, .env template, Qdrant + Jina memory stack, encrypted vault, and systemd units
     Init {
         #[arg(long)]
         force: bool,
+        #[arg(long)]
+        non_interactive: bool,
+        /// Auto-register `kaede memory mcp` in detected external coding agents (Claude Code, Codex, Antigravity)
+        #[arg(long)]
+        setup_mcp: bool,
     },
     /// Safely deploy/restart kaede-agentd outside the caller cgroup (via systemd-run)
     Restart {
@@ -90,10 +101,15 @@ enum Commands {
         #[arg(long, default_value_t = 10)]
         interval_secs: u64,
     },
-    /// Query or maintain embedded Kaede Memory directly
+    /// Query or maintain embedded Kaede Memory & Workflows directly
     Memory {
         #[command(subcommand)]
         action: MemoryCmd,
+    },
+    /// Manage encrypted accounts, passwords, and API keys in the Credential Vault Tree
+    Vault {
+        #[command(subcommand)]
+        action: VaultCmd,
     },
     /// Discord bot check, intent verification, and invite URL helper
     Discord {
@@ -155,7 +171,7 @@ enum MemoryCmd {
         text: String,
         #[arg(long)]
         summary: Option<String>,
-        #[arg(long)]
+        #[arg(long, value_delimiter = ',')]
         entities: Vec<String>,
     },
     Delete {
@@ -165,7 +181,84 @@ enum MemoryCmd {
         #[arg(long)]
         dry_run: bool,
     },
+    Workflows {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
     Stats,
+    /// Run MCP stdio server sharing Qdrant Kaede Memory with external agents (Claude Code, Codex, Antigravity)
+    Mcp {
+        #[arg(long)]
+        read_only: bool,
+    },
+    /// Run foreground localhost FastEmbed HTTP service (/embed, /recall, /health)
+    Service,
+    /// Verify and auto-install Qdrant vector DB + Jina FastEmbed model if missing
+    Install,
+    /// Register `kaede memory mcp` in detected external coding agents
+    SetupMcp,
+}
+
+#[derive(Subcommand)]
+enum VaultCmd {
+    /// Render the hierarchical credential vault tree (secrets masked)
+    Tree {
+        #[arg(long)]
+        category: Option<String>,
+    },
+    /// Search credentials by query, category, service, or linked workflow/memory ID
+    Find {
+        query: Option<String>,
+        #[arg(long)]
+        category: Option<String>,
+        #[arg(long)]
+        service: Option<String>,
+        #[arg(long)]
+        linked_id: Option<String>,
+    },
+    /// Add or update an encrypted credential in the vault and memory index
+    Add {
+        #[arg(long)]
+        service: String,
+        #[arg(long)]
+        secret: String,
+        #[arg(long)]
+        category: Option<String>,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long, default_value = "account")]
+        kind: String,
+        #[arg(long)]
+        username: Option<String>,
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(long)]
+        notes: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        tags: Vec<String>,
+        #[arg(long, value_delimiter = ',')]
+        link: Vec<String>,
+    },
+    /// Decrypt and display one credential by ID
+    Get { id: String },
+    /// Edit metadata, tags, links, or rotate secret on an existing credential
+    Update {
+        id: String,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long)]
+        username: Option<String>,
+        #[arg(long)]
+        secret: Option<String>,
+        #[arg(long)]
+        notes: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        tags: Option<Vec<String>>,
+    },
+    /// Link an existing credential to a workflow or memory ID
+    Link { id: String, target_id: String },
+    /// Delete a credential from vault and memory index
+    Delete { id: String },
 }
 
 #[derive(Subcommand)]
@@ -197,7 +290,11 @@ async fn main() -> anyhow::Result<()> {
     // Keep TUI stdout clean from background tracing logs unless running daemon/doctor.
     let quiet_logs = matches!(
         cli.command,
-        None | Some(Commands::Attach { .. }) | Some(Commands::Ask { .. })
+        None | Some(Commands::Attach { .. })
+            | Some(Commands::Ask { .. })
+            | Some(Commands::Memory {
+                action: MemoryCmd::Mcp { .. }
+            })
     );
     if !quiet_logs {
         tracing_subscriber::fmt().with_env_filter(filter).init();
@@ -238,6 +335,7 @@ async fn main() -> anyhow::Result<()> {
 
     match cli.command {
         None => {
+            ensure_provider_configured(&cfg, &paths)?;
             let startup = if let Some(s) = cli.resume {
                 TuiStartup::Attach(s)
             } else if cli.continue_latest {
@@ -311,7 +409,11 @@ async fn main() -> anyhow::Result<()> {
             }
         },
         Some(Commands::Daemon) => run_daemon(cfg, paths).await,
-        Some(Commands::Init { force }) => cmd_init(&paths, force).await,
+        Some(Commands::Init {
+            force,
+            non_interactive,
+            setup_mcp,
+        }) => cmd_init(&paths, force, non_interactive, setup_mcp).await,
         Some(Commands::Restart { bin }) => cmd_restart(bin.as_deref()),
         Some(Commands::Watchdog { interval_secs }) => cmd_watchdog(&cfg, interval_secs).await,
         Some(Commands::Ask {
@@ -320,8 +422,12 @@ async fn main() -> anyhow::Result<()> {
             continue_latest,
             image,
             standalone,
-        }) => cmd_ask(cfg, paths, session, continue_latest, prompt, image, standalone).await,
+        }) => {
+            ensure_provider_configured(&cfg, &paths)?;
+            cmd_ask(cfg, paths, session, continue_latest, prompt, image, standalone).await
+        }
         Some(Commands::Memory { action }) => cmd_memory(&cfg, &paths, action).await,
+        Some(Commands::Vault { action }) => cmd_vault(&cfg, &paths, action).await,
         Some(Commands::Discord { action }) => cmd_discord(&cfg, &paths, action).await,
         Some(Commands::Whatsapp { action }) => cmd_whatsapp(&cfg, &paths, action),
         Some(Commands::Doctor) => cmd_doctor(&cfg, &paths).await,
@@ -502,43 +608,72 @@ async fn wait_snapshot_session_id(
     bail!("daemon closed stream before snapshot")
 }
 
-async fn cmd_init(paths: &KaedePaths, force: bool) -> anyhow::Result<()> {
-    paths.ensure_dirs()?;
-    if paths.config_file.exists() && !force {
-        println!(
-            "Config already exists at {} (pass --force to overwrite)",
-            paths.config_file.display()
-        );
-    } else {
-        let mut cfg = AgentConfig::default();
-        // Probe local Qdrant & HTTP embed daemon so fresh installs work cleanly out of the box.
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_millis(800))
-            .build()?;
-        let qdrant_ok = http
-            .get("http://127.0.0.1:6333/collections")
-            .send()
-            .await
-            .is_ok_and(|r| r.status().is_success());
-        let embed_ok = http
-            .get("http://127.0.0.1:7451/health")
-            .send()
-            .await
-            .is_ok_and(|r| r.status().is_success());
-        if !qdrant_ok {
-            cfg.memory.backend = "embedded".to_string();
-        }
-        if !embed_ok {
-            cfg.memory.embed_provider = "lexical".to_string();
-        }
-        cfg.save(&paths.config_file)?;
-        println!(
-            "Wrote {} (memory backend={}, embed={})",
-            paths.config_file.display(),
-            cfg.memory.backend,
-            cfg.memory.embed_provider
+fn is_local_provider(base_url: &str) -> bool {
+    let lower = base_url.to_lowercase();
+    lower.contains("127.0.0.1") || lower.contains("localhost") || lower.contains("::1")
+}
+
+fn ensure_provider_configured(cfg: &AgentConfig, paths: &KaedePaths) -> anyhow::Result<()> {
+    if is_local_provider(&cfg.provider.base_url) || !cfg.provider.fallbacks.is_empty() {
+        return Ok(());
+    }
+    let env_map = cfg.load_env_map(paths);
+    let key = cfg.resolve_secret(&cfg.provider.api_key, &cfg.provider.api_key_env, &env_map);
+    if key.is_empty() {
+        bail!(
+            "No LLM API key configured for '{}' ({}). Run `kaede init` or set {}=... in {}",
+            cfg.provider.name,
+            cfg.provider.base_url,
+            cfg.provider.api_key_env,
+            paths.env_file.display()
         );
     }
+    Ok(())
+}
+
+fn prompt_line(label: &str) -> String {
+    use std::io::Write;
+    print!("{label}");
+    let _ = std::io::stdout().flush();
+    let mut buf = String::new();
+    let _ = std::io::stdin().read_line(&mut buf);
+    buf.trim().to_string()
+}
+
+fn upsert_env_var(env_path: &std::path::Path, key: &str, value: &str) -> anyhow::Result<()> {
+    let existing = std::fs::read_to_string(env_path).unwrap_or_default();
+    let mut lines: Vec<String> = Vec::new();
+    let mut replaced = false;
+    for line in existing.lines() {
+        if let Some((k, _)) = line.trim().strip_prefix("export ").unwrap_or(line.trim()).split_once('=')
+            && k.trim() == key
+        {
+            lines.push(format!("{key}={value}"));
+            replaced = true;
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    if !replaced {
+        lines.push(format!("{key}={value}"));
+    }
+    std::fs::write(env_path, format!("{}\n", lines.join("\n")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(env_path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+async fn cmd_init(
+    paths: &KaedePaths,
+    force: bool,
+    non_interactive: bool,
+    setup_mcp: bool,
+) -> anyhow::Result<()> {
+    paths.ensure_dirs()?;
+    let interactive = !non_interactive && std::io::stdin().is_terminal();
 
     if !paths.env_file.exists() {
         let env_template = "# Kaede Agent secrets\n\
@@ -555,11 +690,163 @@ async fn cmd_init(paths: &KaedePaths, force: bool) -> anyhow::Result<()> {
         println!("Created secrets template at {}", paths.env_file.display());
     }
 
-    if let Some(cfg_dir) = dirs_systemd_user() {
+    let effective_cfg = if paths.config_file.exists() && !force {
+        println!(
+            "Config already exists at {} (pass --force to overwrite)",
+            paths.config_file.display()
+        );
+        AgentConfig::load(paths)?
+    } else {
+        let mut cfg = AgentConfig::default();
+
+        if interactive {
+            println!("\n=== Kaede Agent Setup ===");
+            println!("Select your LLM provider:");
+            println!("  1) OpenAI (https://api.openai.com/v1)");
+            println!("  2) DeepSeek (https://api.deepseek.com/v1)");
+            println!("  3) OpenRouter (https://openrouter.ai/api/v1)");
+            println!("  4) Ollama local (http://127.0.0.1:11434/v1)");
+            println!("  5) Custom OpenAI-compatible URL");
+            println!("  6) Keep default ({} / {})", cfg.provider.name, cfg.provider.model);
+            let choice = prompt_line("Choice [1-6, Enter=6]: ");
+            match choice.as_str() {
+                "1" => {
+                    cfg.provider.name = "openai".to_string();
+                    cfg.provider.base_url = "https://api.openai.com/v1".to_string();
+                    cfg.provider.model = "gpt-4o-mini".to_string();
+                }
+                "2" => {
+                    cfg.provider.name = "deepseek".to_string();
+                    cfg.provider.base_url = "https://api.deepseek.com/v1".to_string();
+                    cfg.provider.model = "deepseek-chat".to_string();
+                }
+                "3" => {
+                    cfg.provider.name = "openrouter".to_string();
+                    cfg.provider.base_url = "https://openrouter.ai/api/v1".to_string();
+                    cfg.provider.model = "deepseek/deepseek-chat".to_string();
+                }
+                "4" => {
+                    cfg.provider.name = "ollama".to_string();
+                    cfg.provider.base_url = "http://127.0.0.1:11434/v1".to_string();
+                    cfg.provider.model = "qwen2.5:14b".to_string();
+                }
+                "5" => {
+                    let name = prompt_line("Provider name [custom]: ");
+                    if !name.is_empty() {
+                        cfg.provider.name = name;
+                    }
+                    let url = prompt_line("Base URL (e.g. https://api.example.com/v1): ");
+                    if !url.is_empty() {
+                        cfg.provider.base_url = url;
+                    }
+                }
+                _ => {}
+            }
+            if matches!(choice.as_str(), "1" | "2" | "3" | "4" | "5") {
+                let model_in = prompt_line(&format!("Model [{}]: ", cfg.provider.model));
+                if !model_in.is_empty() {
+                    cfg.provider.model = model_in;
+                }
+            }
+            if !is_local_provider(&cfg.provider.base_url) {
+                let api_key_in = prompt_line(&format!(
+                    "API key for {} (stored in {}, Enter to skip): ",
+                    cfg.provider.name,
+                    paths.env_file.display()
+                ));
+                if !api_key_in.is_empty() {
+                    upsert_env_var(&paths.env_file, &cfg.provider.api_key_env, &api_key_in)?;
+                }
+            }
+        }
+
+        cfg.save(&paths.config_file)?;
+        println!(
+            "Wrote {} (provider={}, model={}, memory={}+{})",
+            paths.config_file.display(),
+            cfg.provider.name,
+            cfg.provider.model,
+            cfg.memory.backend,
+            cfg.memory.embed_provider
+        );
+        cfg
+    };
+
+    // Initialize encrypted credential vault file and master key with strict 0600 permissions.
+    match kaede_memory::CredentialVault::open(&paths.vault_db, &paths.vault_key) {
+        Ok(_) => println!("Initialized encrypted credential vault at {}", paths.vault_db.display()),
+        Err(err) => println!("Note: could not initialize credential vault: {err:#}"),
+    }
+
+    // Verify and auto-install single Qdrant + FastEmbed Jina stack unless explicitly skipped.
+    if std::env::var_os("KAEDE_OFFLINE").is_none() {
+        if let Err(err) = setup::ensure_memory_stack(&effective_cfg.memory, paths).await {
+            println!("Note: Kaede Memory stack check failed: {err:#}");
+        } else {
+            let env_map = effective_cfg.load_env_map(paths);
+            let q_key = effective_cfg.resolve_secret(
+                &effective_cfg.memory.qdrant_api_key,
+                &effective_cfg.memory.qdrant_api_key_env,
+                &env_map,
+            );
+            let e_key = effective_cfg.resolve_secret(
+                &effective_cfg.memory.embed_api_key,
+                &effective_cfg.memory.embed_api_key_env,
+                &env_map,
+            );
+            if let Ok(mem) = KaedeMemory::open_with_vault(
+                effective_cfg.memory.clone(),
+                &paths.vault_db,
+                &paths.vault_key,
+                q_key,
+                e_key,
+            ) && let Err(err) = mem.ensure_ready().await
+            {
+                println!("Note: Qdrant collection init deferred: {err:#}");
+            }
+        }
+    }
+
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "kaede".to_string());
+
+    // Optionally expose shared Kaede Memory via MCP for external agents (Claude Code, Codex, Antigravity).
+    let pending_mcp = setup::inspect_external_mcp_clients()
+        .into_iter()
+        .filter(|s| !s.configured)
+        .collect::<Vec<_>>();
+    let apply_mcp = if setup_mcp {
+        true
+    } else if interactive && !pending_mcp.is_empty() {
+        let names = pending_mcp
+            .iter()
+            .map(|s| s.agent_name)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let ans = prompt_line(&format!(
+            "Configure shared `kaede memory mcp` for detected external agents ({names})? [Y/n]: "
+        ));
+        ans.is_empty() || matches!(ans.to_ascii_lowercase().as_str(), "y" | "yes" | "s" | "si" | "sí")
+    } else {
+        false
+    };
+    if apply_mcp {
+        match setup::configure_external_mcp_clients(&exe) {
+            Ok(actions) => {
+                for a in actions {
+                    println!("  MCP: {a}");
+                }
+            }
+            Err(err) => println!("Note: external MCP setup skipped: {err:#}"),
+        }
+    }
+
+    // Do not overwrite user's live systemd units when running inside an isolated KAEDE_HOME sandbox.
+    if std::env::var_os("KAEDE_HOME").is_none()
+        && let Some(cfg_dir) = dirs_systemd_user()
+    {
         std::fs::create_dir_all(&cfg_dir)?;
-        let exe = std::env::current_exe()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| "kaede".to_string());
         let unit_path = cfg_dir.join("kaede-agentd.service");
         let unit = build_systemd_user_unit(&exe);
         std::fs::write(&unit_path, unit)?;
@@ -574,17 +861,19 @@ async fn cmd_init(paths: &KaedePaths, force: bool) -> anyhow::Result<()> {
             .args(["--user", "daemon-reload"])
             .status()
             .is_ok_and(|s| s.success());
-        let enable_ok = Command::new("systemctl")
-            .args(["--user", "enable", "kaede-agentd.service", "kaede-watchdog.service"])
-            .status()
-            .is_ok_and(|s| s.success());
-        if reload_ok && enable_ok {
+        let enable_ok = reload_ok
+            && Command::new("systemctl")
+                .args(["--user", "enable", "kaede-agentd.service", "kaede-watchdog.service"])
+                .status()
+                .is_ok_and(|s| s.success());
+        if enable_ok {
             let _ = Command::new("systemctl")
                 .args(["--user", "start", "kaede-watchdog.service"])
                 .status();
             println!("Enabled kaede-agentd.service and kaede-watchdog.service in systemd user manager");
         }
-        if let Ok(user) = std::env::var("USER")
+        if reload_ok
+            && let Ok(user) = std::env::var("USER")
             && !user.trim().is_empty()
         {
             match Command::new("loginctl")
@@ -601,6 +890,7 @@ async fn cmd_init(paths: &KaedePaths, force: bool) -> anyhow::Result<()> {
         }
     }
 
+    println!("\nNext: run `kaede doctor` to check setup, then `kaede` to start.");
     Ok(())
 }
 
@@ -608,7 +898,7 @@ fn build_systemd_user_unit(exe: &str) -> String {
     format!(
         "[Unit]\n\
          Description=Kaede Agent Daemon\n\
-         After=network-online.target\n\
+         After=network-online.target qdrant.service kaede-qdrant.service\n\
          \n\
          [Service]\n\
          Type=simple\n\
@@ -794,12 +1084,50 @@ async fn cmd_memory(
     paths: &KaedePaths,
     action: MemoryCmd,
 ) -> anyhow::Result<()> {
+    match action {
+        MemoryCmd::Mcp { read_only } => {
+            return mcp_memory::run_mcp_stdio(cfg, paths, read_only).await;
+        }
+        MemoryCmd::Service => {
+            return kaede_agentd::embed_server::run_standalone_embed_service(
+                cfg.clone(),
+                paths.clone(),
+            )
+            .await;
+        }
+        MemoryCmd::Install => {
+            return setup::ensure_memory_stack(&cfg.memory, paths).await;
+        }
+        MemoryCmd::SetupMcp => {
+            let exe = std::env::current_exe()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "kaede".to_string());
+            let actions = setup::configure_external_mcp_clients(&exe)?;
+            if actions.is_empty() {
+                println!("No supported external coding agents found (~/.claude.json, ~/.codex/config.toml, ~/.gemini/config/mcp_config.json, ~/.config/opencode/opencode.jsonc).");
+            } else {
+                for a in actions {
+                    println!("{a}");
+                }
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+
     let env_map = cfg.load_env_map(paths);
     let q_key = cfg.resolve_secret(&cfg.memory.qdrant_api_key, &cfg.memory.qdrant_api_key_env, &env_map);
     let e_key = cfg.resolve_secret(&cfg.memory.embed_api_key, &cfg.memory.embed_api_key_env, &env_map);
-    let mem = KaedeMemory::open(cfg.memory.clone(), &paths.memory_db, q_key, e_key)?;
+    let mem = KaedeMemory::open_with_vault(
+        cfg.memory.clone(),
+        &paths.vault_db,
+        &paths.vault_key,
+        q_key,
+        e_key,
+    )?;
 
     match action {
+        MemoryCmd::Mcp { .. } | MemoryCmd::Service | MemoryCmd::Install | MemoryCmd::SetupMcp => unreachable!(),
         MemoryCmd::Recall {
             query,
             limit,
@@ -856,9 +1184,136 @@ async fn cmd_memory(
                 println!("  {old} -> {new_id} (sim={sim:.4}, {reason})");
             }
         }
+        MemoryCmd::Workflows { limit } => {
+            let list = mem.list_workflows(limit).await?;
+            if list.is_empty() {
+                println!("No saved workflows yet.");
+            } else {
+                for w in list {
+                    println!(
+                        "{} [{}] {} | steps={} rev={} runs={}",
+                        w.id, w.kind, w.title, w.steps_count, w.revision, w.runs
+                    );
+                }
+            }
+        }
         MemoryCmd::Stats => {
             let st = mem.stats().await?;
             println!("{}", serde_json::to_string_pretty(&st)?);
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_vault(
+    cfg: &AgentConfig,
+    paths: &KaedePaths,
+    action: VaultCmd,
+) -> anyhow::Result<()> {
+    let env_map = cfg.load_env_map(paths);
+    let q_key = cfg.resolve_secret(&cfg.memory.qdrant_api_key, &cfg.memory.qdrant_api_key_env, &env_map);
+    let e_key = cfg.resolve_secret(&cfg.memory.embed_api_key, &cfg.memory.embed_api_key_env, &env_map);
+    let mem = KaedeMemory::open_with_vault(
+        cfg.memory.clone(),
+        &paths.vault_db,
+        &paths.vault_key,
+        q_key,
+        e_key,
+    )?;
+
+    match action {
+        VaultCmd::Tree { category } => {
+            println!("{}", mem.credential_tree(category.as_deref())?);
+        }
+        VaultCmd::Find {
+            query,
+            category,
+            service,
+            linked_id,
+        } => {
+            let list = mem.find_credentials(
+                query.as_deref(),
+                category.as_deref(),
+                service.as_deref(),
+                linked_id.as_deref(),
+                50,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&list)?);
+        }
+        VaultCmd::Add {
+            service,
+            secret,
+            category,
+            label,
+            kind,
+            username,
+            url,
+            notes,
+            tags,
+            link,
+        } => {
+            let saved = mem
+                .save_credential(CredentialSaveRequest {
+                    id: None,
+                    category,
+                    service,
+                    label,
+                    kind: Some(kind),
+                    username,
+                    secret,
+                    url,
+                    notes,
+                    tags,
+                    entities: Vec::new(),
+                    linked_ids: link,
+                })
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&saved)?);
+        }
+        VaultCmd::Get { id } => match mem.get_credential_secret(&id)? {
+            Some(sec) => println!("{}", serde_json::to_string_pretty(&sec)?),
+            None => bail!("No credential found with id '{id}'"),
+        },
+        VaultCmd::Update {
+            id,
+            label,
+            username,
+            secret,
+            notes,
+            tags,
+        } => match mem
+            .update_credential(CredentialUpdateRequest {
+                id: id.clone(),
+                category: None,
+                service: None,
+                label,
+                kind: None,
+                username,
+                secret,
+                url: None,
+                notes,
+                tags,
+                entities: None,
+                linked_ids: None,
+            })
+            .await?
+        {
+            Some(updated) => println!("{}", serde_json::to_string_pretty(&updated)?),
+            None => bail!("No credential found with id '{id}'"),
+        },
+        VaultCmd::Link { id, target_id } => {
+            if mem.link_credential(&id, &target_id).await? {
+                println!("Linked {id} -> {target_id}");
+            } else {
+                bail!("No credential found with id '{id}'");
+            }
+        }
+        VaultCmd::Delete { id } => {
+            if mem.delete_credential(&id).await? {
+                println!("Deleted credential {id}");
+            } else {
+                bail!("No credential found with id '{id}'");
+            }
         }
     }
     Ok(())
@@ -912,19 +1367,17 @@ fn cmd_whatsapp(cfg: &AgentConfig, paths: &KaedePaths, action: WhatsappCmd) -> a
     match action {
         WhatsappCmd::Pair => {
             paths.ensure_dirs()?;
-            let status = Command::new(&cfg.channels.whatsapp.bridge_bin)
+            let bridge = kaede_agentd::channels::whatsapp::resolve_bridge_bin(
+                &cfg.channels.whatsapp.bridge_bin,
+            );
+            let status = Command::new(&bridge)
                 .args([
                     "--pair",
                     "--db",
                     &paths.wa_data_dir.join("whatsmeow.db").display().to_string(),
                 ])
                 .status()
-                .with_context(|| {
-                    format!(
-                        "failed to launch WhatsApp bridge '{}'",
-                        cfg.channels.whatsapp.bridge_bin
-                    )
-                })?;
+                .with_context(|| format!("failed to launch WhatsApp bridge '{bridge}'"))?;
             if !status.success() {
                 bail!("WhatsApp bridge exited with {status}");
             }
@@ -1013,19 +1466,68 @@ async fn cmd_doctor(cfg: &AgentConfig, paths: &KaedePaths) -> anyhow::Result<()>
     println!("Provider: {} ({}) model={}", cfg.provider.name, cfg.provider.base_url, cfg.provider.model);
 
     let llm_key = cfg.resolve_secret(&cfg.provider.api_key, &cfg.provider.api_key_env, &env_map);
-    println!("LLM API key configured: {}", !llm_key.is_empty());
+    println!(
+        "LLM API key configured: {}",
+        if is_local_provider(&cfg.provider.base_url) {
+            "not required (local endpoint)".to_string()
+        } else {
+            (!llm_key.is_empty()).to_string()
+        }
+    );
 
     let q_key = cfg.resolve_secret(&cfg.memory.qdrant_api_key, &cfg.memory.qdrant_api_key_env, &env_map);
     let e_key = cfg.resolve_secret(&cfg.memory.embed_api_key, &cfg.memory.embed_api_key_env, &env_map);
-    match KaedeMemory::open(cfg.memory.clone(), &paths.memory_db, q_key, e_key) {
-        Ok(mem) => match mem.stats().await {
-            Ok(st) => println!(
-                "Kaede Memory: OK (backend={}, collection={}, points={}, entities={})",
-                st.backend, st.collection, st.total_points, st.entities_count
-            ),
-            Err(err) => println!("Kaede Memory: ERROR ({err:#})"),
-        },
-        Err(err) => println!("Kaede Memory init ERROR: {err:#}"),
+    match KaedeMemory::open_with_vault(
+        cfg.memory.clone(),
+        &paths.vault_db,
+        &paths.vault_key,
+        q_key,
+        e_key,
+    ) {
+        Ok(mem) => {
+            let qdrant_ok = setup::probe_url_ok(&setup::qdrant_collections_url(&cfg.memory.qdrant_url), 800).await;
+            println!("Qdrant ({}): {}", cfg.memory.qdrant_url, if qdrant_ok { "OK" } else { "DOWN" });
+            match mem.stats().await {
+                Ok(st) => println!(
+                    "Kaede Memory: OK (backend={}, embed={}, collection={}, points={}, entities={})",
+                    st.backend, cfg.memory.embed_provider, st.collection, st.total_points, st.entities_count
+                ),
+                Err(err) => println!("Kaede Memory: ERROR ({err:#})"),
+            }
+            let cached = kaede_memory::embeddings::find_cached_snapshot(
+                &kaede_memory::embeddings::fastembed_cache_root(),
+                &cfg.memory.embed_model,
+            );
+            println!(
+                "FastEmbed Model ({}): {}",
+                cfg.memory.embed_model,
+                cached
+                    .as_ref()
+                    .map(|p| format!("cached ({})", p.display()))
+                    .unwrap_or_else(|| "not cached yet (run `kaede memory install`)".to_string())
+            );
+            match mem.find_credentials(None, None, None, None, 100) {
+                Ok(creds) => println!(
+                    "Credential Vault: OK (entries={}, key_present={})",
+                    creds.len(),
+                    paths.vault_key.exists()
+                ),
+                Err(err) => println!("Credential Vault: ERROR ({err:#})"),
+            }
+        }
+        Err(err) => println!("Kaede Memory / Vault init ERROR: {err:#}"),
+    }
+    println!("Built-in Tools: native memory_* + workflow + credential (direct to Qdrant+KaedeMemory), codebase graph, web_search, web_fetch");
+    for st in setup::inspect_external_mcp_clients() {
+        println!(
+            "External Agent MCP ({}): {}",
+            st.agent_name,
+            if st.configured {
+                format!("configured ({})", st.server_name.as_deref().unwrap_or("mcp"))
+            } else {
+                format!("not configured in {} (run `kaede memory setup-mcp`)", st.config_path.display())
+            }
+        );
     }
 
     let daemon_sock = cfg
@@ -1085,9 +1587,10 @@ async fn cmd_doctor(cfg: &AgentConfig, paths: &KaedePaths) -> anyhow::Result<()>
             Err(err) => println!("  Discord API check error: {err:#}"),
         }
     }
+    let wa_bin = kaede_agentd::channels::whatsapp::resolve_bridge_bin(&cfg.channels.whatsapp.bridge_bin);
     println!(
         "WhatsApp: enabled={}, bridge_bin={}",
-        cfg.channels.whatsapp.enabled, cfg.channels.whatsapp.bridge_bin
+        cfg.channels.whatsapp.enabled, wa_bin
     );
 
     Ok(())
@@ -1099,13 +1602,13 @@ mod tests {
 
     #[test]
     fn systemd_user_unit_includes_local_bin_path_and_default_target() {
-        let unit = build_systemd_user_unit("/home/maple/.local/bin/kaede");
+        let unit = build_systemd_user_unit("/opt/kaede/bin/kaede");
         assert!(unit.contains("Environment=PATH=%h/.local/bin:%h/.cargo/bin:"));
-        assert!(unit.contains("ExecStart=/home/maple/.local/bin/kaede daemon"));
+        assert!(unit.contains("ExecStart=/opt/kaede/bin/kaede daemon"));
         assert!(unit.contains("WantedBy=default.target"));
 
-        let wd = build_watchdog_systemd_unit("/home/maple/.local/bin/kaede");
-        assert!(wd.contains("ExecStart=/home/maple/.local/bin/kaede watchdog --interval-secs 10"));
+        let wd = build_watchdog_systemd_unit("/opt/kaede/bin/kaede");
+        assert!(wd.contains("ExecStart=/opt/kaede/bin/kaede watchdog --interval-secs 10"));
         assert!(wd.contains("WantedBy=default.target"));
     }
 }

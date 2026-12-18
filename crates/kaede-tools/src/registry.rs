@@ -1,8 +1,9 @@
 use crate::mcp::McpManager;
 use crate::native::{
-    EditOp, JobManager, edit_file_exact, edit_file_multi, find_files_in_dir,
-    generate_unified_diff, grep_in_dir, read_file_lines, resolve_path,
-    run_bash_foreground_interruptible, web_fetch_url, write_file_content,
+    EditOp, FindFilesOptions, GrepOptions, JobManager, WebFetchOptions, edit_file_exact,
+    edit_file_multi, find_files_with_options, generate_unified_diff, grep_search_with_options,
+    read_file_range, resolve_path, run_bash_foreground_interruptible, web_fetch_with_options,
+    web_search, write_file_content,
 };
 use anyhow::{Context, bail};
 use async_trait::async_trait;
@@ -60,7 +61,7 @@ pub struct ToolOutput {
 }
 
 impl ToolOutput {
-    fn ok(text: String) -> Self {
+    pub fn ok(text: String) -> Self {
         Self {
             text,
             ok: true,
@@ -249,35 +250,39 @@ impl ToolRegistry {
         crate::bash_intercept::detect(command, cwd, |path| cb.is_indexed_file(path))
     }
 
-    /// search_graph acotado al fichero del grep original.
+    /// grep acotado al fichero original en proceso (sin falsos negativos del grafo).
     async fn run_intercepted_search(
         &self,
+        raw_cmd: &str,
         query: &str,
         file: &str,
         cwd: &std::path::Path,
     ) -> anyhow::Result<String> {
-        let cb = self.codebase.as_ref().context("grafo no disponible")?;
-        // `project` explicito: la raiz del repo del comando, no el cwd de la
-        // sesion. Sin esto, con varios proyectos indexados la resolucion
-        // fallaba con "No pude determinar el proyecto".
-        let args = serde_json::json!({
-            "query": query,
-            "limit": 40,
-            "project": cwd.display().to_string()
+        let target_path = resolve_path(file, cwd);
+        let case_insensitive = raw_cmd.split_whitespace().any(|tok| {
+            tok.starts_with('-')
+                && !tok.starts_with("--")
+                && tok[1..].chars().all(|c| c == 'i' || c == 'n')
+                && tok[1..].contains('i')
         });
-        let raw = cb.call("search_graph", &args, cwd).await?;
-        // Filtrar al fichero que pidio el grep, para no devolver ruido de otros.
-        let filtered: Vec<&str> = raw
-            .lines()
-            .filter(|l| l.contains(file) || l.trim_start().starts_with("crates/") || l.trim_start().starts_with("src/"))
-            .collect();
-        if filtered.is_empty() {
-            return Ok(raw);
-        }
-        Ok(filtered.join("\n"))
+        let lines = grep_search_with_options(
+            &target_path,
+            &GrepOptions {
+                pattern: query.to_string(),
+                is_regex: false,
+                case_insensitive,
+                limit: 120,
+                context_lines: 0,
+                file_pattern: None,
+                tail: false,
+            },
+        )?;
+        Ok(format!(
+            "[interceptado: grep -> grep_search({file})]\n{lines}"
+        ))
     }
 
-    /// get_code_snippet del simbolo que cubre el rango del sed.
+    /// Lectura directa acotada en proceso para `sed -n 'start,endp' file`.
     async fn run_intercepted_snippet(
         &self,
         file: &str,
@@ -285,33 +290,11 @@ impl ToolRegistry {
         end: usize,
         cwd: &std::path::Path,
     ) -> anyhow::Result<String> {
-        let cb = self.codebase.as_ref().context("grafo no disponible")?;
-        // Buscar el simbolo del fichero que contiene la linea `start`.
-        //
-        // `file_outline` es una tool de SISTEMA (system_tools), no del grafo:
-        // pedirsela a `cb.call` devolvia "tool de grafo desconocida" y el
-        // comando caia al bash original, ensuciando el log en cada lectura.
-        let args = serde_json::json!({ "path": file });
-        let outline = crate::system_tools::call("file_outline", &args, cwd).await?;
-        for line in outline.lines() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 3
-                && let Ok(ln) = parts[0].parse::<usize>()
-                && ln <= start
-            {
-                let name = parts[2];
-                let snip_args = serde_json::json!({
-                    "qualified_name": name,
-                    "project": cwd.display().to_string()
-                });
-                if let Ok(body) = cb.call("get_code_snippet", &snip_args, cwd).await {
-                    return Ok(format!(
-                        "[interceptado: sed -n '{start},{end}p' {file} -> get_code_snippet({name})]\n{body}"
-                    ));
-                }
-            }
-        }
-        anyhow::bail!("no se encontro simbolo que cubra la linea {start}")
+        let target_path = resolve_path(file, cwd);
+        let body = read_file_range(&target_path, Some(start), Some(end), None)?;
+        Ok(format!(
+            "[interceptado: sed -n '{start},{end}p' {file} -> read_file]\n{body}"
+        ))
     }
 
     /// file_outline del fichero del cat|head.
@@ -357,25 +340,31 @@ impl ToolRegistry {
         let mut defs = vec![
             tool_def(
                 "find_files",
-                "List files under a workspace directory matching an optional regex.",
+                "Recursively find files or directories matching an optional glob (`*.dart`, `*.rs`) or regex pattern with optional `max_depth`.",
                 json!({
                     "type": "object",
                     "properties": {
                         "path": { "type": "string" },
-                        "pattern": { "type": "string" },
+                        "pattern": { "type": "string", "description": "Optional glob ('*.dart', '*player*') or regex pattern." },
+                        "kind": { "type": "string", "enum": ["file", "dir", "all"], "description": "Default file." },
+                        "max_depth": { "type": "integer", "description": "Optional traversal depth 1-20." },
                         "limit": { "type": "integer" }
                     }
                 }),
             ),
             tool_def(
                 "grep_search",
-                "Search file contents using literal or regex pattern matching.",
+                "Search file or directory contents using literal or regex matching with optional case-insensitive search, context lines, filename glob filter, and tail mode.",
                 json!({
                     "type": "object",
                     "properties": {
                         "pattern": { "type": "string" },
-                        "path": { "type": "string" },
+                        "path": { "type": "string", "description": "File or directory to search (default session cwd)." },
                         "regex": { "type": "boolean" },
+                        "case_insensitive": { "type": "boolean" },
+                        "context_lines": { "type": "integer", "description": "Lines of before/after context (0-10)." },
+                        "file_pattern": { "type": "string", "description": "Filter files by glob or substring (e.g. '*.rs', 'telegram.rs')." },
+                        "tail": { "type": "boolean", "description": "Return the last `limit` matches instead of the first `limit`." },
                         "limit": { "type": "integer" }
                     },
                     "required": ["pattern"]
@@ -383,17 +372,26 @@ impl ToolRegistry {
             ),
             tool_def(
                 "read_file",
-                "Read bounded line ranges from a text file, or load a local image file cleanly for visual inspection.",
+                "Read bounded line ranges (or trailing tail_lines) from a text file, or load a local image file cleanly for visual inspection.",
                 json!({
                     "type": "object",
                     "properties": {
                         "path": { "type": "string" },
                         "start_line": { "type": "integer" },
-                        "end_line": { "type": "integer" }
+                        "end_line": { "type": "integer" },
+                        "tail_lines": { "type": "integer", "description": "Read the last N lines of a file when start_line/end_line are omitted." }
                     },
                     "required": ["path"]
                 }),
             ),
+            {
+                let (name, desc, schema) = crate::fs_tools::tool_definition();
+                tool_def(name, desc, schema)
+            },
+            {
+                let (name, desc, schema) = crate::proc_tools::tool_definition();
+                tool_def(name, desc, schema)
+            },
             tool_def(
                 "view_image",
                 "Load and inspect a local image or screenshot (PNG/JPEG/WebP/GIF) directly with vision. Automatically downsizes and compresses oversized images for the provider. Never use send_media to see images yourself.",
@@ -407,13 +405,29 @@ impl ToolRegistry {
             ),
             tool_def(
                 "web_fetch",
-                "Fetch a URL using Obscura or HTTP fallback and return cleaned text.",
+                "Fetch a URL using built-in HTML-to-Markdown/HTTP client (or local Obscura when present). Supports JSON/plain APIs, raw=true, custom method/headers/body.",
                 json!({
                     "type": "object",
                     "properties": {
-                        "url": { "type": "string" }
+                        "url": { "type": "string" },
+                        "raw": { "type": "boolean", "description": "Return response body without HTML-to-text conversion (automatic for JSON/plain text)." },
+                        "method": { "type": "string", "description": "HTTP method (default GET)." },
+                        "headers": { "type": "object", "description": "Optional HTTP headers map." },
+                        "body": { "type": "string", "description": "Optional request body." }
                     },
                     "required": ["url"]
+                }),
+            ),
+            tool_def(
+                "web_search",
+                "Search the web natively (zero API keys required) for official documentation, error messages, API changes, or online resources; returns titles, URLs, and snippets.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Concise search query." },
+                        "limit": { "type": "integer", "description": "Max results (default 6, max 12)." }
+                    },
+                    "required": ["query"]
                 }),
             ),
         ];
@@ -422,12 +436,13 @@ impl ToolRegistry {
             defs.extend([
                 tool_def(
                     "bash",
-                    "Execute a shell command in foreground or manage background jobs (run/spawn/status/send_input/list/kill).",
+                    "Execute a shell command in foreground or manage background jobs (run/spawn/status/send_input/list/kill). Do NOT use bash for `ls`/`find`/`stat` (use `list_dir` or `find_files`), `grep`/`rg` (use `grep_search`), `cat`/`head`/`tail`/`sed` (use `read_file` or `file_outline`), or `ps`/`pgrep`/`pkill`/`sleep` wait loops (use `proc_inspect`).",
                     json!({
                         "type": "object",
                         "properties": {
                             "command": { "type": "string" },
                             "action": { "type": "string", "enum": ["run", "spawn", "status", "send_input", "list", "kill"] },
+                            "cwd": { "type": "string", "description": "Optional working directory override for run/spawn (avoids `cd dir && ...`)." },
                             "job_id": { "type": "string" },
                             "input": { "type": "string" },
                             "timeout_secs": { "type": "integer" }
@@ -528,7 +543,7 @@ impl ToolRegistry {
                     json!({
                         "type": "object",
                         "properties": {
-                            "kind": { "type": "string", "enum": ["fact", "preference", "profile", "decision", "problem", "procedure", "trace", "doc"] },
+                            "kind": { "type": "string", "enum": ["fact", "preference", "profile", "decision", "problem", "procedure", "workflow", "trace", "doc"] },
                             "text": { "type": "string" },
                             "summary": { "type": "string" },
                             "scope": { "type": "string" },
@@ -571,6 +586,14 @@ impl ToolRegistry {
                         }
                     }),
                 ),
+                {
+                    let (name, desc, schema) = crate::workflow_tool::tool_definition();
+                    tool_def(name, desc, schema)
+                },
+                {
+                    let (name, desc, schema) = crate::credential_tool::tool_definition();
+                    tool_def(name, desc, schema)
+                },
             ]);
         }
 
@@ -657,7 +680,15 @@ impl ToolRegistry {
             if policy.depth == 0 {
                 defs.push(tool_def(
                     "update_steps",
-                    "Show or update the live graphical task checklist shown to the user.",
+                    "Show or update the live graphical task checklist shown to the user. \
+                     Use it for ANY non-trivial task and split the work into many atomic, \
+                     independently verifiable steps (no 12-step ceiling; the configured limit is generous). \
+                     Each title must be a natural-language OUTCOME, never a shell command, flag, or tool name \
+                     ('Compilar el daemon y confirmar que arranca', not 'cargo build'). \
+                     Keep exactly one step in_progress and mark steps done only after verifying them. \
+                     The system always appends a final step to evaluate and persist learnings in Kaede Memory; \
+                     complete it with memory_write/memory_update (or mark it skipped if nothing is durable) \
+                     before the final answer.",
                     json!({
                         "type": "object",
                         "properties": {
@@ -685,7 +716,7 @@ impl ToolRegistry {
                     json!({
                         "type": "object",
                         "properties": {
-                            "title": { "type": "string", "description": "Short clear session name (e.g. 'AniMaple RAM profiling')" }
+                            "title": { "type": "string", "description": "Short clear session name (e.g. 'Memory profiling run')" }
                         },
                         "required": ["title"]
                     }),
@@ -857,7 +888,8 @@ impl ToolRegistry {
                 }
                 let start = args.get("start_line").and_then(|v| v.as_u64()).map(|v| v as usize);
                 let end = args.get("end_line").and_then(|v| v.as_u64()).map(|v| v as usize);
-                Ok(ToolOutput::ok(read_file_lines(&path, start, end)?))
+                let tail = args.get("tail_lines").and_then(|v| v.as_u64()).map(|v| v as usize);
+                Ok(ToolOutput::ok(read_file_range(&path, start, end, tail)?))
             }
             "view_image" => {
                 let raw_path = req_str(&args, "path")?;
@@ -922,9 +954,26 @@ impl ToolRegistry {
                     .and_then(|v| v.as_str())
                     .map(|p| resolve_path(p, &ctx.cwd))
                     .unwrap_or_else(|| ctx.cwd.clone());
-                let pattern = args.get("pattern").and_then(|v| v.as_str());
+                let pattern = args.get("pattern").and_then(|v| v.as_str()).map(str::to_string);
+                let kind = args
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("file")
+                    .to_string();
+                let max_depth = args
+                    .get("max_depth")
+                    .and_then(|v| v.as_u64())
+                    .map(|d| d as usize);
                 let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(150) as usize;
-                Ok(ToolOutput::ok(find_files_in_dir(&root, pattern, limit.clamp(1, 500))?))
+                Ok(ToolOutput::ok(find_files_with_options(
+                    &root,
+                    &FindFilesOptions {
+                        pattern,
+                        limit: limit.clamp(1, 500),
+                        max_depth,
+                        kind,
+                    },
+                )?))
             }
             "grep_search" => {
                 let pattern = req_str(&args, "pattern")?;
@@ -933,25 +982,55 @@ impl ToolRegistry {
                     .and_then(|v| v.as_str())
                     .map(|p| resolve_path(p, &ctx.cwd))
                     .unwrap_or_else(|| ctx.cwd.clone());
-                let regex = args.get("regex").and_then(|v| v.as_bool()).unwrap_or(false);
+                let is_regex = args.get("regex").and_then(|v| v.as_bool()).unwrap_or(false);
+                let case_insensitive = args
+                    .get("case_insensitive")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let context_lines = args
+                    .get("context_lines")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                let file_pattern = args
+                    .get("file_pattern")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let tail = args.get("tail").and_then(|v| v.as_bool()).unwrap_or(false);
                 let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
-                Ok(ToolOutput::ok(grep_in_dir(
+                Ok(ToolOutput::ok(grep_search_with_options(
                     &root,
-                    pattern,
-                    regex,
-                    limit.clamp(1, 400),
+                    &GrepOptions {
+                        pattern: pattern.to_string(),
+                        is_regex,
+                        case_insensitive,
+                        limit: limit.clamp(1, 500),
+                        context_lines,
+                        file_pattern,
+                        tail,
+                    },
                 )?))
             }
             "bash" => {
                 if ctx.read_only {
                     bail!("bash disabled in read-only subagent");
                 }
-                // Intercepcion conservadora: si el comando es un patron
-                // inequivoco con equivalente nativo Y el fichero pertenece a un
-                // proyecto indexado, se ejecuta la tool nativa. En modo
-                // observacion solo se registra, sin sustituir.
+                let effective_cwd = match args.get("cwd").and_then(|v| v.as_str()) {
+                    Some(raw) if !raw.trim().is_empty() => {
+                        let resolved = resolve_path(raw.trim(), &ctx.cwd);
+                        if !resolved.is_dir() {
+                            bail!(
+                                "bash cwd does not exist or is not a directory: {}",
+                                resolved.display()
+                            );
+                        }
+                        resolved
+                    }
+                    _ => ctx.cwd.clone(),
+                };
                 if let Some(cmd) = args.get("command").and_then(|v| v.as_str())
-                    && let Some(interception) = self.detect_interception(cmd, &ctx.cwd)
+                    && let Some(interception) = self.detect_interception(cmd, &effective_cwd)
                 {
                     if self.cfg.tools.intercept_bash {
                         tracing::info!(
@@ -959,13 +1038,10 @@ impl ToolRegistry {
                             tool = interception.tool_name(),
                             "bash interceptado -> tool nativa"
                         );
-                        // El repo sale del prefijo `cd X &&` del propio comando,
-                        // no del cwd de la sesion: el agente suele trabajar desde
-                        // $HOME y apuntar al repo en el comando.
                         let repo = std::path::PathBuf::from(interception.repo());
                         let text = match interception {
                             crate::bash_intercept::Interception::SearchGraph { query, file, .. } => {
-                                self.run_intercepted_search(&query, &file, &repo).await
+                                self.run_intercepted_search(cmd, &query, &file, &repo).await
                             }
                             crate::bash_intercept::Interception::CodeSnippet { file, start, end, .. } => {
                                 self.run_intercepted_snippet(&file, start, end, &repo).await
@@ -977,10 +1053,9 @@ impl ToolRegistry {
                         match text {
                             Ok(text) => return Ok(ToolOutput::ok(text)),
                             Err(err) => {
-                                // Si la tool nativa falla, se cae al bash original.
                                 tracing::warn!(
                                     command = %cmd,
-                                    cwd = %ctx.cwd.display(),
+                                    cwd = %effective_cwd.display(),
                                     error = %err,
                                     "intercepcion fallo, ejecutando bash original"
                                 );
@@ -1007,7 +1082,7 @@ impl ToolRegistry {
                             .unwrap_or(self.cfg.tools.shell_timeout_secs);
                         let (out, yielded) = run_bash_foreground_interruptible(
                             cmd,
-                            &ctx.cwd,
+                            &effective_cwd,
                             timeout,
                             ctx.cancel.as_ref(),
                             &self.jobs,
@@ -1023,7 +1098,7 @@ impl ToolRegistry {
                         let cmd = req_str(&args, "command")?;
                         let id = self
                             .jobs
-                            .spawn_for_session(cmd, &ctx.cwd, Some(&ctx.session_id))
+                            .spawn_for_session(cmd, &effective_cwd, Some(&ctx.session_id))
                             .await?;
                         if let Some(ref cb) = self.callbacks {
                             cb.notify_background_tasks(&ctx.session_id).await;
@@ -1048,7 +1123,9 @@ impl ToolRegistry {
                         }
                         Ok(ToolOutput::ok(msg))
                     }
-                    other => bail!("unknown bash action '{other}'"),
+                    other => bail!(
+                        "unknown bash action '{other}'. Valid actions: run, spawn, status, send_input, list, kill. Pass the shell command in `command` (not `action`)."
+                    ),
                 }
             }
             "manage_task" => {
@@ -1078,10 +1155,44 @@ impl ToolRegistry {
                     other => bail!("unknown manage_task action '{other}'"),
                 }
             }
+            "web_search" => {
+                let query = req_str(&args, "query")?;
+                let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(6) as usize;
+                Ok(ToolOutput::ok(
+                    web_search(query, limit, &self.cfg.tools.web_search_url).await?,
+                ))
+            }
+            "workflow" => crate::workflow_tool::call(&self.memory, &args).await,
+            "credential" => crate::credential_tool::call(&self.memory, &args).await,
             "web_fetch" => {
                 let url = req_str(&args, "url")?;
+                let raw = args.get("raw").and_then(|v| v.as_bool()).unwrap_or(false);
+                let method = args
+                    .get("method")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("GET")
+                    .to_string();
+                let body = args.get("body").and_then(|v| v.as_str()).map(str::to_string);
+                let mut headers = std::collections::HashMap::new();
+                if let Some(obj) = args.get("headers").and_then(|v| v.as_object()) {
+                    for (k, v) in obj {
+                        if let Some(s) = v.as_str() {
+                            headers.insert(k.clone(), s.to_string());
+                        }
+                    }
+                }
                 Ok(ToolOutput::ok(
-                    web_fetch_url(url, &self.cfg.tools.obscura_bin).await?,
+                    web_fetch_with_options(
+                        url,
+                        &self.cfg.tools.obscura_bin,
+                        &WebFetchOptions {
+                            raw,
+                            method,
+                            headers,
+                            body,
+                        },
+                    )
+                    .await?,
                 ))
             }
             "send_media" => {
@@ -1089,6 +1200,9 @@ impl ToolRegistry {
                 let path = resolve_path(raw_path, &ctx.cwd);
                 if !path.exists() {
                     bail!("media path does not exist: {}", path.display());
+                }
+                if path.is_dir() {
+                    bail!("cannot send directory as media: {}", path.display());
                 }
                 let kind = args
                     .get("kind")
@@ -1134,6 +1248,7 @@ impl ToolRegistry {
             "memory_write" => {
                 let kind = req_str(&args, "kind")?.to_string();
                 let text = req_str(&args, "text")?.to_string();
+                let secret_hint = kaede_memory::contains_possible_secret(&text);
                 let res = self
                     .memory
                     .write_node(WriteRequest {
@@ -1161,6 +1276,12 @@ impl ToolRegistry {
                     return Ok(ToolOutput::ok(format!("Already stored, id={}", res.id)));
                 }
                 let mut msg = format!("Stored {}, id={}", res.kind, res.id);
+                if let Some(hint) = secret_hint {
+                    msg.push_str(&format!(
+                        "\n[security] Detected possible plaintext secret ({hint}). Prefer `credential(action=\"save\", linked_ids=\"{}\")` so passwords/tokens stay encrypted in the vault.",
+                        res.id
+                    ));
+                }
                 if let Some(ref old) = res.superseded {
                     msg.push_str(&format!("\nSuperseded {old} (same subject, older)."));
                 }
@@ -1279,8 +1400,13 @@ impl ToolRegistry {
                     .get("steps")
                     .and_then(|v| v.as_array())
                     .context("missing required 'steps' array")?;
-                if arr.len() > 12 {
-                    bail!("maximum 12 steps allowed, got {}", arr.len());
+                let policy = self.cfg.tools.step_policy();
+                if arr.len() > kaede_core::steps::HARD_MAX_STEPS {
+                    bail!(
+                        "maximum {} steps allowed, got {}",
+                        kaede_core::steps::HARD_MAX_STEPS,
+                        arr.len()
+                    );
                 }
                 let mut steps = Vec::with_capacity(arr.len());
                 for item in arr {
@@ -1299,7 +1425,14 @@ impl ToolRegistry {
                     };
                     steps.push(StepItem { title, status });
                 }
-                Ok(ToolOutput::ok(cb.update_steps(&ctx.session_id, steps).await?))
+                // Validacion y completado en un solo sitio: rechaza pasos que
+                // son comandos, aplica el techo configurable y garantiza que el
+                // ultimo paso sea evaluar/guardar en memoria.
+                let normalized = kaede_core::steps::normalize_steps(steps, &policy)
+                    .map_err(|err| anyhow::anyhow!(err))?;
+                let mut out = cb.update_steps(&ctx.session_id, normalized.steps.clone()).await?;
+                out.push_str(&normalized.notes(self.cfg.tools.min_plan_steps));
+                Ok(ToolOutput::ok(out))
             }
             "rename_session" => {
                 let cb = self
@@ -1412,6 +1545,9 @@ impl ToolRegistry {
                     .and_then(|v| v.as_str())
                     .map(|p| resolve_path(p, &ctx.cwd))
                     .unwrap_or_else(|| ctx.cwd.clone());
+                if !cwd.is_dir() {
+                    bail!("subagent cwd does not exist or is not a directory: {}", cwd.display());
+                }
                 let res = cb
                     .invoke_subagent(
                         &ctx.session_id,
@@ -1489,6 +1625,11 @@ impl ToolRegistry {
                         .get("cwd")
                         .and_then(|v| v.as_str())
                         .map(|p| resolve_path(p, &ctx.cwd));
+                    if let Some(ref d) = cwd
+                        && !d.is_dir()
+                    {
+                        bail!("parallel_tasks cwd does not exist or is not a directory: {}", d.display());
+                    }
                     tasks.push(ParallelTaskSpec {
                         role,
                         type_name,
@@ -1530,6 +1671,9 @@ impl ToolRegistry {
                             .get("cron_expr")
                             .and_then(|v| v.as_str())
                             .map(str::to_string);
+                        if delay.is_none() && interval.is_none() && cron.is_none() {
+                            bail!("schedule action='create' requires delay_secs, interval_secs, or cron_expr");
+                        }
                         let one_shot = delay.is_some() && interval.is_none() && cron.is_none();
                         let res = cb
                             .schedule_job(&ctx.session_id, prompt, delay, interval, cron, one_shot)
@@ -1624,6 +1768,15 @@ impl ToolRegistry {
                 }
             }
             other => {
+                if other == "list_dir" {
+                    let text = crate::fs_tools::call(&args, &ctx.cwd)?;
+                    return Ok(ToolOutput::ok(text));
+                }
+                if other == "proc_inspect" {
+                    let text = crate::proc_tools::call(&args, ctx.read_only, ctx.cancel.as_ref())
+                        .await?;
+                    return Ok(ToolOutput::ok(text));
+                }
                 // json_query: consulta JSON sin Python.
                 if other == "json_query" {
                     let text = crate::json_query::call(&args, &ctx.cwd)?;
@@ -1675,22 +1828,37 @@ impl ToolRegistry {
         let blob_path = self.blobs_dir.join(format!("{}.txt", Uuid::new_v4()));
         let saved = std::fs::write(&blob_path, text).is_ok();
 
+        let budget = cap.saturating_sub(256);
+        let head_budget = (budget * 40) / 100;
+        let tail_budget = budget.saturating_sub(head_budget);
+
         let mut head = String::new();
         for ch in text.chars() {
-            if head.len() + ch.len_utf8() > cap.saturating_sub(256) {
+            if head.len() + ch.len_utf8() > head_budget {
                 break;
             }
             head.push(ch);
         }
-        if saved {
+        let mut tail_rev = String::new();
+        for ch in text.chars().rev() {
+            if tail_rev.len() + ch.len_utf8() > tail_budget {
+                break;
+            }
+            tail_rev.push(ch);
+        }
+        let tail: String = tail_rev.chars().rev().collect();
+        let omitted = text.len().saturating_sub(head.len() + tail.len());
+
+        let notice = if saved {
             format!(
-                "{head}\n\n[Truncated {} bytes -> full output saved at {}]",
+                "\n\n[... omitted {omitted} bytes of {} total -> full output at {} ...]\n\n",
                 text.len(),
                 blob_path.display()
             )
         } else {
-            format!("{head}\n\n[Truncated {} bytes]", text.len())
-        }
+            format!("\n\n[... omitted {omitted} bytes of {} total ...]\n\n", text.len())
+        };
+        format!("{head}{notice}{tail}")
     }
 }
 

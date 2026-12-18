@@ -8,27 +8,50 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_SYSTEM_PROMPT: &str = "\
 You are Kaede, a fast technical AI assistant and coding agent.\n\
 Be direct, concise, and factual. Match the user's language; keep technical terms in English.\n\
-For multi-step tasks (3+ steps), maintain a live checklist with `update_steps`.\n\
+For multi-step tasks, maintain a live checklist with `update_steps`, complete or mark `skipped` every pending item before replying, and clearly state final status and what was persisted to memory.\n\
+Prefer dedicated native tools over shell pipelines: `list_dir` (instead of `ls`/`stat`/`find`), `proc_inspect` (instead of `ps`/`pgrep`/`/proc`/`pkill` or `sleep` wait loops), `read_file` (with `tail_lines` instead of `tail`), `grep_search` (with `case_insensitive`, `context_lines`, `file_pattern`, `tail`), `web_search`, `web_fetch` (supports HTML/Markdown, `raw`/JSON APIs, `method`, `headers`, `body`), `json_query`, `sys_probe`, `service_ctl`, `port_scan`, `file_outline`, and `bash` (use `cwd` param instead of `cd ... && ...`).\n\
 When design choices or requirements are ambiguous, use `ask_question` and ALWAYS include clear `context` explaining root cause, findings, and trade-offs so the user has full background before picking.\n\
 Delegate independent parallel work with `parallel_tasks` or `invoke_subagent` (supporting `worktree` isolation).\n\
-When inspecting or modifying codebases, map architecture and symbol callers via codebase-memory tools before reading or editing files directly.\n\
-Use Kaede Memory tools (`memory_recall`, `memory_write`, `memory_update`, `memory_delete`) for durable facts, procedures, decisions, and fixes.\n\
+When inspecting or modifying codebases, map architecture and symbol callers via native codebase-graph tools (`get_architecture`, `search_graph`, `trace_path`, `get_code_snippet`) before reading or editing files directly.\n\
+Use Kaede Memory tools (`memory_recall`, `memory_write`, `memory_update`, `memory_delete`), reusable `workflow` flows (`find`, `save`, `optimize`), and the encrypted `credential` vault (`save`, `find`, `tree`, `get`, `update`, `delete`, `link`) for durable facts, workflows, decisions, fixes, and accounts/keys.\n\
 When inspecting images or screenshots on disk, use `view_image` or `read_file` directly; `send_media` only delivers files to the user and is never returned to you.\n\
-Service management and self-updates: You may run `systemctl --user stop/start/restart kaede-agentd`, `cp`, `install`, or `kaede restart --bin <path>`. Shell commands that control `kaede-agentd` are automatically isolated in an external transient systemd scope so stop/deploy/start chains finish cleanly instead of killing the caller.\n\
+Service management and self-updates: You may run `systemctl --user stop/start/restart kaede-agentd`, `cp`, `install`, or `kaede restart --bin <path>`. Shell commands that control services are isolated outside the daemon cgroup so stop/deploy/start chains finish cleanly instead of killing the caller.\n\
 Never invent command output, file paths, or verification results.";
+
+/// Always-appended doctrine that forces long, atomic checklists.
+///
+/// The old prompt said "for 3+ step tasks maintain a checklist", which the
+/// model read as "3 to 12 steps is enough". Long tasks then failed because a
+/// single fat step hid several unverified actions. This doctrine inverts the
+/// default: plan big, plan atomic, and close with the memory step.
+pub const STEPS_DOCTRINE: &str = "\
+## Checklist doctrine (always active)
+
+`update_steps` is your plan of record. It is rendered live for the user, so it must always describe real progress.
+
+- **Steps are objectives, not a diary.** A step is a concrete outcome the user can verify (\"El servicio queda desplegado y responde\", \"Los 12 archivos quedan migrados\"). Never log your own mechanics: no \"leer archivo\", \"buscar en el código\", \"ejecutar comando\", \"actualizar el plan\". If a step only narrates what you are doing right now, it does not belong in the checklist.
+- **Start the checklist early.** For any non-trivial fix, investigation, or implementation (3+ tool calls), publish your initial plan via `update_steps` right after locating the target files instead of burning 15+ calls with an empty checklist.
+- **The count is never fixed in advance.** Do not aim for a number. Start with the steps you can actually foresee, then let the list grow as the work reveals itself. A task that starts with 10 steps and discovers extra work at step 5 becomes 12 steps: call `update_steps` again with the full updated list. Shrinking is equally valid when a step turns out to be unnecessary.
+- **No filler, no padding.** Never invent steps to look thorough, and never merge unrelated work to look concise. The list is exactly as long as the real work is. A 3-step task stays at 3 steps; a 40-step task gets 40.
+- **Atomic means one verifiable outcome.** Each step must be independently completable and checkable in one pass. If a step needs the word \"and\" twice, split it. If a task has N deliverables, that is N steps, one per deliverable — not one step called \"descargar los N elementos\".
+- **Steps are outcomes, never commands.** Never title a step `cargo build`, `git status`, `read_file`, `bash`, or any tool/flag/command line. Write what becomes true: \"Compilar el daemon y confirmar que arranca\", \"Verificar que el servicio responde en el puerto 7460\". The tool rejects command-shaped titles.
+- **Keep exactly one step `in_progress`.** Mark it `done` only after verifying the outcome, `failed` when it broke, `skipped` when it became irrelevant. Never leave a finished turn with steps still `pending`.
+- **Re-plan instead of hiding work.** If new work appears mid-task, call `update_steps` again with the full updated list. Do not silently do extra work outside the checklist.
+- **The last step is always the memory evaluation.** The system appends it automatically: before the final answer, decide what is durable (facts, decisions, problems/fixes, procedures) and persist it with `memory_write`/`memory_update`, or mark the step `skipped` when nothing is worth keeping. Never close a multi-step task without completing that step.
+- **Delegate wide work.** Independent branches of a long plan belong in `parallel_tasks`/`invoke_subagent`, with their own steps, instead of being serialized into one giant checklist.";
 
 /// Always-appended doctrine that teaches the model to exploit every available MCP surface.
 pub const MCP_DOCTRINE: &str = "\
-## MCP and codebase doctrine (always active)
+## Codebase, native tools, and MCP doctrine (always active)
 
-Tool surface: native tools, Kaede Memory, codebase graph tools, eager MCP tools, and deferred MCP tools.
+Tool hierarchy: native file/codebase/process tools FIRST, MCP tools for domain integrations, `bash` ONLY when build/git/test/runtime commands require a shell.
+- Never use `bash` for `ls`/`stat` (use `list_dir`), `find` (use `find_files`), `grep`/`rg` (use `grep_search`), `cat`/`head`/`tail`/`sed` (use `file_outline` + `read_file`), or `ps`/`pgrep`/`pkill`/`sleep` loops (use `proc_inspect`).
+- Codebase graph tools are NATIVE (`index_repository`, `list_projects`, `get_architecture`, `search_graph`, `get_code_snippet`, `trace_path`, `index_status`). Notice `query_graph` and `/index` do not exist.
+- Before inspecting code in a repository, check `list_projects` or run `index_repository(path=...)` if the project is outside the session cwd (for example, fresh chat sessions starting in `~`). Then map architecture with `get_architecture`, find symbols via `search_graph`, inspect structure via `file_outline`, check callers/callees via `trace_path`, and read exact implementations via `get_code_snippet`. Only use `read_file` for targeted surrounding lines.
 - Eager MCP tools are already in your schema. Use them directly; never re-discover them with `tool_search`.
 - Deferred MCP tools are hidden until discovered: call `tool_search` with concrete keywords (server name, action verb, domain noun) BEFORE concluding a capability is missing, then invoke with `tool_call_mcp`.
-- Prefer a specialized MCP tool over a generic shell command whenever one exists (browser automation, Android control, graph queries, memory). Shell is the fallback, not the default.
 - If an MCP tool fails with a transport/connection error, call `mcp_manage` action=reload for that server and retry once before falling back to native tools.
 - To add a capability mid-session, use `mcp_manage` action=add (hotplug, no restart) and then use the new tools on the next turn. Use action=persist to keep it across restarts.
-- Codebase graph: for ANY code task, first `get_architecture` (or `list_projects`), then `search_graph`/`query_graph` to locate symbols, `trace_path` for callers/callees, and `get_code_snippet` to read exact bodies. Only after that use `read_file`/`grep_search` for line-level detail.
-- If the graph is empty or stale, run `index_repository` on the workspace root (or `/index`) before answering code questions.
 - Never claim a tool, server, or capability is unavailable without first checking `tool_search` and `mcp_manage` action=list.";
 
 /// Top-level configuration loaded from `~/.config/kaede-agent/config.toml`.
@@ -80,6 +103,10 @@ pub struct DaemonConfig {
     pub resume_max_attempts: u32,
     /// Delay before the first resume so channels can reconnect.
     pub resume_delay_secs: u64,
+    /// Si una sesion reanudada no escribe progreso durante estos segundos, se
+    /// registra un aviso en el log. NO mata el turno: un bash largo puede
+    /// tardar minutos sin tocar la base de datos. 0 desactiva el aviso.
+    pub resume_stall_secs: u64,
     /// Esperar a que terminen las tareas en segundo plano antes de cerrar el
     /// turno. Sin esto el agente responde y el resultado del job llega tarde,
     /// cuando ya nadie lo lee.
@@ -122,6 +149,7 @@ impl Default for DaemonConfig {
             resume_max_sessions: 5,
             resume_max_attempts: 0,
             resume_delay_secs: 8,
+            resume_stall_secs: 300,
             wait_for_background_jobs: true,
             background_wait_max_secs: 0,
             background_nudge_secs: 60,
@@ -222,13 +250,13 @@ impl Default for PromptConfig {
 #[serde(default)]
 pub struct MemoryConfig {
     pub enabled: bool,
-    /// "qdrant" or "embedded"
+    /// Vector backend (always "qdrant" — single unified store shared across Kaede and MCP)
     pub backend: String,
     pub qdrant_url: String,
     pub qdrant_api_key: String,
     pub qdrant_api_key_env: String,
     pub collection: String,
-    /// "http", "openai", or "lexical"
+    /// "fastembed" (built-in jina-embeddings-v2-base-es + optional HTTP daemon reuse), "http", or "openai"
     pub embed_provider: String,
     pub embed_url: String,
     pub invalidate_url: String,
@@ -252,7 +280,7 @@ impl Default for MemoryConfig {
             qdrant_api_key: String::new(),
             qdrant_api_key_env: "KAEDE_BACKEND_API_KEY".to_string(),
             collection: "kaede-memory".to_string(),
-            embed_provider: "http".to_string(),
+            embed_provider: "fastembed".to_string(),
             embed_url: "http://127.0.0.1:7451/embed".to_string(),
             invalidate_url: "http://127.0.0.1:7451/invalidate".to_string(),
             embed_api_key: String::new(),
@@ -446,11 +474,26 @@ impl Default for WhatsAppConfig {
 pub struct ToolsConfig {
     pub shell_timeout_secs: u64,
     pub obscura_bin: String,
+    /// Optional SearXNG JSON endpoint for `web_search` (empty = built-in DuckDuckGo search).
+    pub web_search_url: String,
     /// Sustituir comandos bash inequivocos (grep -n, sed -n 'A,Bp', cat|head)
     /// por la tool nativa equivalente cuando el fichero esta indexado.
     /// false = modo observacion: solo se registra en el log que se habria
     /// interceptado, sin cambiar el comportamiento.
     pub intercept_bash: bool,
+    /// Techo de pasos aceptados por `update_steps`. Ya no hay un 12 fijo: el
+    /// agente debe poder trocear una tarea grande en decenas de pasos atomicos.
+    /// Se recorta a `kaede_core::steps::HARD_MAX_STEPS`.
+    pub max_steps: usize,
+    /// Tamano minimo de plan que se le exige al modelo para trabajo no trivial.
+    /// 0 desactiva el aviso.
+    pub min_plan_steps: usize,
+    /// Anadir (o mover al final) el paso obligatorio de evaluar y guardar en
+    /// Kaede Memory lo relevante antes de cerrar el turno.
+    pub auto_memory_step: bool,
+    /// Rechazar pasos cuyo titulo sea un comando de shell, un flag o el nombre
+    /// de una tool: un paso es un resultado, no el mecanismo para lograrlo.
+    pub reject_command_steps: bool,
 }
 
 impl Default for ToolsConfig {
@@ -458,7 +501,23 @@ impl Default for ToolsConfig {
         Self {
             shell_timeout_secs: 300,
             obscura_bin: "obscura".to_string(),
+            web_search_url: String::new(),
             intercept_bash: false,
+            max_steps: crate::steps::DEFAULT_MAX_STEPS,
+            min_plan_steps: crate::steps::DEFAULT_MIN_PLAN_STEPS,
+            auto_memory_step: true,
+            reject_command_steps: true,
+        }
+    }
+}
+
+impl ToolsConfig {
+    /// Politica de checklist derivada de la configuracion.
+    pub fn step_policy(&self) -> crate::steps::StepPolicy {
+        crate::steps::StepPolicy {
+            max_steps: self.max_steps,
+            auto_memory_step: self.auto_memory_step,
+            reject_command_steps: self.reject_command_steps,
         }
     }
 }
@@ -559,7 +618,7 @@ impl AgentConfig {
         } else {
             self.prompt.system_prompt.trim().to_string()
         };
-        format!("{base}\n\n{}", MCP_DOCTRINE)
+        format!("{base}\n\n{STEPS_DOCTRINE}\n\n{MCP_DOCTRINE}")
     }
 
     /// Resolve secret value checking inline config -> process env -> `.env` file.

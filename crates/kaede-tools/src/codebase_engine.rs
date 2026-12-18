@@ -329,6 +329,19 @@ impl CodebaseEngine {
         Ok(rows)
     }
 
+    /// Comprueba si un `qualified_name` existe en el proyecto sin tocar disco.
+    pub fn has_symbol(&self, project: &str, qualified_name: &str) -> Result<bool> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM nodes WHERE project=?1 AND qualified_name=?2 LIMIT 1",
+                params![project, qualified_name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
     /// Lee el cuerpo de un símbolo desde el fichero real.
     pub fn read_symbol(
         &self,
@@ -560,9 +573,9 @@ pub fn default_graph_path() -> PathBuf {
 /// Extensiones de fichero que se indexan.
 pub fn is_indexable(path: &Path) -> bool {
     const EXTS: &[&str] = &[
-        "rs", "go", "py", "js", "jsx", "ts", "tsx", "java", "kt", "kts", "c", "h", "cc", "cpp",
-        "hpp", "cs", "rb", "php", "swift", "m", "mm", "scala", "sh", "bash", "zsh", "lua", "sql",
-        "toml", "yaml", "yml", "json", "md",
+        "rs", "go", "py", "dart", "js", "jsx", "ts", "tsx", "java", "kt", "kts", "c", "h", "cc",
+        "cpp", "hpp", "cs", "rb", "php", "swift", "m", "mm", "scala", "zig", "lua", "sql",
+        "proto", "vue", "svelte", "sh", "bash", "zsh", "toml", "yaml", "yml", "json", "md",
     ];
     path.extension()
         .and_then(|e| e.to_str())
@@ -579,6 +592,14 @@ pub fn is_ignored_dir(name: &str) -> bool {
             | "target"
             | "dist"
             | "build"
+            | ".dart_tool"
+            | ".fvm"
+            | ".pub-cache"
+            | ".symlinks"
+            | "Pods"
+            | "ephemeral"
+            | ".build"
+            | "coverage"
             | ".venv"
             | "venv"
             | "__pycache__"
@@ -611,6 +632,7 @@ pub fn language_of(path: &Path) -> &'static str {
         Some("rs") => "Rust",
         Some("go") => "Go",
         Some("py") => "Python",
+        Some("dart") => "Dart",
         Some("js") | Some("jsx") => "JavaScript",
         Some("ts") | Some("tsx") => "TypeScript",
         Some("java") => "Java",
@@ -621,6 +643,10 @@ pub fn language_of(path: &Path) -> &'static str {
         Some("rb") => "Ruby",
         Some("php") => "PHP",
         Some("swift") => "Swift",
+        Some("zig") => "Zig",
+        Some("proto") => "Protobuf",
+        Some("vue") => "Vue",
+        Some("svelte") => "Svelte",
         Some("sh") | Some("bash") | Some("zsh") => "Shell",
         Some("lua") => "Lua",
         Some("sql") => "SQL",
@@ -656,12 +682,24 @@ pub fn is_safe_repo_root(path: &Path) -> bool {
         return false;
     }
     // Debe tener algún marcador de proyecto.
-    path.join("Cargo.toml").exists()
-        || path.join("package.json").exists()
-        || path.join("go.mod").exists()
-        || path.join("pyproject.toml").exists()
-        || path.join("setup.py").exists()
-        || path.join(".git").exists()
+    [
+        "Cargo.toml",
+        "package.json",
+        "pubspec.yaml",
+        "go.mod",
+        "pyproject.toml",
+        "setup.py",
+        "CMakeLists.txt",
+        "Makefile",
+        "build.gradle",
+        "build.gradle.kts",
+        "pom.xml",
+        "deno.json",
+        "Package.swift",
+        ".git",
+    ]
+    .iter()
+    .any(|m| path.join(m).exists())
 }
 
 /// Error accionable cuando no hay proyecto indexado.

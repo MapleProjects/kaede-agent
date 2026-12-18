@@ -5,8 +5,7 @@
 //! delimitador quede correctamente emparejado. Un solo `*` sin cerrar en una
 //! respuesta de 4 KB hace que la Bot API rechace el mensaje entero con 400
 //! "can't parse entities", asi que el conversor necesita un motor completo de
-//! emparejamiento CommonMark (eso es exactamente `telegram_markdown.py` de
-//! Hermes: ~800 lineas de `_StarPairing`, `_SpanEdges`, regla de tres...).
+//! emparejamiento CommonMark (~800 lineas de pares y aristas complejas).
 //!
 //! HTML tiene un solo modo de fallo en vez de dos: escapar `& < >` y cerrar
 //! cada etiqueta. El resultado visual es el mismo y la superficie es una
@@ -14,7 +13,7 @@
 //! API rechaza las entidades, asi que un fallo del conversor degrada a texto
 //! plano en lugar de perder la respuesta.
 //!
-//! Lecciones de Hermes que si se conservan:
+//! Invariantes del conversor que se conservan:
 //! - Las regiones de codigo se protegen antes que nada (un `**` dentro de un
 //!   fence no es negrita).
 //! - Las tablas se convierten a vinetas: Telegram no tiene tablas.

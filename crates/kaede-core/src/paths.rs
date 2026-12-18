@@ -11,7 +11,8 @@ pub struct KaedePaths {
     pub config_file: PathBuf,
     pub env_file: PathBuf,
     pub state_db: PathBuf,
-    pub memory_db: PathBuf,
+    pub vault_db: PathBuf,
+    pub vault_key: PathBuf,
     pub daemon_socket: PathBuf,
     pub wa_bridge_socket: PathBuf,
     pub wa_data_dir: PathBuf,
@@ -49,7 +50,8 @@ impl KaedePaths {
 
         Ok(Self {
             state_db: data_dir.join("state.db"),
-            memory_db: data_dir.join("memory.db"),
+            vault_db: data_dir.join("vault.db"),
+            vault_key: config_dir.join("vault.key"),
             daemon_socket: data_dir.join("kaede.sock"),
             wa_bridge_socket: data_dir.join("wa-bridge.sock"),
             wa_data_dir: data_dir.join("whatsapp"),

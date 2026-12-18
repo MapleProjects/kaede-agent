@@ -14,6 +14,7 @@ chrono.workspace = true
 clap.workspace = true
 crossterm.workspace = true
 futures.workspace = true
+image.workspace = true
 kaede-agentd = { path = "../kaede-agentd" }
 kaede-core = { path = "../kaede-core" }
 kaede-memory = { path = "../kaede-memory" }

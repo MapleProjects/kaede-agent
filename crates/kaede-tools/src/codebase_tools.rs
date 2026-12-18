@@ -19,7 +19,7 @@ use crate::codebase_engine::{
 use crate::codebase_index::{architecture_summary, format_hits, format_report, index_repository};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 /// Nombres de las tools nativas del grafo.
@@ -44,12 +44,13 @@ pub fn tool_definitions() -> Vec<(&'static str, &'static str, Value)> {
         (
             "index_repository",
             "Indexa un repositorio en el grafo de código local (incremental: solo reprocesa \
-             ficheros cambiados). Úsalo antes de search_graph/get_architecture si el proyecto \
-             no está indexado. Sin `path` usa el cwd de la sesión.",
+             ficheros cambiados). Llama a esta tool con `path` cuando trabajes en un proyecto \
+             fuera del cwd de la sesión (por ejemplo, sesiones iniciadas en `~`). Sin `path` \
+             usa el cwd de la sesión.",
             json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Ruta del repo. Por defecto el cwd." },
+                    "path": { "type": "string", "description": "Ruta del repo (soporta `~/` y rutas relativas). Por defecto el cwd." },
                     "project": { "type": "string", "description": "Nombre del proyecto. Por defecto el nombre del directorio." },
                     "max_files": { "type": "integer", "description": "Tope de ficheros a indexar (default 5000)." }
                 }
@@ -172,9 +173,8 @@ impl CodebaseTools {
             return false;
         };
         let abs = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let abs_str = abs.to_string_lossy();
         for (_name, root, _) in projects {
-            if abs_str.starts_with(&root) {
+            if abs.starts_with(Path::new(&root)) {
                 return true;
             }
         }
@@ -199,7 +199,9 @@ impl CodebaseTools {
         let root = args
             .get("path")
             .and_then(|v| v.as_str())
-            .map(PathBuf::from)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|p| crate::native::resolve_path(p, cwd))
             .unwrap_or_else(|| cwd.to_path_buf());
         let project = args.get("project").and_then(|v| v.as_str());
         let max_files = args
@@ -264,26 +266,39 @@ impl CodebaseTools {
             return Ok(body);
         }
 
-        // Fallback: resolver por nombre corto via búsqueda.
-        let hits = engine.search(&project, qn, None, 5)?;
+        // Fallback: resolver por nombre corto via búsqueda, priorizando coincidencia exacta de símbolo.
+        let hits = engine.search(&project, qn, None, 10)?;
         if hits.is_empty() {
             bail!(
                 "No encontré '{qn}' en el grafo de '{project}'. Prueba `search_graph` con otros \
                  términos, o reindexa con `index_repository`."
             );
         }
-        if hits.len() > 1 {
-            let list: Vec<String> = hits
+        let non_file_hits: Vec<_> = hits.iter().filter(|h| h.label != "File").collect();
+        let pool: Vec<_> = if non_file_hits.is_empty() {
+            hits.iter().collect()
+        } else {
+            non_file_hits
+        };
+        let exact: Vec<_> = pool
+            .iter()
+            .copied()
+            .filter(|h| h.name == qn || h.qualified_name == qn || h.qualified_name.ends_with(&format!("::{qn}")))
+            .collect();
+        let candidates = if !exact.is_empty() { exact } else { pool };
+
+        if candidates.len() > 1 {
+            let list: Vec<String> = candidates
                 .iter()
                 .map(|h| format!("  {} [{}] {}:{}", h.qualified_name, h.label, h.file_path, h.start_line))
                 .collect();
             bail!(
                 "'{qn}' es ambiguo, hay {} candidatos:\n{}\nPasa el qualified_name exacto.",
-                hits.len(),
+                candidates.len(),
                 list.join("\n")
             );
         }
-        let best = &hits[0];
+        let best = candidates[0];
         engine
             .read_symbol(&project, &best.qualified_name, &root)?
             .ok_or_else(|| anyhow::anyhow!("el símbolo existe en el grafo pero no se pudo leer"))
@@ -303,12 +318,17 @@ impl CodebaseTools {
         let engine = self.engine.lock().unwrap();
         let project = self.resolve_project(&engine, args, cwd)?;
 
-        // Resolver el nombre corto al qualified_name real.
-        let qn = if engine.read_symbol(&project, name, Path::new("/"))?.is_some() {
+        // Resolver el nombre corto al qualified_name real sin lecturas espurias en `/`.
+        let qn = if engine.has_symbol(&project, name)? {
             name.to_string()
         } else {
-            let hits = engine.search(&project, name, None, 3)?;
-            match hits.first() {
+            let hits = engine.search(&project, name, None, 10)?;
+            let best = hits
+                .iter()
+                .find(|h| h.name == name && h.label != "File")
+                .or_else(|| hits.iter().find(|h| h.label != "File"))
+                .or_else(|| hits.first());
+            match best {
                 Some(h) => h.qualified_name.clone(),
                 None => bail!(
                     "No encontré '{name}' en '{project}'. Usa `search_graph` para localizarlo."
@@ -358,23 +378,54 @@ impl CodebaseTools {
         args: &Value,
         cwd: &Path,
     ) -> Result<String> {
-        if let Some(p) = args.get("project").and_then(|v| v.as_str())
-            && !p.trim().is_empty()
-        {
-            return Ok(p.to_string());
-        }
-
         let projects = engine.list_projects()?;
         if projects.is_empty() {
             bail!("{}", no_project_hint());
         }
 
-        // Coincidencia por ruta del cwd (el proyecto que contiene el cwd).
-        let cwd_str = cwd.to_string_lossy();
-        for (name, root, _) in &projects {
-            if cwd_str.starts_with(root.as_str()) {
+        if let Some(p) = args.get("project").and_then(|v| v.as_str())
+            && !p.trim().is_empty()
+        {
+            let trimmed = p.trim();
+            if let Some((name, _, _)) = projects.iter().find(|(n, _, _)| n == trimmed) {
                 return Ok(name.clone());
             }
+            // Accept filesystem paths (including ~/ and subpaths) by matching the most specific indexed root.
+            let candidate = crate::native::resolve_path(trimmed, cwd);
+            let canon = candidate.canonicalize().unwrap_or_else(|_| candidate.to_path_buf());
+            if let Some((name, _, _)) = projects
+                .iter()
+                .filter(|(_, root, _)| {
+                    let r = Path::new(root);
+                    canon.starts_with(r) || candidate.starts_with(r) || r == canon || r == candidate
+                })
+                .max_by_key(|(_, root, _)| root.len())
+            {
+                return Ok(name.clone());
+            }
+            let by_dir = project_name_for(&canon);
+            if let Some((name, _, _)) = projects.iter().find(|(n, _, _)| n == &by_dir) {
+                return Ok(name.clone());
+            }
+            let names: Vec<&str> = projects.iter().map(|(n, _, _)| n.as_str()).collect();
+            bail!(
+                "Proyecto '{}' no encontrado en el grafo. Indexados: {}.",
+                trimmed,
+                names.join(", ")
+            );
+        }
+
+        // Most specific indexed root containing cwd (using Path component comparison).
+        let canon_cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+        if let Some((name, _, _)) = projects
+            .iter()
+            .filter(|(_, root, _)| {
+                let r = Path::new(root);
+                canon_cwd.starts_with(r) || cwd.starts_with(r)
+            })
+            .max_by_key(|(_, root, _)| root.len())
+        {
+            return Ok(name.clone());
         }
 
         // Coincidencia por nombre de directorio.
@@ -400,6 +451,7 @@ impl CodebaseTools {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn temp_repo(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("kaede-cbt-{name}-{}", uuid::Uuid::new_v4()));
@@ -491,6 +543,71 @@ mod tests {
 
         let status = tools.call("index_status", &json!({}), &dir).await.unwrap();
         assert!(status.contains("símbolos"), "{status}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resolve_project_accepts_repo_path_and_subpath() {
+        let dir = temp_repo("pathres");
+        let sub = dir.join("src");
+        std::fs::write(sub.join("lib.rs"), "pub fn path_hit() {}\n").unwrap();
+
+        let tools = CodebaseTools::in_memory().unwrap();
+        tools
+            .call("index_repository", &json!({"path": dir.display().to_string()}), &dir)
+            .await
+            .unwrap();
+
+        // Passing either the repo path or a subdirectory as `project` resolves to the project name.
+        let hits = tools
+            .call(
+                "search_graph",
+                &json!({"query": "path_hit", "project": sub.display().to_string()}),
+                Path::new("/tmp"),
+            )
+            .await
+            .unwrap();
+        assert!(hits.contains("path_hit"), "{hits}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dart_flutter_repo_without_git_indexes_and_resolves_cleanly() {
+        let dir = std::env::temp_dir().join(format!("kaede-dart-repo-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("lib/pages")).unwrap();
+        std::fs::write(dir.join("pubspec.yaml"), "name: sample_app\n").unwrap();
+        std::fs::write(
+            dir.join("lib/pages/episode_page.dart"),
+            "class EpisodeState {\n  void _toggleControls() {\n    _pausePlayer();\n  }\n  Future<void> _pausePlayer() async {}\n}\n",
+        )
+        .unwrap();
+
+        let tools = CodebaseTools::in_memory().unwrap();
+        let report = tools
+            .call("index_repository", &json!({"path": dir.display().to_string()}), Path::new("/tmp"))
+            .await
+            .unwrap();
+        assert!(report.contains("Dart"), "{report}");
+
+        let hits = tools
+            .call("search_graph", &json!({"query": "_toggleControls", "project": dir.display().to_string()}), Path::new("/tmp"))
+            .await
+            .unwrap();
+        assert!(hits.contains("_toggleControls"), "{hits}");
+
+        let snippet = tools
+            .call("get_code_snippet", &json!({"qualified_name": "_pausePlayer", "project": dir.display().to_string()}), Path::new("/tmp"))
+            .await
+            .unwrap();
+        assert!(snippet.contains("_pausePlayer"), "{snippet}");
+
+        let trace = tools
+            .call("trace_path", &json!({"function_name": "_pausePlayer", "direction": "inbound", "project": dir.display().to_string()}), Path::new("/tmp"))
+            .await
+            .unwrap();
+        assert!(trace.contains("_toggleControls"), "{trace}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

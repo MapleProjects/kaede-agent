@@ -207,10 +207,10 @@ mod tests {
     #[test]
     fn extracts_structural_identifiers_and_drops_noise() {
         let ids = extract_identifiers(
-            "Check /etc/systemd/system/foo.service with MapleAgent and esp32-s3 at 100ms 32GB deadbeef12",
+            "Check /etc/systemd/system/foo.service with AcmeAgent and esp32-s3 at 100ms 32GB deadbeef12",
         );
         assert!(ids.contains(&"/etc/systemd/system/foo.service".to_string()));
-        assert!(ids.contains(&"mapleagent".to_string()));
+        assert!(ids.contains(&"acmeagent".to_string()));
         assert!(ids.contains(&"esp32-s3".to_string()));
         assert!(!ids.iter().any(|t| t == "100ms" || t == "32gb" || t == "deadbeef12"));
     }

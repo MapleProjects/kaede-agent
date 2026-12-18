@@ -82,11 +82,7 @@ fn load_input(args: &Value, cwd: &Path) -> Result<String> {
     let Some(raw_path) = args.get("path").and_then(|v| v.as_str()) else {
         bail!("json_query requiere 'path' o 'json'");
     };
-    let path = if Path::new(raw_path).is_absolute() {
-        std::path::PathBuf::from(raw_path)
-    } else {
-        cwd.join(raw_path)
-    };
+    let path = crate::native::resolve_path(raw_path, cwd);
     std::fs::read_to_string(&path)
         .with_context(|| format!("no se pudo leer {}", path.display()))
 }

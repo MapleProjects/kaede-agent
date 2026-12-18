@@ -4,23 +4,29 @@ Fast, modular AI agent runtime written in Rust with **Kaede Memory** built direc
 
 ## Features
 
-- **Embedded Kaede Memory OS (`kaede-memory`)**: Typed vector nodes (`fact`, `preference`, `profile`, `decision`, `problem`, `procedure`, `trace`, `doc`), deterministic `uuid5` point IDs, dynamic entity slotting without hardcoded vocabularies, dual-body progressive retrieval under a hard byte cap, graph hops via payload `edges`/`backlinks`, pre-turn preflight with an O(1) density guard, and async post-turn learning.
-- **Zero-Dependency Fallback or Production Qdrant**: Connect to Qdrant (`http://localhost:6333`) with an HTTP embedding daemon (e.g. `127.0.0.1:7451/embed`) or any OpenAI `/v1/embeddings` server, or run out of the box with the embedded SQLite vector backend (`backend = "embedded"`).
+- **Kaede Memory OS & Evolving Workflows (`kaede-memory` + Qdrant)**: Single unified vector memory backed by Qdrant (`localhost:6333`) and native ONNX FastEmbed (`jinaai/jina-embeddings-v2-base-es`, 768 dims). Kaede Agent talks to Kaede Memory directly through built-in native tools (`memory_recall`, `memory_write`, `memory_update`, `memory_delete`, `workflow`, `credential`), while external coding agents (Claude Code, Codex, Antigravity, OpenCode) can access the exact same collection via `kaede memory mcp`. Includes runtime startup memory/workflow gating and self-optimizing `workflow` flows that minimize steps and record error/avoid observations across runs.
+- **Encrypted Credential Vault Tree (`vault.db`)**: ChaCha20-Poly1305 AEAD per-record encryption with masked metadata (`category / service / label`), tag/entity precision search, bilateral linking to workflows and memories, and zero plaintext secret exposure in vector embeddings or preflight prompts.
+- **Native Codebase Intelligence & Web Research**: Built-in SQLite+FTS5 code graph (`index_repository`, `get_architecture`, `search_graph`, `get_code_snippet`, `trace_path`), zero-API-key `web_search`, built-in HTML-to-Markdown `web_fetch`, and runtime anti-stagnation escalation when loops or repeated tool failures occur.
 - **Prefix-Cache Discipline**: Keeps the system prompt and deterministically sorted tool schemas byte-identical across turns to preserve provider KV prefix caching (tested against `deepseek-v4.1-flash-1017` and OpenAI-compatible endpoints), while bounding tool output bytes at the source.
 - **Multimodal Vision Support**: Normalizes, resizes, and base64-encodes inbound images from CLI, Telegram, Discord, or WhatsApp for vision-capable models.
-- **Native Rust Toolset + MCP Bridge**: Fast in-process `read_file`, `write_file`, atomic multi-edit `edit_file` (with unified diff output), `find_files`, `grep_search`, foreground/background `bash`, `manage_task`, `web_fetch` (`obscura` + fallback), `send_media`, live checklist (`update_steps`), interactive `ask_question`, reusable subagents (`invoke_subagent`, `define_subagent`, `send_message`, `manage_subagents`, `parallel_tasks`, git `worktree` isolation), and 5-field cron/interval `schedule`, plus eager and deferred (`tool_search` / `tool_call_mcp`) stdio MCP servers.
+- **Native Rust Toolset + MCP Bridge**: Fast in-process `read_file`, `write_file`, atomic multi-edit `edit_file` (with unified diff output), `find_files`, `grep_search`, `list_dir`, `proc_inspect`, `json_query`, `sys_probe`, `service_ctl`, `port_scan`, `file_outline`, foreground/background `bash`, `manage_task`, `web_search`, `web_fetch`, `workflow`, `credential`, `send_media`, live checklist (`update_steps`), interactive `ask_question`, reusable subagents (`invoke_subagent`, `define_subagent`, `send_message`, `manage_subagents`, `parallel_tasks`, git `worktree` isolation), and 5-field cron/interval `schedule`, plus eager and deferred (`tool_search` / `tool_call_mcp`) stdio MCP servers.
 - **Multi-Session & Clean Starts by Default**: Invoking `kaede` or interacting from Telegram/Discord/WhatsApp without binding an explicit session starts cleanly in a fresh session instead of inheriting stale history. Use `kaede -c` to resume the latest session, `kaede attach <id>` or `Ctrl+S` in the TUI to jump into or share any session in real time across CLI, Telegram, Discord, and WhatsApp.
-- **Antigravity-Style TUI**: Renders styled Markdown, tables, boxed code blocks, red/green inline diffs, animated reasoning spinners, interactive `ask_question` prompts, `@image` vision attachments, and a live graphical **Active Tasks & Progress** panel tracking checklists, subagents, and background jobs.
+- **Rich Terminal UI**: Renders styled Markdown, tables, boxed code blocks, red/green inline diffs, animated reasoning spinners, interactive `ask_question` prompts, `@image` vision attachments, and a live graphical **Active Tasks & Progress** panel tracking checklists, subagents, and background jobs.
 
 ## Quick Install
 
-### Prerequisites
+### One-Command Install (Recommended)
 
-- Rust toolchain (`rustc` + `cargo`, edition 2024)
-- Optional: Go (`>= 1.24`) if you want the WhatsApp Multi-Device sidecar (`kaede-wa-bridge`)
-- Optional: Qdrant (`http://localhost:6333`) for production vector storage (otherwise `kaede init` selects the built-in SQLite vector backend automatically)
+Installs prebuilt release binaries when available (or clones & builds from source automatically), sets up `PATH`, and initializes `~/.config/kaede-agent/`:
 
-### Build and Install
+```bash
+curl -fsSL https://raw.githubusercontent.com/MapleProjects/kaede-agent/main/install.sh | bash
+kaede init --force   # interactive LLM provider & API key setup
+```
+
+### Build and Install from Source
+
+Prerequisites: Rust toolchain (`rustc` + `cargo`, edition 2024), optional Go (`>= 1.24`) for WhatsApp sidecar, optional Qdrant (`http://localhost:6333`).
 
 ```bash
 git clone https://github.com/MapleProjects/kaede-agent.git
@@ -119,7 +125,7 @@ Works identically in the TUI, Telegram, Discord, and WhatsApp:
 ```text
 crates/
   kaede-core/     Config, XDG paths, WebSocket/IPC protocol, SQLite WAL state
-  kaede-memory/   Embedded Kaede Memory OS (Qdrant + SQLite, preflight, slotting)
+  kaede-memory/   Kaede Memory OS (Qdrant backend, FastEmbed ONNX, preflight, slotting, vault)
   kaede-llm/      OpenAI-compatible SSE client, vision resizing, cache telemetry
   kaede-tools/    Native Rust tools, background jobs, stdio MCP manager
   kaede-agentd/   Central daemon, ReAct loop, subagents, scheduler, channel adapters
@@ -130,7 +136,18 @@ bridges/
 
 ## Documentation
 
-See [`docs/architecture.md`](docs/architecture.md) for the wire protocol, prefix-cache invariants, and memory retrieval pipeline.
+See [`docs/architecture.md`](docs/architecture.md) for the wire protocol, prefix-cache invariants, workflow lifecycle, credential vault encryption, and memory retrieval pipeline.
+
+## CLI Helpers for Memory & Vault
+
+```bash
+kaede memory install     # verify/install Qdrant and Jina FastEmbed model if missing
+kaede memory setup-mcp   # register `kaede memory mcp` for Claude Code, Codex, Antigravity
+kaede memory workflows
+kaede memory recall "query"
+kaede vault tree
+kaede vault add --service github --username alice --secret "ghp_..." --tags dev,git
+```
 
 ## License
 

@@ -13,10 +13,12 @@ Every channel adapter (`Telegram`, `WhatsApp`, `Cron`, `Tui`, `Cli`) writes user
   TUI / CLI  <-- Unix / WS -->
   Telegram   <-- Bot API   -->  [ kaede-agentd ] ---> SQLite WAL (state.db)
   WhatsApp   <-- Go socket -->         |
-                                       +---> Embedded Kaede Memory (Qdrant / SQLite)
+                                       +---> Kaede Memory (Qdrant + native FastEmbed Jina ONNX)
                                        +---> LLM SSE Client (CheaperInference / OpenAI)
                                        +---> Native Rust Tools + MCP stdio children
 ```
+
+External coding agents (Claude Code, Codex, Antigravity, OpenCode) can connect to the same Qdrant collection and embeddings via `kaede memory mcp`, while Kaede Agent itself calls Kaede Memory natively without an MCP layer.
 
 ## 2. Prefix-Cache Invariants
 
@@ -24,17 +26,20 @@ To maximize KV prefix cache hits on DeepSeek / OpenAI-compatible APIs:
 
 1. The `system` message is loaded once from config (`prompt.system_prompt` or `prompt.soul_path`) and never mutated per turn with timestamps or variable memory snippets.
 2. Tool definitions from `ToolRegistry::tool_definitions` are sorted alphabetically by `function.name` on every call.
-3. Pre-turn memory hits from `KaedeMemory::preflight` are stored on the user turn (`preflight_context`) and prepended inside that specific `user` message as `<kaede_memory>...</kaede_memory>`, keeping prior turns append-only and byte-identical.
+3. Pre-turn memory/workflow hits and runtime gates (`KaedeMemory::preflight` + `agent_guard`) are stored on the user turn (`preflight_context`) and emitted as a trailing `system` message on the request, keeping prior turns append-only and byte-identical.
 4. Any tool output exceeding `prompt.max_tool_output_bytes` is persisted to `~/.local/share/kaede-agent/blobs/` and truncated at source before entering conversation history.
 
-## 3. Embedded Kaede Memory OS
+## 3. Kaede Memory OS, Workflows & Credential Vault
 
-`crates/kaede-memory` mirrors the Kaede Memory OS specification natively in Rust:
+`crates/kaede-memory` implements the Kaede Memory OS natively in Rust directly against Qdrant and FastEmbed (`jinaai/jina-embeddings-v2-base-es`, 768 dims, sharing an optional local `127.0.0.1:7451` `/embed` daemon when running):
 
 - Deterministic `uuid5` point IDs under the canonical `kaede-recall-mcp/point` namespace and SHA-256 `content_hash(kind, normalized_text)` deduplication.
 - Dynamic `EntityRegistry` built from backend `entities` facets with a 12% IDF ceiling and morphological identifier extraction (`extract_identifiers`).
 - Single-vectorization recall combining global search, entity-filtered slot search, exact path/file/hex lane (`+0.08`), additive entity bonuses (`+0.04` / `+0.02`, cap `+0.06`, floor `0.30`), dual-body opening (`<= 0.015` tie, `<= 0.047` complementary, `<= 0.09` high-confidence shared entity), and payload graph traversal (`edges` / `backlinks`).
-- Pre-turn `preflight` executes in-process with an O(1) non-user skip, short/low-density filter, and an in-memory 900s bounded cache invalidated immediately on writes, updates, or deletes.
+- Pre-turn `preflight` executes in-process with an O(1) greeting guard, workflow-first recall (even on short 2-word prompts), and an in-memory 900s bounded cache invalidated immediately on writes, updates, or deletes.
+- **Evolving Workflows (`kind = "workflow"`)**: Stored inside `KaedeMemory` with structured steps, triggers, observations, and avoid-rules. The daemon surfaces matched workflows at turn start, prompts workflow evaluation/minimization in the final checklist step & completion audit (`workflow(record_run)` vs `workflow(optimize)`), and passes execution traces to async `auto_learn`.
+- **Encrypted Credential Vault (`vault.db` + `vault.key`)**: Secrets are encrypted individually with ChaCha20-Poly1305 (`ring::aead`) and a 96-bit random nonce per entry, organized as a `category / service / label` tree with tag/entity scoring, and linked bilaterally to workflows/memories via non-secret `kind = "credential"` index pointers.
+- **Runtime Progress Monitor (`agent_guard.rs`)**: Tracks tool failures (including non-zero `bash` exit codes) and target repetition inside `run_turn`, triggering targeted `web_search` / `web_fetch` / `memory_recall` escalation only when stagnation occurs.
 
 ## 4. WhatsApp Sidecar IPC
 

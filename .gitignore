@@ -1,8 +1,11 @@
 /target/
+/dist/
 **/*.rs.bk
 *.db
 *.db-shm
 *.db-wal
+*.key
+qdrant/
 *.env
 .env.*
 config.toml

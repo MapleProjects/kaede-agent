@@ -2,11 +2,7 @@ use crate::types::{BackendFilter, BackendPoint, DENSE_VECTOR};
 use anyhow::{Context, bail};
 use async_trait::async_trait;
 use reqwest::Client;
-use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
-use std::path::Path;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[async_trait]
@@ -499,375 +495,318 @@ impl VectorBackend for QdrantBackend {
     }
 }
 
-/// Zero-dependency local SQLite vector backend for out-of-the-box single-binary installs.
-pub struct EmbeddedBackend {
-    conn: Arc<Mutex<Connection>>,
-}
+#[cfg(test)]
+pub(crate) mod test_helpers {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
 
-impl EmbeddedBackend {
-    pub fn open(path: &Path) -> anyhow::Result<Self> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let conn = Connection::open(path)?;
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             PRAGMA synchronous=NORMAL;
-             CREATE TABLE IF NOT EXISTS memory_points (
-                collection TEXT NOT NULL,
-                id TEXT NOT NULL,
-                vector_json TEXT NOT NULL,
-                payload_json TEXT NOT NULL,
-                PRIMARY KEY (collection, id)
-             );",
-        )?;
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-        })
+    /// Pure in-memory `VectorBackend` double used exclusively by unit tests.
+    #[derive(Default)]
+    pub struct MockVectorBackend {
+        collections: Arc<Mutex<HashMap<String, Vec<(String, Vec<f32>, Map<String, Value>)>>>>,
     }
 
-    fn matches_filter(payload: &Map<String, Value>, filter: &BackendFilter) -> bool {
-        if !filter.kinds.is_empty() {
-            let k = payload.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-            if !filter.kinds.iter().any(|x| x == k) {
-                return false;
+    impl MockVectorBackend {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        fn matches_filter(payload: &Map<String, Value>, filter: &BackendFilter) -> bool {
+            if !filter.kinds.is_empty() {
+                let k = payload.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                if !filter.kinds.iter().any(|x| x == k) {
+                    return false;
+                }
             }
-        }
-        if let Some(ref scope) = filter.scope {
-            let s = payload.get("scope").and_then(|v| v.as_str()).unwrap_or("");
-            if s != scope {
-                return false;
+            if let Some(ref scope) = filter.scope {
+                let s = payload.get("scope").and_then(|v| v.as_str()).unwrap_or("");
+                if s != scope {
+                    return false;
+                }
             }
-        }
-        if let Some(ref project) = filter.project {
-            let p = payload.get("project").and_then(|v| v.as_str()).unwrap_or("");
-            if p != project {
-                return false;
-            }
-        } else if filter.project_is_empty
-            && payload
-                .get("project")
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| !s.is_empty())
-        {
-            return false;
-        }
-        if let Some(ref status) = filter.status {
-            let st = payload.get("status").and_then(|v| v.as_str()).unwrap_or("");
-            if st != status {
-                return false;
-            }
-        }
-        if !filter.entities.is_empty() {
-            let ents: Vec<&str> = payload
-                .get("entities")
-                .and_then(|v| v.as_array())
-                .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect())
-                .unwrap_or_default();
-            if !filter.entities.iter().any(|e| ents.contains(&e.as_str())) {
-                return false;
-            }
-        }
-        for (k, expected) in &filter.extra {
-            if payload.get(k) != Some(expected) {
-                return false;
-            }
-        }
-        if filter.must_not_superseded
-            && payload.get("status").and_then(|v| v.as_str()) == Some("superseded")
-        {
-            return false;
-        }
-        if filter.must_not_deprecated
-            && payload.get("deprecated").and_then(|v| v.as_bool()) == Some(true)
-        {
-            return false;
-        }
-        if !filter.text_should_any.is_empty() {
-            let body = payload
-                .get("text")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_lowercase();
-            if !filter
-                .text_should_any
-                .iter()
-                .any(|term| body.contains(&term.to_lowercase()))
+            if let Some(ref project) = filter.project {
+                let p = payload.get("project").and_then(|v| v.as_str()).unwrap_or("");
+                if p != project {
+                    return false;
+                }
+            } else if filter.project_is_empty
+                && payload
+                    .get("project")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.is_empty())
             {
                 return false;
             }
-        }
-        true
-    }
-
-    fn cosine(a: &[f32], b: &[f32]) -> f32 {
-        if a.len() != b.len() || a.is_empty() {
-            return 0.0;
-        }
-        let mut dot = 0.0f32;
-        let mut na = 0.0f32;
-        let mut nb = 0.0f32;
-        for (x, y) in a.iter().zip(b.iter()) {
-            dot += x * y;
-            na += x * x;
-            nb += y * y;
-        }
-        let denom = na.sqrt() * nb.sqrt();
-        if denom == 0.0 { 0.0 } else { dot / denom }
-    }
-}
-
-#[async_trait]
-impl VectorBackend for EmbeddedBackend {
-    fn backend_name(&self) -> &'static str {
-        "embedded"
-    }
-
-    async fn ensure_collection(&self, _collection: &str, _dim: usize) -> anyhow::Result<bool> {
-        Ok(false)
-    }
-
-    async fn count_points(&self, collection: &str) -> anyhow::Result<usize> {
-        let conn = self.conn.lock().unwrap();
-        let n: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM memory_points WHERE collection = ?1",
-            params![collection],
-            |r| r.get(0),
-        )?;
-        Ok(n as usize)
-    }
-
-    async fn facet_entities(
-        &self,
-        collection: &str,
-        limit: usize,
-    ) -> anyhow::Result<Vec<(String, usize)>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT payload_json FROM memory_points WHERE collection = ?1",
-        )?;
-        let mut counts: HashMap<String, usize> = HashMap::new();
-        let rows = stmt.query_map(params![collection], |r| r.get::<_, String>(0))?;
-        for row in rows {
-            let raw = row?;
-            if let Ok(payload) = serde_json::from_str::<Map<String, Value>>(&raw)
-                && let Some(arr) = payload.get("entities").and_then(|v| v.as_array())
+            if let Some(ref status) = filter.status {
+                let st = payload.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                if st != status {
+                    return false;
+                }
+            }
+            if !filter.entities.is_empty() {
+                let ents: Vec<&str> = payload
+                    .get("entities")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect())
+                    .unwrap_or_default();
+                if !filter.entities.iter().any(|e| ents.contains(&e.as_str())) {
+                    return false;
+                }
+            }
+            for (k, expected) in &filter.extra {
+                if payload.get(k) != Some(expected) {
+                    return false;
+                }
+            }
+            if filter.must_not_superseded
+                && payload.get("status").and_then(|v| v.as_str()) == Some("superseded")
             {
-                for item in arr {
-                    if let Some(s) = item.as_str() {
-                        *counts.entry(s.to_string()).or_insert(0) += 1;
+                return false;
+            }
+            if filter.must_not_deprecated
+                && payload.get("deprecated").and_then(|v| v.as_bool()) == Some(true)
+            {
+                return false;
+            }
+            if !filter.text_should_any.is_empty() {
+                let body = payload
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                if !filter
+                    .text_should_any
+                    .iter()
+                    .any(|term| body.contains(&term.to_lowercase()))
+                {
+                    return false;
+                }
+            }
+            true
+        }
+
+        fn cosine(a: &[f32], b: &[f32]) -> f32 {
+            if a.len() != b.len() || a.is_empty() {
+                return 0.0;
+            }
+            let mut dot = 0.0f32;
+            let mut na = 0.0f32;
+            let mut nb = 0.0f32;
+            for (x, y) in a.iter().zip(b.iter()) {
+                dot += x * y;
+                na += x * x;
+                nb += y * y;
+            }
+            let denom = na.sqrt() * nb.sqrt();
+            if denom == 0.0 { 0.0 } else { dot / denom }
+        }
+    }
+
+    #[async_trait]
+    impl VectorBackend for MockVectorBackend {
+        fn backend_name(&self) -> &'static str {
+            "mock"
+        }
+
+        async fn ensure_collection(&self, collection: &str, _dim: usize) -> anyhow::Result<bool> {
+            let mut map = self.collections.lock().unwrap();
+            let inserted = !map.contains_key(collection);
+            map.entry(collection.to_string()).or_default();
+            Ok(inserted)
+        }
+
+        async fn count_points(&self, collection: &str) -> anyhow::Result<usize> {
+            let map = self.collections.lock().unwrap();
+            Ok(map.get(collection).map_or(0, Vec::len))
+        }
+
+        async fn facet_entities(
+            &self,
+            collection: &str,
+            limit: usize,
+        ) -> anyhow::Result<Vec<(String, usize)>> {
+            let map = self.collections.lock().unwrap();
+            let mut counts: HashMap<String, usize> = HashMap::new();
+            if let Some(items) = map.get(collection) {
+                for (_, _, payload) in items {
+                    if let Some(arr) = payload.get("entities").and_then(|v| v.as_array()) {
+                        for v in arr {
+                            if let Some(s) = v.as_str() {
+                                *counts.entry(s.to_string()).or_insert(0) += 1;
+                            }
+                        }
                     }
                 }
             }
+            let mut out: Vec<(String, usize)> = counts.into_iter().collect();
+            out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            out.truncate(limit);
+            Ok(out)
         }
-        let mut out: Vec<(String, usize)> = counts.into_iter().collect();
-        out.sort_by(|a, b| b.1.cmp(&a.1));
-        out.truncate(limit);
-        Ok(out)
-    }
 
-    async fn query_points(
-        &self,
-        collection: &str,
-        vector: &[f32],
-        filter: Option<&BackendFilter>,
-        limit: usize,
-        score_threshold: Option<f32>,
-    ) -> anyhow::Result<Vec<BackendPoint>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, vector_json, payload_json FROM memory_points WHERE collection = ?1",
-        )?;
-        let rows = stmt.query_map(params![collection], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?;
-        let mut scored = Vec::new();
-        for row in rows {
-            let (id, v_raw, p_raw) = row?;
-            let payload: Map<String, Value> = serde_json::from_str(&p_raw).unwrap_or_default();
-            if let Some(f) = filter
-                && !Self::matches_filter(&payload, f)
+        async fn query_points(
+            &self,
+            collection: &str,
+            vector: &[f32],
+            filter: Option<&BackendFilter>,
+            limit: usize,
+            score_threshold: Option<f32>,
+        ) -> anyhow::Result<Vec<BackendPoint>> {
+            let map = self.collections.lock().unwrap();
+            let mut scored = Vec::new();
+            if let Some(items) = map.get(collection) {
+                for (id, vec, payload) in items {
+                    if let Some(f) = filter
+                        && !Self::matches_filter(payload, f)
+                    {
+                        continue;
+                    }
+                    let score = Self::cosine(vector, vec);
+                    if let Some(th) = score_threshold
+                        && score < th
+                    {
+                        continue;
+                    }
+                    scored.push(BackendPoint {
+                        id: id.clone(),
+                        score,
+                        payload: payload.clone(),
+                        vector: None,
+                    });
+                }
+            }
+            scored.sort_by(|a, b| b.score.total_cmp(&a.score));
+            scored.truncate(limit);
+            Ok(scored)
+        }
+
+        async fn retrieve(
+            &self,
+            collection: &str,
+            ids: &[String],
+        ) -> anyhow::Result<Vec<BackendPoint>> {
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let map = self.collections.lock().unwrap();
+            let mut out = Vec::new();
+            if let Some(items) = map.get(collection) {
+                for want in ids {
+                    if let Some((id, _, payload)) = items.iter().find(|(id, _, _)| id == want) {
+                        out.push(BackendPoint {
+                            id: id.clone(),
+                            score: 1.0,
+                            payload: payload.clone(),
+                            vector: None,
+                        });
+                    }
+                }
+            }
+            Ok(out)
+        }
+
+        async fn upsert(
+            &self,
+            collection: &str,
+            id: &str,
+            vector: Vec<f32>,
+            payload: Map<String, Value>,
+        ) -> anyhow::Result<()> {
+            let mut map = self.collections.lock().unwrap();
+            let items = map.entry(collection.to_string()).or_default();
+            if let Some(slot) = items.iter_mut().find(|(eid, _, _)| eid == id) {
+                slot.1 = vector;
+                slot.2 = payload;
+            } else {
+                items.push((id.to_string(), vector, payload));
+            }
+            Ok(())
+        }
+
+        async fn set_payload(
+            &self,
+            collection: &str,
+            id: &str,
+            patch: Map<String, Value>,
+        ) -> anyhow::Result<()> {
+            let mut map = self.collections.lock().unwrap();
+            if let Some(items) = map.get_mut(collection)
+                && let Some((_, _, payload)) = items.iter_mut().find(|(eid, _, _)| eid == id)
             {
-                continue;
+                for (k, v) in patch {
+                    payload.insert(k, v);
+                }
             }
-            let vec: Vec<f32> = serde_json::from_str(&v_raw).unwrap_or_default();
-            let score = Self::cosine(vector, &vec);
-            if let Some(th) = score_threshold
-                && score < th
+            Ok(())
+        }
+
+        async fn overwrite_payload(
+            &self,
+            collection: &str,
+            id: &str,
+            payload: Map<String, Value>,
+        ) -> anyhow::Result<()> {
+            let mut map = self.collections.lock().unwrap();
+            if let Some(items) = map.get_mut(collection)
+                && let Some((_, _, slot)) = items.iter_mut().find(|(eid, _, _)| eid == id)
             {
-                continue;
+                *slot = payload;
             }
-            scored.push(BackendPoint {
-                id,
-                score,
-                payload,
-                vector: None,
-            });
+            Ok(())
         }
-        scored.sort_by(|a, b| b.score.total_cmp(&a.score));
-        scored.truncate(limit);
-        Ok(scored)
-    }
 
-    async fn retrieve(&self, collection: &str, ids: &[String]) -> anyhow::Result<Vec<BackendPoint>> {
-        let conn = self.conn.lock().unwrap();
-        let mut out = Vec::new();
-        let mut stmt = conn.prepare(
-            "SELECT id, payload_json FROM memory_points WHERE collection = ?1 AND id = ?2",
-        )?;
-        for id in ids {
-            if let Some((pid, p_raw)) = stmt
-                .query_row(params![collection, id], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })
-                .optional()?
-            {
-                let payload = serde_json::from_str(&p_raw).unwrap_or_default();
-                out.push(BackendPoint {
-                    id: pid,
-                    score: 0.0,
-                    payload,
-                    vector: None,
-                });
+        async fn delete_points(&self, collection: &str, ids: &[String]) -> anyhow::Result<()> {
+            let mut map = self.collections.lock().unwrap();
+            if let Some(items) = map.get_mut(collection) {
+                items.retain(|(eid, _, _)| !ids.iter().any(|x| x == eid));
             }
+            Ok(())
         }
-        Ok(out)
-    }
 
-    async fn upsert(
-        &self,
-        collection: &str,
-        id: &str,
-        vector: Vec<f32>,
-        payload: Map<String, Value>,
-    ) -> anyhow::Result<()> {
-        let v_raw = serde_json::to_string(&vector)?;
-        let p_raw = serde_json::to_string(&payload)?;
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT OR REPLACE INTO memory_points (collection, id, vector_json, payload_json)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![collection, id, v_raw, p_raw],
-        )?;
-        Ok(())
-    }
-
-    async fn set_payload(
-        &self,
-        collection: &str,
-        id: &str,
-        patch: Map<String, Value>,
-    ) -> anyhow::Result<()> {
-        let conn = self.conn.lock().unwrap();
-        let existing: Option<String> = conn
-            .query_row(
-                "SELECT payload_json FROM memory_points WHERE collection = ?1 AND id = ?2",
-                params![collection, id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(raw) = existing else {
-            return Ok(());
-        };
-        let mut payload: Map<String, Value> = serde_json::from_str(&raw).unwrap_or_default();
-        for (k, v) in patch {
-            payload.insert(k, v);
-        }
-        let updated = serde_json::to_string(&payload)?;
-        conn.execute(
-            "UPDATE memory_points SET payload_json = ?1 WHERE collection = ?2 AND id = ?3",
-            params![updated, collection, id],
-        )?;
-        Ok(())
-    }
-
-    async fn overwrite_payload(
-        &self,
-        collection: &str,
-        id: &str,
-        payload: Map<String, Value>,
-    ) -> anyhow::Result<()> {
-        let raw = serde_json::to_string(&payload)?;
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE memory_points SET payload_json = ?1 WHERE collection = ?2 AND id = ?3",
-            params![raw, collection, id],
-        )?;
-        Ok(())
-    }
-
-    async fn delete_points(&self, collection: &str, ids: &[String]) -> anyhow::Result<()> {
-        let conn = self.conn.lock().unwrap();
-        for id in ids {
-            conn.execute(
-                "DELETE FROM memory_points WHERE collection = ?1 AND id = ?2",
-                params![collection, id],
-            )?;
-        }
-        Ok(())
-    }
-
-    async fn scroll(
-        &self,
-        collection: &str,
-        filter: Option<&BackendFilter>,
-        limit: usize,
-        offset: Option<Value>,
-        with_vectors: bool,
-    ) -> anyhow::Result<(Vec<BackendPoint>, Option<Value>)> {
-        let skip = offset.and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
-            "SELECT id, vector_json, payload_json FROM memory_points WHERE collection = ?1 ORDER BY rowid ASC",
-        )?;
-        let rows = stmt.query_map(params![collection], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?;
-        let mut out = Vec::new();
-        let mut matched_idx = 0usize;
-        let mut has_more = false;
-        for row in rows {
-            let (id, v_raw, p_raw) = row?;
-            let payload: Map<String, Value> = serde_json::from_str(&p_raw).unwrap_or_default();
-            if let Some(f) = filter
-                && !Self::matches_filter(&payload, f)
-            {
-                continue;
+        async fn scroll(
+            &self,
+            collection: &str,
+            filter: Option<&BackendFilter>,
+            limit: usize,
+            offset: Option<Value>,
+            with_vectors: bool,
+        ) -> anyhow::Result<(Vec<BackendPoint>, Option<Value>)> {
+            let skip = offset.and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let map = self.collections.lock().unwrap();
+            let mut out = Vec::new();
+            let mut matched_idx = 0usize;
+            let mut has_more = false;
+            if let Some(items) = map.get(collection) {
+                for (id, vec, payload) in items {
+                    if let Some(f) = filter
+                        && !Self::matches_filter(payload, f)
+                    {
+                        continue;
+                    }
+                    if matched_idx < skip {
+                        matched_idx += 1;
+                        continue;
+                    }
+                    if out.len() >= limit {
+                        has_more = true;
+                        break;
+                    }
+                    out.push(BackendPoint {
+                        id: id.clone(),
+                        score: 0.0,
+                        payload: payload.clone(),
+                        vector: if with_vectors { Some(vec.clone()) } else { None },
+                    });
+                    matched_idx += 1;
+                }
             }
-            if matched_idx < skip {
-                matched_idx += 1;
-                continue;
-            }
-            if out.len() >= limit {
-                has_more = true;
-                break;
-            }
-            let vector = if with_vectors {
-                Some(serde_json::from_str(&v_raw).unwrap_or_default())
+            let next = if has_more {
+                Some(json!(skip + out.len()))
             } else {
                 None
             };
-            out.push(BackendPoint {
-                id,
-                score: 0.0,
-                payload,
-                vector,
-            });
-            matched_idx += 1;
+            Ok((out, next))
         }
-        let next = if has_more {
-            Some(json!(skip + out.len()))
-        } else {
-            None
-        };
-        Ok((out, next))
     }
 }

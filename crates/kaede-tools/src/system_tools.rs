@@ -17,7 +17,6 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::Stdio;
-use tokio::process::Command;
 
 /// Definiciones para el modelo.
 pub fn tool_definitions() -> Vec<(&'static str, &'static str, Value)> {
@@ -69,13 +68,15 @@ pub fn tool_definitions() -> Vec<(&'static str, &'static str, Value)> {
         ),
         (
             "file_outline",
-            "Estructura de un fichero sin leerlo entero: imports, símbolos de primer nivel y \
-             sus líneas. Mucho más barato que read_file para ficheros grandes cuando solo \
-             necesitas saber qué hay dentro.",
+            "Estructura de un fichero sin leerlo entero: imports, símbolos con rango de líneas \
+             (`inicio-fin`) y filtro opcional. Soporta Rust, Dart/Flutter, Python, JS/TS, Go, \
+             Java/Kotlin, C/C++, Swift, Lua, etc. Úsalo antes de `read_file` en ficheros largos.",
             json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Ruta del fichero." }
+                    "path": { "type": "string", "description": "Ruta del fichero (soporta `~/`)." },
+                    "filter": { "type": "string", "description": "Filtro opcional (subcadena) sobre nombre o firma del símbolo." },
+                    "limit": { "type": "integer", "description": "Máximo de símbolos a mostrar (default 150, max 400)." }
                 },
                 "required": ["path"]
             }),
@@ -102,10 +103,30 @@ pub async fn call(tool: &str, args: &Value, cwd: &Path) -> Result<String> {
     }
 }
 
-/// Ejecuta un comando y devuelve stdout (o stderr si falla).
+/// Ejecuta un comando de solo lectura directamente (sin `systemd-run`).
 async fn run(cmd: &str, args: &[&str]) -> String {
-    let out = Command::new(cmd)
+    let out = tokio::process::Command::new(cmd)
         .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .await;
+    match out {
+        Ok(o) => {
+            let stdout = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if stdout.is_empty() {
+                String::from_utf8_lossy(&o.stderr).trim().to_string()
+            } else {
+                stdout
+            }
+        }
+        Err(e) => format!("({cmd} no disponible: {e})"),
+    }
+}
+
+/// Ejecuta un comando de ciclo de vida desacoplado del cgroup del daemon.
+async fn run_detached(cmd: &str, args: &[&str]) -> String {
+    let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let out = crate::detach::program_command(cmd, &owned)
         .stdin(Stdio::null())
         .output()
         .await;
@@ -265,7 +286,7 @@ async fn service_ctl(args: &Value) -> Result<String> {
         "restart" | "start" | "stop" => {
             let mut a = base.clone();
             a.extend([action, name]);
-            let out = run("systemctl", &a).await;
+            let out = run_detached("systemctl", &a).await;
             // Verificar que quedó activo.
             let mut s = base.clone();
             s.extend(["is-active", name]);
@@ -311,15 +332,22 @@ fn file_outline(args: &Value, cwd: &Path) -> Result<String> {
         .get("path")
         .and_then(|v| v.as_str())
         .context("file_outline requiere 'path'")?;
-    let path = if Path::new(raw).is_absolute() {
-        std::path::PathBuf::from(raw)
-    } else {
-        cwd.join(raw)
-    };
+    let path = crate::native::resolve_path(raw, cwd);
     let content = std::fs::read_to_string(&path)
         .with_context(|| format!("no se pudo leer {}", path.display()))?;
 
     let (symbols, relations) = crate::codebase_extract::extract(&path, raw, &content);
+    let filter = args
+        .get("filter")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(150)
+        .clamp(1, 400) as usize;
 
     let mut out = format!(
         "{} — {} líneas\n\n",
@@ -331,10 +359,13 @@ fn file_outline(args: &Value, cwd: &Path) -> Result<String> {
         .iter()
         .filter(|r| r.kind == "IMPORTS")
         .collect();
-    if !imports.is_empty() {
+    if !imports.is_empty() && filter.is_none() {
         out.push_str("Imports:\n");
-        for r in imports.iter().take(20) {
+        for r in imports.iter().take(25) {
             out.push_str(&format!("  {}\n", r.target_qn));
+        }
+        if imports.len() > 25 {
+            out.push_str(&format!("  … (+{} más)\n", imports.len() - 25));
         }
         out.push('\n');
     }
@@ -342,6 +373,12 @@ fn file_outline(args: &Value, cwd: &Path) -> Result<String> {
     let mut top: Vec<&crate::codebase_engine::Symbol> = symbols
         .iter()
         .filter(|s| s.label != "File")
+        .filter(|s| {
+            filter.as_ref().is_none_or(|f| {
+                s.name.to_ascii_lowercase().contains(f)
+                    || s.signature.to_ascii_lowercase().contains(f)
+            })
+        })
         .collect();
     top.sort_by_key(|s| s.start_line);
 
@@ -349,14 +386,17 @@ fn file_outline(args: &Value, cwd: &Path) -> Result<String> {
         out.push_str("(sin símbolos reconocidos)\n");
     } else {
         out.push_str("Símbolos:\n");
-        for s in top.iter().take(80) {
+        for s in top.iter().take(limit) {
             out.push_str(&format!(
-                "  {:>5}  {:<10} {}\n",
-                s.start_line, s.label, s.name
+                "  {:>5}-{:<5}  {:<10} {}\n",
+                s.start_line, s.end_line, s.label, s.name
             ));
         }
-        if top.len() > 80 {
-            out.push_str(&format!("  … (+{} más)\n", top.len() - 80));
+        if top.len() > limit {
+            out.push_str(&format!(
+                "  … (+{} más; pasa `filter` o sube `limit`)\n",
+                top.len() - limit
+            ));
         }
     }
     Ok(out)
@@ -381,6 +421,31 @@ mod tests {
         assert!(is_system_tool("sys_probe"));
         assert!(is_system_tool("service_ctl"));
         assert!(!is_system_tool("bash"));
+    }
+
+    #[tokio::test]
+    async fn file_outline_supports_dart_ranges_and_filter() {
+        let dir = std::env::temp_dir().join(format!("kaede-outline-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dart = dir.join("episode_page.dart");
+        std::fs::write(
+            &dart,
+            "import '../services/app_player.dart';\n\nclass EpisodePage {\n  void _toggleControls() {}\n  Future<void> play() async {}\n}\n",
+        )
+        .unwrap();
+
+        let out = call(
+            "file_outline",
+            &json!({"path": dart.display().to_string(), "filter": "toggle"}),
+            &dir,
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("4-4"), "should print start-end range: {out}");
+        assert!(out.contains("_toggleControls"), "{out}");
+        assert!(!out.contains("play"), "filter should hide unmatched symbols: {out}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

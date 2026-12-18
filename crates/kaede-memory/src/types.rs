@@ -13,6 +13,8 @@ pub enum MemoryKind {
     Decision,
     Problem,
     Procedure,
+    Workflow,
+    Credential,
     Trace,
     Doc,
     Edge,
@@ -27,6 +29,8 @@ impl MemoryKind {
             Self::Decision => "decision",
             Self::Problem => "problem",
             Self::Procedure => "procedure",
+            Self::Workflow => "workflow",
+            Self::Credential => "credential",
             Self::Trace => "trace",
             Self::Doc => "doc",
             Self::Edge => "edge",
@@ -40,6 +44,8 @@ impl MemoryKind {
             "decision" => Self::Decision,
             "problem" => Self::Problem,
             "procedure" => Self::Procedure,
+            "workflow" => Self::Workflow,
+            "credential" => Self::Credential,
             "trace" => Self::Trace,
             "doc" => Self::Doc,
             "edge" => Self::Edge,
@@ -48,7 +54,7 @@ impl MemoryKind {
     }
 
     pub fn is_complement(&self) -> bool {
-        matches!(self, Self::Procedure)
+        matches!(self, Self::Procedure | Self::Workflow)
     }
 
     pub fn is_status(&self) -> bool {
@@ -217,4 +223,63 @@ pub struct BackendFilter {
     pub must_not_deprecated: bool,
     pub text_should_any: Vec<String>,
     pub extra: HashMap<String, serde_json::Value>,
+}
+
+/// Matched workflow or procedure returned by preflight or `find_workflows`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowMatch {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub score: f32,
+    pub steps_count: usize,
+    pub revision: u64,
+    pub runs: u64,
+    pub text: String,
+}
+
+/// Request to create (or merge into an existing matching) reusable workflow.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowSaveRequest {
+    pub title: String,
+    pub trigger: String,
+    pub steps: Vec<String>,
+    pub observations: Vec<String>,
+    pub avoid: Vec<String>,
+    pub entities: Vec<String>,
+    pub tags: Vec<String>,
+    pub scope: String,
+    pub project: Option<String>,
+    pub reason: Option<String>,
+    pub source: Option<String>,
+}
+
+/// Request to evolve an existing workflow: shorten steps, record pitfalls, or add shortcuts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowOptimizeRequest {
+    pub id: String,
+    pub title: Option<String>,
+    pub trigger: Option<String>,
+    pub steps: Option<Vec<String>>,
+    pub add_observations: Vec<String>,
+    pub add_avoid: Vec<String>,
+    pub replace_observations: Option<Vec<String>>,
+    pub replace_avoid: Option<Vec<String>>,
+    pub entities: Option<Vec<String>>,
+    pub tags: Option<Vec<String>>,
+    pub reason: Option<String>,
+    pub increment_runs: bool,
+}
+
+/// Outcome of saving or optimizing a workflow inside Kaede Memory.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkflowSaveResult {
+    pub id: String,
+    pub created: bool,
+    pub updated_existing: bool,
+    pub title: String,
+    pub revision: u64,
+    pub steps_count: usize,
+    pub previous_steps_count: Option<usize>,
+    pub related: Vec<WriteCandidate>,
 }

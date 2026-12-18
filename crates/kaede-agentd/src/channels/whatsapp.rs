@@ -8,13 +8,40 @@ use crate::daemon::DaemonApp;
 use kaede_core::protocol::{ChannelKind, ControlCommand, ImageAttachment, ServerEvent};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::process::Command;
 use tokio::sync::{Mutex, mpsc};
+
+/// Resolve `kaede-wa-bridge` checking explicit path, sibling of current executable, `~/.local/bin`, and PATH.
+pub fn resolve_bridge_bin(configured: &str) -> String {
+    let trimmed = configured.trim();
+    if !trimmed.is_empty() {
+        let p = Path::new(trimmed);
+        if p.components().count() > 1 && p.is_file() {
+            return trimmed.to_string();
+        }
+    }
+    let name = if trimmed.is_empty() { "kaede-wa-bridge" } else { trimmed };
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("kaede-wa-bridge");
+        if sibling.is_file() {
+            return sibling.display().to_string();
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let local_bin = PathBuf::from(home).join(".local/bin/kaede-wa-bridge");
+        if local_bin.is_file() {
+            return local_bin.display().to_string();
+        }
+    }
+    name.to_string()
+}
 
 pub async fn run_whatsapp_adapter(app: Arc<DaemonApp>) {
     let sock_path = app
@@ -24,23 +51,27 @@ pub async fn run_whatsapp_adapter(app: Arc<DaemonApp>) {
         .bridge_socket
         .clone()
         .unwrap_or_else(|| app.paths.wa_bridge_socket.clone());
-    let bridge_bin = app.cfg.channels.whatsapp.bridge_bin.clone();
+    let bridge_bin = resolve_bridge_bin(&app.cfg.channels.whatsapp.bridge_bin);
     let wa_data = app.paths.wa_data_dir.clone();
 
     // Ensure WhatsApp Go sidecar is started if socket is not yet alive.
     if UnixStream::connect(&sock_path).await.is_err() {
-        let mut cmd = Command::new(&bridge_bin);
-        cmd.args([
-            "--socket",
-            &sock_path.display().to_string(),
-            "--db",
-            &wa_data.join("whatsmeow.db").display().to_string(),
-            "--media-dir",
-            &app.paths.blobs_dir.display().to_string(),
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        // El sidecar corre aislado del daemon: si el daemon se reinicia, el
+        // bridge sigue vivo y la sesion de WhatsApp no se pierde.
+        let mut cmd = kaede_tools::detach::program_command(
+            &bridge_bin,
+            &[
+                "--socket".to_string(),
+                sock_path.display().to_string(),
+                "--db".to_string(),
+                wa_data.join("whatsmeow.db").display().to_string(),
+                "--media-dir".to_string(),
+                app.paths.blobs_dir.display().to_string(),
+            ],
+        );
+        cmd.stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(false);
         match cmd.spawn() {
             Ok(mut child) => {
                 tracing::info!(bin = %bridge_bin, "spawned WhatsApp bridge sidecar");

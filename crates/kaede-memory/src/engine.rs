@@ -1,4 +1,4 @@
-use crate::backend::{EmbeddedBackend, QdrantBackend, VectorBackend};
+use crate::backend::{QdrantBackend, VectorBackend};
 use crate::embeddings::{EmbedKind, Embedder, build_embedder};
 use crate::entities::{
     BONUS_FLOOR, DEFAULT_MAX_ENTITY_SHARE, EntityRegistry, entity_bonus, extract_identifiers,
@@ -7,8 +7,10 @@ use crate::entities::{
 use crate::ids::{content_hash, point_id_for};
 use crate::types::{
     BackendFilter, BackendPoint, DeleteHit, DeleteRequest, MemoryKind, MemoryStats, RecallHit,
-    RecallRequest, UpdateRequest, WriteCandidate, WriteRequest, WriteResult,
+    RecallRequest, UpdateRequest, WorkflowMatch, WriteCandidate, WriteRequest, WriteResult,
 };
+use crate::vault::{CredentialSummary, CredentialVault};
+use crate::workflow::workflow_match_from_hit;
 use anyhow::bail;
 use chrono::Utc;
 use kaede_core::config::MemoryConfig;
@@ -50,7 +52,7 @@ const SUPERSEDE_ENTITY_JACCARD: f32 = 0.60;
 /// Title-token overlap (Jaccard) required by the offline compactor. Tuned
 /// against a hand-labelled sample: 0.70 keeps precision at 100%.
 const COMPACT_TITLE_JACCARD: f32 = 0.70;
-/// Titles shorter than this are too generic ("Maple Sound Control") to prove
+/// Titles shorter than this are too generic (e.g. "Audio Mixer") to prove
 /// two memories are the same subject, so they are never auto-merged.
 const COMPACT_MIN_TITLE_TOKENS: usize = 5;
 /// How many near-duplicates to report back on write.
@@ -58,6 +60,8 @@ const CANDIDATE_LIMIT: usize = 3;
 const PREFLIGHT_SCORE_NO_ENTITY: f32 = 0.40;
 const PREFLIGHT_SCORE_ENTITY: f32 = 0.37;
 const PREFLIGHT_BASE_ENTITY: f32 = 0.33;
+const WORKFLOW_PREFLIGHT_MIN_SCORE: f32 = 0.32;
+const WORKFLOW_FULL_SCORE: f32 = 0.30;
 const CACHE_TTL_SECS: u64 = 900;
 const CACHE_MAX_ENTRIES: usize = 256;
 
@@ -243,6 +247,27 @@ pub struct PreflightOutput {
     pub top_score: f32,
     pub top_base: f32,
     pub entities: Vec<String>,
+    pub matched_workflows: Vec<WorkflowMatch>,
+    pub linked_credentials: Vec<CredentialSummary>,
+    pub vault_tree_hint: Option<String>,
+}
+
+fn is_trivial_greeting_or_ack(text: &str) -> bool {
+    let lower = text.trim().to_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.is_empty() || tokens.len() > 3 {
+        return false;
+    }
+    const TRIVIAL: &[&str] = &[
+        "ok", "okay", "si", "sí", "no", "yes", "hola", "hello", "hi", "hey", "gracias", "thanks",
+        "dale", "listo", "perfecto", "entendido", "buenos", "buenas", "vale", "bien", "cool",
+        "nice", "sure", "yep", "nope", "claro", "genial",
+    ];
+    let first_trivial = TRIVIAL.contains(&tokens[0]);
+    first_trivial && !text.bytes().any(|b| b == b'/' || b.is_ascii_digit())
 }
 
 struct CachedPreflight {
@@ -250,7 +275,7 @@ struct CachedPreflight {
     output: Option<PreflightOutput>,
 }
 
-struct PreflightCache {
+pub(crate) struct PreflightCache {
     order: VecDeque<String>,
     entries: HashMap<String, CachedPreflight>,
 }
@@ -290,7 +315,7 @@ impl PreflightCache {
         );
     }
 
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.order.clear();
         self.entries.clear();
     }
@@ -298,28 +323,32 @@ impl PreflightCache {
 
 /// Embedded Memory OS service built directly into Kaede Agent.
 pub struct KaedeMemory {
-    cfg: MemoryConfig,
-    backend: Arc<dyn VectorBackend>,
-    embedder: Arc<dyn Embedder>,
-    registry: Arc<Mutex<EntityRegistry>>,
+    pub(crate) cfg: MemoryConfig,
+    pub(crate) backend: Arc<dyn VectorBackend>,
+    pub(crate) embedder: Arc<dyn Embedder>,
+    pub(crate) registry: Arc<Mutex<EntityRegistry>>,
     ready: Arc<Mutex<bool>>,
-    cache: Arc<Mutex<PreflightCache>>,
+    pub(crate) cache: Arc<Mutex<PreflightCache>>,
     http: reqwest::Client,
+    pub(crate) vault: Option<Arc<CredentialVault>>,
 }
 
 impl KaedeMemory {
     pub fn open(
         cfg: MemoryConfig,
-        memory_db_path: &Path,
         qdrant_api_key: String,
         embed_api_key: String,
     ) -> anyhow::Result<Self> {
-        let backend: Arc<dyn VectorBackend> = if cfg.backend.eq_ignore_ascii_case("embedded") {
-            Arc::new(EmbeddedBackend::open(memory_db_path)?)
-        } else {
-            Arc::new(QdrantBackend::new(cfg.qdrant_url.clone(), qdrant_api_key))
-        };
-        let embedder: Arc<dyn Embedder> = Arc::from(build_embedder(&cfg, embed_api_key));
+        let backend_norm = cfg.backend.trim().to_ascii_lowercase();
+        if !backend_norm.is_empty() && backend_norm != "qdrant" {
+            bail!(
+                "unsupported memory.backend '{}' : Kaede Memory uses unified Qdrant ('qdrant')",
+                cfg.backend
+            );
+        }
+        let backend: Arc<dyn VectorBackend> =
+            Arc::new(QdrantBackend::new(cfg.qdrant_url.clone(), qdrant_api_key));
+        let embedder: Arc<dyn Embedder> = Arc::from(build_embedder(&cfg, embed_api_key)?);
         let http = reqwest::Client::builder()
             .timeout(Duration::from_millis(600))
             .build()?;
@@ -332,7 +361,56 @@ impl KaedeMemory {
             ready: Arc::new(Mutex::new(false)),
             cache: Arc::new(Mutex::new(PreflightCache::new())),
             http,
+            vault: None,
         })
+    }
+
+    pub fn open_with_vault(
+        cfg: MemoryConfig,
+        vault_db_path: &Path,
+        vault_key_path: &Path,
+        qdrant_api_key: String,
+        embed_api_key: String,
+    ) -> anyhow::Result<Self> {
+        let mut mem = Self::open(cfg, qdrant_api_key, embed_api_key)?;
+        let vault = CredentialVault::open(vault_db_path, vault_key_path)?;
+        mem.vault = Some(Arc::new(vault));
+        Ok(mem)
+    }
+
+    pub fn open_with_embedder(
+        cfg: MemoryConfig,
+        qdrant_api_key: String,
+        embedder: Arc<dyn Embedder>,
+    ) -> anyhow::Result<Self> {
+        let backend_norm = cfg.backend.trim().to_ascii_lowercase();
+        if !backend_norm.is_empty() && backend_norm != "qdrant" {
+            bail!(
+                "unsupported memory.backend '{}' : Kaede Memory uses unified Qdrant ('qdrant')",
+                cfg.backend
+            );
+        }
+        let backend: Arc<dyn VectorBackend> =
+            Arc::new(QdrantBackend::new(cfg.qdrant_url.clone(), qdrant_api_key));
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(600))
+            .build()?;
+
+        Ok(Self {
+            cfg,
+            backend,
+            embedder,
+            registry: Arc::new(Mutex::new(EntityRegistry::new())),
+            ready: Arc::new(Mutex::new(false)),
+            cache: Arc::new(Mutex::new(PreflightCache::new())),
+            http,
+            vault: None,
+        })
+    }
+
+    pub fn with_vault(mut self, vault: Arc<CredentialVault>) -> Self {
+        self.vault = Some(vault);
+        self
     }
 
     /// Construct with explicit trait backends (used by unit and integration tests).
@@ -349,6 +427,7 @@ impl KaedeMemory {
             ready: Arc::new(Mutex::new(false)),
             cache: Arc::new(Mutex::new(PreflightCache::new())),
             http: reqwest::Client::new(),
+            vault: None,
         }
     }
 
@@ -407,7 +486,7 @@ impl KaedeMemory {
         })
     }
 
-    /// Pre-turn deterministic preflight with O(1) density guard and in-memory TTL cache.
+    /// Pre-turn deterministic preflight with O(1) density guard, workflow matching, and TTL cache.
     pub async fn preflight(
         &self,
         last_role: &str,
@@ -420,51 +499,122 @@ impl KaedeMemory {
             return None;
         }
         let text = user_message.trim();
-        if text.chars().count() < 25 {
+        if text.chars().count() < 6 || is_trivial_greeting_or_ack(text) {
             return None;
         }
         let tokens_count = text.split_whitespace().count();
         let structural = extract_identifiers(text);
         let has_path_or_digit = text.bytes().any(|b| b == b'/' || b.is_ascii_digit());
-        if tokens_count < 5 && structural.is_empty() && !has_path_or_digit {
-            return None;
-        }
+        let short_actionable =
+            text.chars().count() < 25 && tokens_count < 5 && structural.is_empty() && !has_path_or_digit;
 
         let cache_key = format!(
-            "{}:{}:{}",
-            self.cfg.preflight_limit, self.cfg.preflight_max_chars, text
+            "{}:{}:{}:{}",
+            self.cfg.preflight_limit,
+            self.cfg.preflight_max_chars,
+            if short_actionable { "wf" } else { "full" },
+            text
         );
         if let Some(cached) = self.cache.lock().await.get(&cache_key) {
             return cached;
         }
 
-        let req = RecallRequest {
+        let matched_entities = self.registry.lock().await.match_query(text);
+        let wf_req = RecallRequest {
             query: Some(text.to_string()),
-            limit: self.cfg.preflight_limit,
+            kinds: Some(vec!["workflow".to_string(), "procedure".to_string()]),
+            limit: 2,
             max_chars: self.cfg.preflight_max_chars,
             ..Default::default()
         };
-        let Ok((hits, block)) = self.recall_with_hits(&req).await else {
-            return None;
-        };
+        let wf_hits_raw = self
+            .recall_with_hits(&wf_req)
+            .await
+            .map(|(h, _)| h)
+            .unwrap_or_default();
+        let wf_hits: Vec<RecallHit> = wf_hits_raw
+            .into_iter()
+            .filter(|h| h.score >= WORKFLOW_PREFLIGHT_MIN_SCORE)
+            .collect();
 
-        let matched_entities = self.registry.lock().await.match_query(text);
-        let top = hits.first();
-        let top_score = top.map_or(0.0, |h| h.score);
-        let top_base = top.map_or(0.0, |h| h.base);
-        let passes = if !matched_entities.is_empty() {
-            top_score >= PREFLIGHT_SCORE_ENTITY && top_base >= PREFLIGHT_BASE_ENTITY
-        } else {
-            top_score >= PREFLIGHT_SCORE_NO_ENTITY
-        };
+        let mut merged_hits: Vec<RecallHit> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        for h in &wf_hits {
+            if seen_ids.insert(h.id.clone()) {
+                merged_hits.push(h.clone());
+            }
+        }
 
-        let output = if passes && !block.is_empty() {
-            Some(PreflightOutput {
-                block,
-                top_score,
-                top_base,
-                entities: matched_entities,
-            })
+        let mut general_passed = false;
+        if !short_actionable {
+            let req = RecallRequest {
+                query: Some(text.to_string()),
+                limit: self.cfg.preflight_limit,
+                max_chars: self.cfg.preflight_max_chars,
+                ..Default::default()
+            };
+            if let Ok((hits, _)) = self.recall_with_hits(&req).await {
+                if let Some(top) = hits.first() {
+                    general_passed = if !matched_entities.is_empty() {
+                        top.score >= PREFLIGHT_SCORE_ENTITY && top.base >= PREFLIGHT_BASE_ENTITY
+                    } else {
+                        top.score >= PREFLIGHT_SCORE_NO_ENTITY
+                    };
+                }
+                if general_passed {
+                    for h in hits {
+                        if seen_ids.insert(h.id.clone()) {
+                            merged_hits.push(h);
+                        }
+                    }
+                }
+            }
+        }
+
+        let passes = !wf_hits.is_empty() || general_passed;
+        let output = if passes && !merged_hits.is_empty() {
+            merged_hits.truncate(self.cfg.preflight_limit.max(2));
+            let block = Self::render(&merged_hits, self.cfg.preflight_max_chars);
+            let matched_workflows: Vec<WorkflowMatch> = merged_hits
+                .iter()
+                .filter(|h| h.kind == "workflow" || h.kind == "procedure")
+                .map(workflow_match_from_hit)
+                .collect();
+            let hit_ids: Vec<String> = merged_hits.iter().map(|h| h.id.clone()).collect();
+            let mut ctx_parts = vec![text.to_string()];
+            let mut ctx_tags: Vec<String> = Vec::new();
+            for h in &merged_hits {
+                ctx_parts.push(h.summary.clone());
+                ctx_parts.push(h.text.clone());
+                if let Some(arr) = h.payload.get("tags").and_then(|v| v.as_array()) {
+                    for t in arr {
+                        if let Some(s) = t.as_str() {
+                            ctx_tags.push(s.to_string());
+                        }
+                    }
+                }
+                ctx_tags.extend(h.entities.iter().cloned());
+            }
+            let ctx_blob = ctx_parts.join("\n");
+            let linked_credentials =
+                self.contextual_credentials_for_hits(&hit_ids, &ctx_blob, &ctx_tags, 5);
+            let vault_tree_hint = self.vault_category_summary();
+            let top = merged_hits.first();
+            let top_score = top.map_or(0.0, |h| h.score);
+            let top_base = top.map_or(0.0, |h| h.base);
+            if block.is_empty() {
+                None
+            } else {
+                Some(PreflightOutput {
+                    block,
+                    top_score,
+                    top_base,
+                    entities: matched_entities,
+                    matched_workflows,
+                    linked_credentials,
+                    vault_tree_hint,
+                })
+            }
         } else {
             None
         };
@@ -1040,7 +1190,7 @@ impl KaedeMemory {
             return None;
         }
 
-        // A short title ("Maple Sound Control") cannot prove two memories share
+        // A short title (e.g. "Audio Mixer") cannot prove two memories share
         // a subject, so those always go to manual review.
         if ja.len() < COMPACT_MIN_TITLE_TOKENS || jb.len() < COMPACT_MIN_TITLE_TOKENS {
             return None;
@@ -1172,10 +1322,17 @@ impl KaedeMemory {
         Ok(merged)
     }
 
-    async fn invalidate_caches(&self) {
+    pub async fn invalidate_local_cache(&self) {
+        self.cache.lock().await.clear();
+        let _ = self.reload_registry().await;
+    }
+
+    pub async fn invalidate_caches(&self) {
         self.cache.lock().await.clear();
         if !self.cfg.invalidate_url.trim().is_empty()
-            && self.cfg.embed_provider.eq_ignore_ascii_case("http")
+            && (self.cfg.embed_provider.eq_ignore_ascii_case("http")
+                || self.cfg.embed_provider.eq_ignore_ascii_case("fastembed")
+                || self.cfg.embed_provider.trim().is_empty())
         {
             let _ = self.http.post(&self.cfg.invalidate_url).send().await;
         }
@@ -1215,7 +1372,7 @@ impl KaedeMemory {
     /// the new memory's by at least `SUPERSEDE_ENTITY_JACCARD`. Exact entity
     /// equality used to be required, which meant memories about the same thing
     /// with slightly different entity lists were never compared at all.
-    async fn find_candidates(
+    pub(crate) async fn find_candidates(
         &self,
         vector: &[f32],
         kind: &str,
@@ -1517,6 +1674,7 @@ impl KaedeMemory {
                 hit.id
             );
             let opens_body = (index == 0 && hit.score >= FULL_TEXT_MIN_SCORE)
+                || (hit.kind == "workflow" && hit.score >= WORKFLOW_FULL_SCORE)
                 || (index == 1
                     && (dual || (hit.kind == "procedure" && hit.score >= PROCEDURE_FULL_SCORE)));
             let mut full = String::new();
@@ -1550,7 +1708,7 @@ impl KaedeMemory {
         lines.join("\n")
     }
 
-    fn to_hit(p: BackendPoint, via: &str) -> RecallHit {
+    pub(crate) fn to_hit(p: BackendPoint, via: &str) -> RecallHit {
         let kind = p
             .payload
             .get("kind")
@@ -1594,7 +1752,7 @@ impl KaedeMemory {
         }
     }
 
-    fn is_dead(payload: &Map<String, Value>) -> bool {
+    pub(crate) fn is_dead(payload: &Map<String, Value>) -> bool {
         payload.get("status").and_then(|v| v.as_str()) == Some("superseded")
             || payload.get("deprecated").and_then(|v| v.as_bool()) == Some(true)
     }
@@ -1628,20 +1786,17 @@ impl KaedeMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::embeddings::LexicalEmbedder;
-    use uuid::Uuid;
+    use crate::backend::test_helpers::MockVectorBackend;
+    use crate::embeddings::test_helpers::TestHashEmbedder;
 
     #[tokio::test]
-    async fn embedded_memory_write_recall_update_delete_and_preflight_cycle() {
-        let tmp = std::env::temp_dir().join(format!("kaede-mem-{}.db", Uuid::new_v4()));
+    async fn memory_write_recall_update_delete_and_preflight_cycle() {
         let cfg = MemoryConfig {
-            backend: "embedded".into(),
-            embed_provider: "lexical".into(),
             embed_dim: 256,
             ..Default::default()
         };
-        let backend = Arc::new(EmbeddedBackend::open(&tmp).unwrap());
-        let embedder = Arc::new(LexicalEmbedder::new(256));
+        let backend = Arc::new(MockVectorBackend::new());
+        let embedder = Arc::new(TestHashEmbedder::new(256));
         let mem = KaedeMemory::with_components(cfg, backend, embedder);
 
         let w1 = mem
@@ -1731,8 +1886,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(deleted.len(), 1);
-
-        let _ = std::fs::remove_file(&tmp);
     }
 
     fn point(id: &str, kind: &str, summary: &str, text: &str, ents: &[&str]) -> BackendPoint {
@@ -1836,8 +1989,8 @@ mod tests {
 
     #[test]
     fn compactor_refuses_inverse_relations() {
-        let a = point("a", "fact", "Relation: SambaShare --[connects]--> WindowsVM", "", &[]);
-        let b = point("b", "fact", "Relation: WindowsVM --[connects_to]--> SambaShare", "", &[]);
+        let a = point("a", "fact", "Relation: FileShare --[connects]--> ClientHost", "", &[]);
+        let b = point("b", "fact", "Relation: ClientHost --[connects_to]--> FileShare", "", &[]);
         assert_eq!(
             KaedeMemory::compact_verdict(&a, &b, 0.99, &HashSet::new(), &HashSet::new()),
             None
@@ -1846,8 +1999,8 @@ mod tests {
 
     #[test]
     fn compactor_merges_relation_typo() {
-        let a = point("a", "fact", "Relation: Erick --[has_tutor_thesis]--> William Trelles", "", &[]);
-        let b = point("b", "fact", "Relation: Rick --[has_tutor_thesis]--> William Trelles", "", &[]);
+        let a = point("a", "fact", "Relation: Alice --[reports_to]--> Carol", "", &[]);
+        let b = point("b", "fact", "Relation: Alicia --[reports_to]--> Carol", "", &[]);
         assert_eq!(
             KaedeMemory::compact_verdict(&a, &b, 0.91, &HashSet::new(), &HashSet::new()),
             Some(("relation_typo", MergeOrder::ByTimestamp))
@@ -1859,57 +2012,54 @@ mod tests {
         let a = point(
             "a",
             "decision",
-            "Migracion a proton-cachyos-slr (2026-11-08)",
-            "Instalado desde el repo cachyos, reemplazando dwproton como runner global",
-            &["proton"],
+            "Migracion a runtime-b (2026-01-08)",
+            "Instalado desde el repo del sistema, reemplazando runtime-a como runner global",
+            &["runtime"],
         );
         let b = point(
             "b",
             "decision",
-            "Reversion a dwproton como runner principal del sistema (2026-11-11)",
-            "deshaciendo la migracion a proton-cachyos-slr del mismo dia",
-            &["proton"],
+            "Reversion a runtime-a como runner principal del sistema (2026-01-11)",
+            "deshaciendo la migracion a runtime-b del mismo dia",
+            &["runtime"],
         );
         assert_eq!(
-            KaedeMemory::compact_verdict(&a, &b, 0.94, &ents(&["proton"]), &ents(&["proton"])),
+            KaedeMemory::compact_verdict(&a, &b, 0.94, &ents(&["runtime"]), &ents(&["runtime"])),
             Some(("contradiction", MergeOrder::BNewer))
         );
     }
 
     #[test]
     fn compactor_refuses_generic_titles() {
-        // "Maple Sound Control" is too short to prove a shared subject.
+        // A short, generic title is not enough to prove a shared subject.
         let a = point(
             "a",
             "fact",
-            "Maple Sound Control",
-            "Se elimino el control de CHATMIX y se corrigio el trazado vertical de los faders",
-            &["maple-sound-control"],
+            "Audio Mixer",
+            "Se elimino el control de mezcla y se corrigio el trazado vertical de los faders",
+            &["audio-mixer"],
         );
         let b = point(
             "b",
             "fact",
-            "Maple Sound Control",
-            "Se elimino el indicador de Custom/PRESETS y se implemento auto-redimensionamiento",
-            &["maple-sound-control"],
+            "Audio Mixer",
+            "Se elimino el indicador de presets y se implemento auto-redimensionamiento",
+            &["audio-mixer"],
         );
         assert_eq!(
-            KaedeMemory::compact_verdict(&a, &b, 0.90, &ents(&["maple-sound-control"]), &ents(&["maple-sound-control"])),
+            KaedeMemory::compact_verdict(&a, &b, 0.90, &ents(&["audio-mixer"]), &ents(&["audio-mixer"])),
             None
         );
     }
 
     #[tokio::test]
     async fn write_reports_candidates_and_supersedes_problems() {
-        let tmp = std::env::temp_dir().join(format!("kaede-mem-{}.db", Uuid::new_v4()));
         let cfg = MemoryConfig {
-            backend: "embedded".into(),
-            embed_provider: "lexical".into(),
             embed_dim: 256,
             ..Default::default()
         };
-        let backend = Arc::new(EmbeddedBackend::open(&tmp).unwrap());
-        let embedder = Arc::new(LexicalEmbedder::new(256));
+        let backend = Arc::new(MockVectorBackend::new());
+        let embedder = Arc::new(TestHashEmbedder::new(256));
         let mem = KaedeMemory::with_components(cfg, backend, embedder);
 
         let mk = |text: &str, summary: &str| WriteRequest {
@@ -1986,8 +2136,6 @@ mod tests {
         );
         assert_eq!(p2.candidates.len(), 1, "but they are still reported");
         assert_eq!(p2.candidates[0].id, p1.id);
-
-        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]
@@ -2042,7 +2190,7 @@ mod tests {
     #[test]
     fn commit_guard_ignores_phone_numbers() {
         // Phone numbers are long digit runs; they must not look like commits.
-        assert!(commit_shas("Telefono: 0988850064 y 0958997149").is_empty());
+        assert!(commit_shas("Telefono: 0900000001 y 0900000002").is_empty());
         // Real abbreviated commits still match.
         let s = commit_shas("Commit fa48b4f subido a main");
         assert_eq!(s.len(), 1);

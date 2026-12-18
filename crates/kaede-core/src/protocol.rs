@@ -566,6 +566,10 @@ pub enum ServerEvent {
         channel: ChannelKind,
         user_text: String,
         timestamp: String,
+        /// Adjuntos que el usuario envio con este mensaje, para que cada
+        /// superficie muestre el mensaje tal como se envio.
+        #[serde(default)]
+        images: Vec<ImageAttachment>,
     },
     TurnRedirected {
         session_id: String,
@@ -573,6 +577,8 @@ pub enum ServerEvent {
         channel: ChannelKind,
         user_text: String,
         timestamp: String,
+        #[serde(default)]
+        images: Vec<ImageAttachment>,
     },
     MemoryPreflight {
         session_id: String,

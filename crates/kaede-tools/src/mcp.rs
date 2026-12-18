@@ -77,11 +77,18 @@ struct McpClient {
 impl McpClient {
     async fn start(name: String, cfg: &McpServerConfig) -> anyhow::Result<Self> {
         let resolved_cmd = resolve_mcp_command(&cfg.command);
+        // Los servidores MCP NO se aíslan del ciclo de vida del agente: son su
+        // infraestructura, no trabajo del usuario. Si sobrevivieran al daemon,
+        // cada reinicio dejaría un servidor huérfano escuchando en stdio sin
+        // nadie al otro lado, acumulándose sin límite. El aislamiento se aplica
+        // a lo que el usuario manda ejecutar (bash, jobs, sidecars), no a las
+        // dependencias internas del propio agente.
         let mut cmd = Command::new(&resolved_cmd);
         cmd.args(&cfg.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
         for (k, v) in &cfg.env {
             cmd.env(k, v);
         }

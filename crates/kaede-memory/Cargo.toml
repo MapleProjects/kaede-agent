@@ -7,11 +7,15 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+base64.workspace = true
 chrono.workspace = true
+dirs.workspace = true
+fastembed = { version = "8.0.0", default-features = false, features = ["onnx", "ort-download-binaries-rustls-tls", "fancy-regex"] }
 hex = "0.4"
 kaede-core = { path = "../kaede-core" }
 regex.workspace = true
 reqwest.workspace = true
+ring.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -34,8 +34,8 @@ supports_reasoning = true
 system_prompt = """
 You are Kaede, a fast technical AI assistant and coding agent.
 Be direct, concise, and factual. Match the user's language; keep technical terms in English.
-When working on a codebase, inspect architecture and symbol callers before editing files.
-Use built-in memory tools (`memory_recall`, `memory_write`, `memory_update`, `memory_delete`) for durable facts, procedures, decisions, and fixes.
+When working on a codebase, inspect architecture and symbol callers via native graph tools before editing files.
+Use built-in `memory_*`, `workflow`, and encrypted `credential` tools for durable facts, reusable flows, accounts/keys, decisions, and fixes.
 Never fabricate tool output, file paths, or command results.
 """
 compact_threshold_ratio = 0.85
@@ -45,13 +45,13 @@ vision_max_dim = 1568
 
 [memory]
 enabled = true
-# "qdrant" (recommended for production) or "embedded" (zero-dependency local SQLite vector fallback)
+# Single unified vector store shared by Kaede Agent (native tools) and external agents (MCP)
 backend = "qdrant"
 qdrant_url = "http://localhost:6333"
 qdrant_api_key_env = "KAEDE_BACKEND_API_KEY"
 collection = "kaede-memory"
-# "http" (calls /embed on a shared daemon like 127.0.0.1:7451), "openai" (/v1/embeddings), or "lexical" (offline zero-model fallback)
-embed_provider = "http"
+# "fastembed" (native Jina ONNX + automatic reuse of http://127.0.0.1:7451/embed), "http", or "openai"
+embed_provider = "fastembed"
 embed_url = "http://127.0.0.1:7451/embed"
 invalidate_url = "http://127.0.0.1:7451/invalidate"
 embed_model = "jinaai/jina-embeddings-v2-base-es"
@@ -100,6 +100,21 @@ default_session = "fresh"
 [tools]
 shell_timeout_secs = 300
 obscura_bin = "obscura"
+# Optional SearXNG JSON endpoint for `web_search` (empty = zero-config built-in search)
+web_search_url = ""
+# Checklist (`update_steps`). Ya no hay un techo fijo de 12 pasos: el agente
+# debe trocear tareas grandes en decenas de pasos atomicos.
+# Techo de pasos aceptados (se recorta a 200 como maximo absoluto).
+max_steps = 60
+# Tamano minimo de plan que se le exige al modelo para trabajo no trivial.
+# 0 desactiva el aviso.
+min_plan_steps = 8
+# Anadir (o mover al final) el paso obligatorio de evaluar y guardar en
+# Kaede Memory lo relevante antes de cerrar el turno.
+auto_memory_step = true
+# Rechazar pasos cuyo titulo sea un comando de shell, un flag o el nombre de
+# una tool: un paso es un resultado, no el mecanismo para lograrlo.
+reject_command_steps = true
 
 # Global external MCP servers (stdio JSON-RPC 2.0, shared across CLI, Telegram, and WhatsApp)
 # Note: Kaede Memory lives natively inside `[memory]` (`kaede-memory`) — never configure a memory MCP here.
@@ -116,8 +131,8 @@ obscura_bin = "obscura"
 # deferred = true
 # timeout_secs = 120
 #
-# [mcp.servers.kaede-android]
-# command = "kaede-android-tools"
+# [mcp.servers.example-android]
+# command = "example-android-tools"
 # args = []
 # deferred = true
 # timeout_secs = 120

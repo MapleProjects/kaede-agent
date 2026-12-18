@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, broadcast::error::RecvError, mpsc};
 use uuid::Uuid;
@@ -26,6 +26,9 @@ use uuid::Uuid;
 /// Per-chat Telegram Bot API rate-limit cooldown timestamps (`retry_after`) to avoid 429 blackouts.
 static TG_CHAT_COOLDOWN: LazyLock<std::sync::Mutex<HashMap<i64, Instant>>> =
     LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+/// Monotonic counter so same-millisecond outbox entries never overwrite each other.
+static TG_OUTBOX_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn tg_progress_key(session_id: &str, chat_id: i64) -> String {
     format!("tg_progress:{session_id}:{chat_id}")
@@ -35,26 +38,25 @@ fn tg_cooldown_key(chat_id: i64) -> String {
     format!("tg_cooldown:{chat_id}")
 }
 
-/// Outbox key for a final message that could not be delivered because the
-/// chat was inside a long 429 cooldown. The epoch suffix keeps insertion order
-/// and makes each entry unique.
-fn tg_outbox_key(chat_id: i64, seq: u128) -> String {
-    format!("tg_outbox:{chat_id}:{seq:020}")
+/// Outbox key for a final or command message queued during cooldown.
+/// Epoch + monotonic sequence guarantees insertion order and collision freedom.
+fn tg_outbox_key(chat_id: i64, millis: u128, seq: u64) -> String {
+    format!("tg_outbox:{chat_id}:{millis:020}_{seq:06}")
 }
 
-/// Persist a chunk that could not be delivered so the worker can retry it
-/// once the cooldown expires. Without this the final answer was lost whenever
-/// Telegram's `retry_after` exceeded the 90s inline wait.
 fn persist_tg_outbox(store: &kaede_core::store::StateStore, chat_id: i64, html: &str) {
-    let seq = SystemTime::now()
+    if html.trim().is_empty() {
+        return;
+    }
+    let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let _ = store.set_kv(&tg_outbox_key(chat_id, seq), html);
+    let seq = TG_OUTBOX_SEQ.fetch_add(1, Ordering::Relaxed);
+    let _ = store.set_kv(&tg_outbox_key(chat_id, millis, seq), html);
 }
 
-/// Send every queued chunk for `chat_id` once its cooldown has cleared.
-/// Returns how many were delivered.
+/// Send up to a bounded batch of queued chunks for `chat_id` once its cooldown clears.
 async fn drain_tg_outbox(
     http: &Client,
     base: &str,
@@ -69,17 +71,35 @@ async fn drain_tg_outbox(
         return 0;
     };
     let mut sent = 0usize;
+    const MAX_PER_TICK: usize = 4;
     for (key, html) in entries {
+        if sent >= MAX_PER_TICK {
+            break;
+        }
         match send_html(http, base, chat_id, &html).await {
             Ok(_) => {
                 let _ = app.store.delete_kv(&key);
                 sent += 1;
+                if sent < MAX_PER_TICK {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
             }
             Err(err) => {
                 if let Some(rem) = tg_chat_cooldown_remaining(chat_id) {
                     persist_tg_rate_limit(&app.store, chat_id, rem.as_secs());
+                    tracing::warn!(chat_id, cooldown_secs = rem.as_secs(), "Telegram outbox paused on 429 cooldown");
+                    break;
                 }
-                tracing::warn!(chat_id, error = %err, "Telegram outbox retry failed; se conserva para el proximo intento");
+                let msg = err.to_string();
+                let permanent_client_error = (msg.contains("(400 Bad Request)")
+                    && !is_entity_error(&err))
+                    || msg.contains("(403 Forbidden)");
+                if permanent_client_error {
+                    let _ = app.store.delete_kv(&key);
+                    tracing::warn!(chat_id, key = %key, error = %err, "Dropped unsendable Telegram outbox entry");
+                    continue;
+                }
+                tracing::warn!(chat_id, error = %err, "Telegram outbox retry failed; preserved for next tick");
                 break;
             }
         }
@@ -146,6 +166,12 @@ fn record_tg_rate_limit(chat_id: i64, val: &Value) -> Option<u64> {
                 .and_then(|w| w.trim_end_matches(|c: char| !c.is_ascii_digit()).parse::<u64>().ok())
         })?;
     let wait_secs = retry_secs.clamp(2, 3600) + 1;
+    tracing::warn!(
+        chat_id,
+        retry_after_secs = retry_secs,
+        cooldown_secs = wait_secs,
+        "Telegram API 429 rate-limit triggered; activating cooldown"
+    );
     TG_CHAT_COOLDOWN
         .lock()
         .unwrap()
@@ -737,7 +763,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
         let out_draft_seq = Arc::clone(&next_draft_id);
         let out_use_native = Arc::clone(&use_native_draft);
         let edit_interval =
-            Duration::from_millis(app.cfg.channels.telegram.stream_edit_ms.max(400));
+            Duration::from_millis(app.cfg.channels.telegram.stream_edit_ms.max(1500));
 
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_millis(900));
@@ -756,29 +782,30 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                     continue;
                                 }
                                 let shared_chat = counts_by_chat.get(&draft.chat_id).copied().unwrap_or(1) > 1;
+                                // Throttle idle spinner updates strongly to prevent Telegram 429 edit storms.
                                 let base_cadence = if draft.background {
                                     if draft.dirty {
-                                        Duration::from_millis(2400)
-                                    } else {
                                         Duration::from_millis(4500)
+                                    } else {
+                                        Duration::from_millis(9000)
+                                    }
+                                } else if !draft.dirty {
+                                    if draft.has_pushed_once {
+                                        Duration::from_millis(6000)
+                                    } else {
+                                        Duration::from_millis(1200)
                                     }
                                 } else if draft.buf.is_empty() {
-                                    if draft.dirty {
-                                        Duration::from_millis(900)
-                                    } else {
-                                        Duration::from_millis(1600)
-                                    }
+                                    Duration::from_millis(2400)
                                 } else {
-                                    edit_interval
+                                    edit_interval.max(Duration::from_millis(2000))
                                 };
                                 let cadence = if shared_chat {
-                                    base_cadence.max(Duration::from_millis(2600))
+                                    base_cadence.max(Duration::from_millis(3600))
                                 } else {
                                     base_cadence
                                 };
-                                if draft.last_edit.elapsed() >= cadence
-                                    && (draft.dirty || draft.buf.is_empty() || draft.background)
-                                {
+                                if draft.last_edit.elapsed() >= cadence {
                                     draft.tick = draft.tick.wrapping_add(1);
                                     draft.dirty = false;
                                     draft.last_edit = Instant::now();
@@ -829,31 +856,25 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                         let Some(work) = work else { break; };
                         match work {
                             TgWork::SendHtml { chat_id, html } => {
-                                if let Err(err) = send_html(&out_http, &out_base, chat_id, &html).await
-                                    && let Some(wait) = tg_chat_cooldown_remaining(chat_id)
-                                {
-                                    persist_tg_rate_limit(&out_app.store, chat_id, wait.as_secs());
-                                    tracing::warn!(chat_id, %err, "Telegram SendHtml skipped/rate-limited");
-                                }
+                                let _ = send_html_reliable(
+                                    &out_http, &out_base, &out_app, chat_id, &html, None,
+                                )
+                                .await;
                             }
                             TgWork::SendHtmlMarkup {
                                 chat_id,
                                 html,
                                 reply_markup,
                             } => {
-                                if let Err(err) = send_html_with_markup(
+                                let _ = send_html_reliable(
                                     &out_http,
                                     &out_base,
+                                    &out_app,
                                     chat_id,
                                     &html,
                                     reply_markup,
                                 )
-                                .await
-                                    && let Some(wait) = tg_chat_cooldown_remaining(chat_id)
-                                {
-                                    persist_tg_rate_limit(&out_app.store, chat_id, wait.as_secs());
-                                    tracing::warn!(chat_id, %err, "Telegram SendHtmlMarkup skipped/rate-limited");
-                                }
+                                .await;
                             }
                             TgWork::SendChatAction { chat_id, action } => {
                                 let _ = send_chat_action(&out_http, &out_base, chat_id, action).await;
@@ -903,11 +924,11 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                             continue;
                                         }
                                         let min_gap = if draft.background {
-                                            Duration::from_millis(1200)
+                                            Duration::from_millis(4000)
                                         } else if draft.buf.is_empty() {
-                                            Duration::from_millis(650)
+                                            Duration::from_millis(2000)
                                         } else {
-                                            edit_interval
+                                            edit_interval.max(Duration::from_millis(1800))
                                         };
                                         if draft.has_pushed_once && draft.last_edit.elapsed() < min_gap {
                                             continue;
@@ -959,9 +980,6 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                     let mut list = Vec::new();
                                     for ((rid, _), d) in guard.iter_mut() {
                                         if rid != &run_id || d.background {
-                                            continue;
-                                        }
-                                        if tg_chat_cooldown_remaining(d.chat_id).is_some() {
                                             continue;
                                         }
                                         d.has_pushed_once = false;
@@ -1074,8 +1092,13 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                         {
                                             continue;
                                         }
-                                        let _ = send_html_with_markup(
-                                            &out_http, &out_base, d.chat_id, &html, markup,
+                                        let _ = send_html_reliable(
+                                            &out_http,
+                                            &out_base,
+                                            &out_app,
+                                            d.chat_id,
+                                            &html,
+                                            markup,
                                         )
                                         .await;
                                     } else {
@@ -1087,7 +1110,15 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                         {
                                             continue;
                                         }
-                                        let _ = send_html(&out_http, &out_base, d.chat_id, &html).await;
+                                        let _ = send_html_reliable(
+                                            &out_http,
+                                            &out_base,
+                                            &out_app,
+                                            d.chat_id,
+                                            &html,
+                                            None,
+                                        )
+                                        .await;
                                     }
                                 }
                                 if removed.is_empty() {
@@ -1099,7 +1130,15 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                             .store
                                             .delete_kv(&tg_progress_key(&session_id, chat_id));
                                         let html = format_error_card_html(None, &error);
-                                        let _ = send_html(&out_http, &out_base, chat_id, &html).await;
+                                        let _ = send_html_reliable(
+                                            &out_http,
+                                            &out_base,
+                                            &out_app,
+                                            chat_id,
+                                            &html,
+                                            None,
+                                        )
+                                        .await;
                                     }
                                 }
                             }
@@ -1160,8 +1199,13 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                         {
                                             continue;
                                         }
-                                        let _ = send_html_with_markup(
-                                            &out_http, &out_base, d.chat_id, &html, markup,
+                                        let _ = send_html_reliable(
+                                            &out_http,
+                                            &out_base,
+                                            &out_app,
+                                            d.chat_id,
+                                            &html,
+                                            markup,
                                         )
                                         .await;
                                     } else {
@@ -1524,10 +1568,10 @@ async fn attach_telegram_session(
             && msg.chars().count() < CHUNK_CHARS
         {
             if edit_html(http, base, chat_id, mid, &msg).await.is_err() {
-                let _ = send_html(http, base, chat_id, &msg).await;
+                let _ = send_html_reliable(http, base, app, chat_id, &msg, None).await;
             }
         } else {
-            let _ = send_html(http, base, chat_id, &msg).await;
+            let _ = send_html_reliable(http, base, app, chat_id, &msg, None).await;
         }
     }
 
@@ -1888,7 +1932,7 @@ async fn handle_telegram_slash_command(
     match cmd.as_str() {
         "/start" | "/help" => {
             let html = format_help_html();
-            let _ = send_html(http, base, chat_id, &html).await;
+            let _ = send_html_reliable(http, base, app, chat_id, &html, None).await;
             true
         }
         "/unbind" => {
@@ -1897,11 +1941,13 @@ async fn handle_telegram_slash_command(
             let _ = app
                 .store
                 .remove_channel_binding(ChannelKind::Telegram, peer_key);
-            let _ = send_html(
+            let _ = send_html_reliable(
                 http,
                 base,
+                app,
                 chat_id,
                 "<b>Sesión desvinculada.</b>\nNo recibirás mensajes de ninguna sesión hasta que escribas un mensaje o uses <code>/resume</code>.",
+                None,
             )
             .await;
             true
@@ -1949,21 +1995,25 @@ async fn handle_telegram_slash_command(
                     )
                     .await
                     {
-                        let _ = send_html(
+                        let _ = send_html_reliable(
                             http,
                             base,
+                            app,
                             chat_id,
                             &format!("<b>Error:</b> {}", escape_html_text(&format!("{err:#}"))),
+                            None,
                         )
                         .await;
                     }
                 }
                 Err(err) => {
-                    let _ = send_html(
+                    let _ = send_html_reliable(
                         http,
                         base,
+                        app,
                         chat_id,
                         &format!("<b>Error:</b> {}", escape_html_text(&format!("{err:#}"))),
+                        None,
                     )
                     .await;
                 }
@@ -2012,14 +2062,16 @@ async fn handle_telegram_slash_command(
                             parked
                         );
                     }
-                    let _ = send_html(http, base, chat_id, &body).await;
+                    let _ = send_html_reliable(http, base, app, chat_id, &body, None).await;
                 }
                 Err(err) => {
-                    let _ = send_html(
+                    let _ = send_html_reliable(
                         http,
                         base,
+                        app,
                         chat_id,
                         &format!("<b>Error:</b> {}", escape_html_text(&format!("{err:#}"))),
+                        None,
                     )
                     .await;
                 }
@@ -2150,7 +2202,7 @@ async fn handle_telegram_slash_command(
             }
 
             let markup = (!kb_rows.is_empty()).then(|| json!({ "inline_keyboard": kb_rows }));
-            let _ = send_html_with_markup(http, base, chat_id, &html, markup).await;
+            let _ = send_html_reliable(http, base, app, chat_id, &html, markup).await;
             true
         }
         "/status" => {
@@ -2208,7 +2260,7 @@ async fn handle_telegram_slash_command(
                     s.usage.output_tokens,
                     state_str
                 );
-                let _ = send_html(http, base, chat_id, &html).await;
+                let _ = send_html_reliable(http, base, app, chat_id, &html, None).await;
             }
             true
         }
@@ -2218,11 +2270,13 @@ async fn handle_telegram_slash_command(
                 "cancel" | "rm" | "del" => {
                     let id = arg.split_whitespace().nth(1).unwrap_or("");
                     if id.is_empty() {
-                        let _ = send_html(
+                        let _ = send_html_reliable(
                             http,
                             base,
+                            app,
                             chat_id,
                             "Uso: <code>/schedule cancel &lt;id&gt;</code>",
+                            None,
                         )
                         .await;
                     } else {
@@ -2237,7 +2291,7 @@ async fn handle_telegram_slash_command(
                             ),
                             Err(err) => format!("Error al cancelar: {}", escape_html_text(&format!("{err:#}"))),
                         };
-                        let _ = send_html(http, base, chat_id, &msg).await;
+                        let _ = send_html_reliable(http, base, app, chat_id, &msg, None).await;
                     }
                 }
                 _ => {
@@ -2251,18 +2305,28 @@ async fn handle_telegram_slash_command(
                         Ok(jobs) => crate::channels::format_schedules_text(&jobs, true),
                         Err(err) => format!("Error al listar tareas: {err:#}"),
                     };
-                    let _ = send_html(http, base, chat_id, &escape_html_text(&body)).await;
+                    let _ = send_html_reliable(
+                        http,
+                        base,
+                        app,
+                        chat_id,
+                        &escape_html_text(&body),
+                        None,
+                    )
+                    .await;
                 }
             }
             true
         }
         "/btw" => {
             if arg.is_empty() {
-                let _ = send_html(
+                let _ = send_html_reliable(
                     http,
                     base,
+                    app,
                     chat_id,
                     "Uso: <code>/btw &lt;pregunta&gt;</code>\nResponde aparte usando el contexto actual sin alterar el historial.",
+                    None,
                 )
                 .await;
             } else {
@@ -2286,14 +2350,24 @@ async fn handle_telegram_slash_command(
                                 escape_html_text(&btw_q),
                                 to_telegram_html(&ans)
                             );
-                            let _ = send_html(&btw_http, &btw_base, chat_id, &body).await;
-                        }
-                        Err(err) => {
-                            let _ = send_html(
+                            let _ = send_html_reliable(
                                 &btw_http,
                                 &btw_base,
+                                &btw_app,
+                                chat_id,
+                                &body,
+                                None,
+                            )
+                            .await;
+                        }
+                        Err(err) => {
+                            let _ = send_html_reliable(
+                                &btw_http,
+                                &btw_base,
+                                &btw_app,
                                 chat_id,
                                 &format!("<b>Error /btw:</b> {}", escape_html_text(&format!("{err:#}"))),
+                                None,
                             )
                             .await;
                         }
@@ -2336,28 +2410,33 @@ async fn handle_telegram_slash_command(
                             return true;
                         }
                         let formatted = format_command_reply_html(&parsed, &reply);
-                        let _ = send_html(http, base, chat_id, &formatted).await;
+                        let _ =
+                            send_html_reliable(http, base, app, chat_id, &formatted, None).await;
                     }
                     Err(err) => {
-                        let _ = send_html(
+                        let _ = send_html_reliable(
                             http,
                             base,
+                            app,
                             chat_id,
                             &format!("<b>Error:</b> {}", escape_html_text(&format!("{err:#}"))),
+                            None,
                         )
                         .await;
                     }
                 }
                 true
             } else {
-                let _ = send_html(
+                let _ = send_html_reliable(
                     http,
                     base,
+                    app,
                     chat_id,
                     &format!(
                         "Comando desconocido: <code>{}</code>\nUsa /help para ver los comandos disponibles.",
                         escape_html_text(&cmd)
                     ),
+                    None,
                 )
                 .await;
                 true
@@ -2677,7 +2756,7 @@ async fn send_sessions_picker(
     if let Some((html, markup, _, _)) =
         build_sessions_picker(app, active_session, show_current_context, 0).await
     {
-        let _ = send_html_with_markup(http, base, chat_id, &html, markup).await;
+        let _ = send_html_reliable(http, base, app, chat_id, &html, markup).await;
     }
 }
 
@@ -3052,6 +3131,52 @@ fn tail_chars(text: &str, max: usize) -> String {
     s
 }
 
+/// Send HTML (with optional inline keyboard) immediately, OR persist to `tg_outbox` on
+/// cooldown/transient failure without blocking the outbound worker or command loop.
+async fn send_html_reliable(
+    http: &Client,
+    base: &str,
+    app: &DaemonApp,
+    chat_id: i64,
+    html: &str,
+    reply_markup: Option<Value>,
+) -> anyhow::Result<bool> {
+    if let Some(rem) = tg_chat_cooldown_remaining(chat_id) {
+        persist_tg_outbox(&app.store, chat_id, html);
+        tracing::info!(
+            chat_id,
+            cooldown_secs = rem.as_secs(),
+            "Telegram 429 cooldown active; queued message in tg_outbox"
+        );
+        return Ok(false);
+    }
+
+    let res = if reply_markup.is_some() {
+        send_html_with_markup(http, base, chat_id, html, reply_markup).await
+    } else {
+        send_html(http, base, chat_id, html).await
+    };
+    match res {
+        Ok(_) => Ok(true),
+        Err(err) => {
+            if let Some(rem) = tg_chat_cooldown_remaining(chat_id) {
+                persist_tg_rate_limit(&app.store, chat_id, rem.as_secs());
+            }
+            let msg = err.to_string();
+            let permanent_client_error =
+                (msg.contains("(400 Bad Request)") && !is_entity_error(&err))
+                    || msg.contains("(403 Forbidden)");
+            if permanent_client_error {
+                tracing::error!(chat_id, error = %err, "Telegram rejected message permanently");
+                return Err(err);
+            }
+            persist_tg_outbox(&app.store, chat_id, html);
+            tracing::warn!(chat_id, error = %err, "Telegram send failed; queued message in tg_outbox");
+            Ok(false)
+        }
+    }
+}
+
 async fn deliver_final_text(
     http: &Client,
     base: &str,
@@ -3060,25 +3185,34 @@ async fn deliver_final_text(
     draft_msg_id: Option<i64>,
     text: &str,
 ) {
-    // Se trocea el Markdown, no el HTML: cortar el HTML puede partir una
-    // etiqueta por la mitad y la Bot API rechaza el mensaje.
     let chunks = split_markdown_chunks(text, CHUNK_CHARS);
-    for (idx, chunk) in chunks.iter().enumerate() {
-        // El mensaje final NUNCA se descarta. Antes, si el cooldown 429 pasaba
-        // de 12s se hacia `break` y la respuesta se perdia: el usuario veia
-        // que Telegram dejaba de reportar justo al terminar la tarea. Ahora se
-        // espera el cooldown completo (con tope) y se reintenta.
-        if let Some(rem) = tg_chat_cooldown_remaining(chat_id) {
-            const MAX_WAIT: Duration = Duration::from_secs(90);
-            let wait = rem.min(MAX_WAIT);
+    const MAX_SHORT_COOLDOWN_WAIT: Duration = Duration::from_secs(6);
+
+    // Avoid stalling the outbound worker during long 429 bans: wait briefly only for <= 6s
+    // cooldowns, otherwise persist all chunks into tg_outbox immediately in order.
+    if let Some(rem) = tg_chat_cooldown_remaining(chat_id) {
+        if rem <= MAX_SHORT_COOLDOWN_WAIT {
             tracing::info!(
                 chat_id,
-                cooldown_secs = rem.as_secs(),
-                wait_secs = wait.as_secs(),
-                "Telegram: esperando cooldown 429 antes de entregar el mensaje final"
+                wait_secs = rem.as_secs(),
+                "Telegram: waiting short 429 cooldown before final delivery"
             );
-            tokio::time::sleep(wait).await;
+            tokio::time::sleep(rem + Duration::from_millis(100)).await;
+        } else {
+            for chunk in &chunks {
+                persist_tg_outbox(&app.store, chat_id, &to_telegram_html(chunk));
+            }
+            tracing::warn!(
+                chat_id,
+                chunks = chunks.len(),
+                cooldown_secs = rem.as_secs(),
+                "Telegram long 429 cooldown active; queued final response chunks to tg_outbox without blocking"
+            );
+            return;
         }
+    }
+
+    for (idx, chunk) in chunks.iter().enumerate() {
         let html = to_telegram_html(chunk);
         if idx == 0
             && let Some(mid) = draft_msg_id
@@ -3089,25 +3223,25 @@ async fn deliver_final_text(
         if let Err(err) = send_html(http, base, chat_id, &html).await {
             if let Some(rem) = tg_chat_cooldown_remaining(chat_id) {
                 persist_tg_rate_limit(&app.store, chat_id, rem.as_secs());
-                // Un ultimo intento tras el cooldown: perder la respuesta
-                // final es peor que esperar unos segundos de mas.
-                let wait = rem.min(Duration::from_secs(90));
-                tokio::time::sleep(wait).await;
-                if let Err(err2) = send_html(http, base, chat_id, &html).await {
-                    // El cooldown supera la espera inline (p.ej. 1h tras un
-                    // turno con muchas ediciones). En vez de descartar la
-                    // respuesta, se encola en el outbox persistente y el
-                    // worker la reenvia cuando Telegram libere el chat.
-                    persist_tg_outbox(&app.store, chat_id, &html);
-                    tracing::warn!(
-                        chat_id,
-                        error = %err2,
-                        "Telegram send_html failed again after cooldown; mensaje final encolado en outbox"
-                    );
+                if rem <= MAX_SHORT_COOLDOWN_WAIT {
+                    tokio::time::sleep(rem + Duration::from_millis(100)).await;
+                    if send_html(http, base, chat_id, &html).await.is_ok() {
+                        continue;
+                    }
                 }
-            } else {
-                tracing::warn!(chat_id, error = %err, "Telegram send_html failed");
             }
+            // Queue current chunk AND every trailing chunk in exact order.
+            persist_tg_outbox(&app.store, chat_id, &html);
+            for rest in &chunks[idx + 1..] {
+                persist_tg_outbox(&app.store, chat_id, &to_telegram_html(rest));
+            }
+            tracing::warn!(
+                chat_id,
+                queued = chunks.len() - idx,
+                error = %err,
+                "Telegram send_html failed; queued remaining final chunks in tg_outbox"
+            );
+            break;
         }
     }
 }
@@ -4132,7 +4266,7 @@ mod tests {
     #[test]
     fn sanitize_file_name_strips_paths_and_controls() {
         assert_eq!(sanitize_file_name("../../etc/passwd"), "passwd");
-        assert_eq!(sanitize_file_name("C:\\Users\\Maple\\a.torrent"), "a.torrent");
+        assert_eq!(sanitize_file_name("C:\\Users\\Example\\a.torrent"), "a.torrent");
         assert_eq!(sanitize_file_name("bad\u{7}name.zip"), "bad_name.zip");
         assert_eq!(sanitize_file_name("   "), "attachment");
         assert_eq!(sanitize_file_name(""), "attachment");
@@ -4172,5 +4306,36 @@ mod tests {
         let photo = ImageAttachment::from_path("/tmp/tg-x.jpg", "image/jpeg");
         assert_eq!(photo.label(), "/tmp/tg-x.jpg");
         assert!(photo.is_raster_image());
+    }
+
+    #[test]
+    fn tg_outbox_preserves_order_for_same_millisecond_chunks() {
+        let dir = std::env::temp_dir().join(format!("kaede-tg-ob-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store =
+            kaede_core::store::StateStore::open(&dir.join("state.db"), "/tmp", "test-model")
+                .unwrap();
+
+        persist_tg_outbox(&store, 42, "chunk-1");
+        persist_tg_outbox(&store, 42, "chunk-2");
+        persist_tg_outbox(&store, 42, "chunk-3");
+
+        let entries = store.list_kv_prefix("tg_outbox:42:").unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].1, "chunk-1");
+        assert_eq!(entries[1].1, "chunk-2");
+        assert_eq!(entries[2].1, "chunk-3");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tg_cooldown_records_and_blocks_without_panic() {
+        let chat_id = 999_001_234i64;
+        let payload = json!({ "ok": false, "parameters": { "retry_after": 120 } });
+        let recorded = record_tg_rate_limit(chat_id, &payload).unwrap();
+        assert_eq!(recorded, 121);
+        assert!(tg_cooldown_guard(chat_id).is_err());
+        TG_CHAT_COOLDOWN.lock().unwrap().remove(&chat_id);
     }
 }

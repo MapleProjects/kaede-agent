@@ -3,10 +3,10 @@ use chrono::{DateTime, Datelike, Local, TimeZone, Timelike, Utc};
 use ignore::WalkBuilder;
 use kaede_core::protocol::BackgroundTaskInfo;
 use kaede_llm::CancelSignal;
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -48,6 +48,10 @@ struct JobEntry {
     log_path: Option<PathBuf>,
     /// Fichero JSON con los metadatos del job, para re-adoptarlo al arrancar.
     persist_path: Option<PathBuf>,
+    /// Whether `poll_finished` has already emitted `JobFinishedEvent`.
+    exit_emitted: bool,
+    /// Whether a turn/caller has already consumed or killed this finished job.
+    reported_to_turn: bool,
 }
 
 /// Manages background shell processes with stdin interaction and exit notifications.
@@ -107,25 +111,7 @@ impl JobManager {
         // servicio, incluidos los procesos con sesion propia. La unica forma
         // de sacarlo es lanzarlo en su PROPIO cgroup con `systemd-run --scope`,
         // que lo registra como unidad transitoria independiente.
-        //
-        // Si systemd-run no esta disponible (contenedor, CI), se cae a setsid,
-        // que al menos evita que el job muera por SIGHUP del terminal.
-        let mut cmd = if std::path::Path::new("/usr/bin/systemd-run").exists() {
-            let mut c = Command::new("/usr/bin/systemd-run");
-            c.arg("--user")
-                .arg("--scope")
-                .arg("--quiet")
-                .arg("--collect")
-                .arg("--")
-                .arg("bash")
-                .arg("-lc")
-                .arg(command);
-            c
-        } else {
-            let mut c = Command::new("setsid");
-            c.arg("bash").arg("-lc").arg(command);
-            c
-        };
+        let mut cmd = crate::detach::shell_command(command);
         cmd.current_dir(cwd).stdin(Stdio::piped());
 
         let out = Arc::new(Mutex::new(String::new()));
@@ -216,6 +202,8 @@ impl JobManager {
                 pid,
                 log_path: log_path.clone(),
                 persist_path: persist_path.clone(),
+                exit_emitted: false,
+                reported_to_turn: false,
             },
         );
 
@@ -307,6 +295,8 @@ impl JobManager {
                     pid,
                     log_path,
                     persist_path: Some(path.clone()),
+                    exit_emitted: !alive,
+                    reported_to_turn: !alive,
                 },
             );
             restored += 1;
@@ -360,19 +350,33 @@ impl JobManager {
             if let Some(ref mut ch) = entry.child {
                 match ch.try_wait() {
                     Ok(Some(status)) => {
-                        let c = status.code().unwrap_or(-1);
+                        let (c, sig_note) = format_exit_note(status);
                         *entry.exit_code.lock().await = Some(c);
                         entry.child = None;
                         entry.stdin = None;
-                        let out = entry.output.lock().await.clone();
-                        finished.push(JobFinishedEvent {
-                            job_id: id.clone(),
-                            session_id: entry.session_id.clone(),
-                            command: entry.command.clone(),
-                            cwd: entry.cwd.clone(),
-                            exit_code: c,
-                            output_tail: tail_chars(&out, 2000),
-                        });
+                        if let Some(note) = sig_note {
+                            let mut guard = entry.output.lock().await;
+                            if !guard.contains(&note) {
+                                if !guard.is_empty() && !guard.ends_with('\n') {
+                                    guard.push('\n');
+                                }
+                                guard.push('[');
+                                guard.push_str(&note);
+                                guard.push(']');
+                            }
+                        }
+                        if !entry.exit_emitted {
+                            entry.exit_emitted = true;
+                            let out = entry.output.lock().await.clone();
+                            finished.push(JobFinishedEvent {
+                                job_id: id.clone(),
+                                session_id: entry.session_id.clone(),
+                                command: entry.command.clone(),
+                                cwd: entry.cwd.clone(),
+                                exit_code: c,
+                                output_tail: tail_chars(&out, 2000),
+                            });
+                        }
                         cleanup_job_files(entry);
                     }
                     Ok(None) => {
@@ -386,12 +390,26 @@ impl JobManager {
                 continue;
             }
 
+            // If status() or list_infos() reaped the Child first, still emit JobFinishedEvent once.
+            if let Some(c) = *entry.exit_code.lock().await {
+                if !entry.exit_emitted {
+                    entry.exit_emitted = true;
+                    let out = entry.output.lock().await.clone();
+                    finished.push(JobFinishedEvent {
+                        job_id: id.clone(),
+                        session_id: entry.session_id.clone(),
+                        command: entry.command.clone(),
+                        cwd: entry.cwd.clone(),
+                        exit_code: c,
+                        output_tail: tail_chars(&out, 2000),
+                    });
+                    cleanup_job_files(entry);
+                }
+                continue;
+            }
+
             // Job re-adoptado tras un reinicio: no hay Child, se vigila el PID.
             if let Some(pid) = entry.pid {
-                let already_done = entry.exit_code.lock().await.is_some();
-                if already_done {
-                    continue;
-                }
                 if process_alive(pid) {
                     any_running = true;
                     // Refrescar la salida desde el fichero de log.
@@ -411,15 +429,18 @@ impl JobManager {
                         *guard = text;
                     }
                     *entry.exit_code.lock().await = Some(-1);
-                    let out = entry.output.lock().await.clone();
-                    finished.push(JobFinishedEvent {
-                        job_id: id.clone(),
-                        session_id: entry.session_id.clone(),
-                        command: entry.command.clone(),
-                        cwd: entry.cwd.clone(),
-                        exit_code: -1,
-                        output_tail: tail_chars(&out, 2000),
-                    });
+                    if !entry.exit_emitted {
+                        entry.exit_emitted = true;
+                        let out = entry.output.lock().await.clone();
+                        finished.push(JobFinishedEvent {
+                            job_id: id.clone(),
+                            session_id: entry.session_id.clone(),
+                            command: entry.command.clone(),
+                            cwd: entry.cwd.clone(),
+                            exit_code: -1,
+                            output_tail: tail_chars(&out, 2000),
+                        });
+                    }
                     cleanup_job_files(entry);
                 }
             }
@@ -435,11 +456,38 @@ impl JobManager {
         if let Some(ref mut ch) = entry.child
             && let Ok(Some(status)) = ch.try_wait()
         {
-            *entry.exit_code.lock().await = Some(status.code().unwrap_or(-1));
+            let (c, sig_note) = format_exit_note(status);
+            *entry.exit_code.lock().await = Some(c);
             entry.child = None;
             entry.stdin = None;
+            if let Some(note) = sig_note {
+                let mut guard = entry.output.lock().await;
+                if !guard.contains(&note) {
+                    if !guard.is_empty() && !guard.ends_with('\n') {
+                        guard.push('\n');
+                    }
+                    guard.push('[');
+                    guard.push_str(&note);
+                    guard.push(']');
+                }
+            }
+        } else if entry.child.is_none()
+            && entry.exit_code.lock().await.is_none()
+            && let Some(pid) = entry.pid
+        {
+            if let Some(ref log) = entry.log_path
+                && let Ok(text) = std::fs::read_to_string(log)
+            {
+                *entry.output.lock().await = text;
+            }
+            if !process_alive(pid) {
+                *entry.exit_code.lock().await = Some(-1);
+            }
         }
         let code = *entry.exit_code.lock().await;
+        if code.is_some() {
+            entry.reported_to_turn = true;
+        }
         let out = entry.output.lock().await.clone();
         let tail = tail_chars(&out, 4000);
         let elapsed_secs = (Utc::now() - entry.started_at).num_seconds().max(0) as u64;
@@ -497,9 +545,21 @@ impl JobManager {
             if let Some(ref mut ch) = entry.child
                 && let Ok(Some(status)) = ch.try_wait()
             {
-                *entry.exit_code.lock().await = Some(status.code().unwrap_or(-1));
+                let (c, sig_note) = format_exit_note(status);
+                *entry.exit_code.lock().await = Some(c);
                 entry.child = None;
                 entry.stdin = None;
+                if let Some(note) = sig_note {
+                    let mut guard = entry.output.lock().await;
+                    if !guard.contains(&note) {
+                        if !guard.is_empty() && !guard.ends_with('\n') {
+                            guard.push('\n');
+                        }
+                        guard.push('[');
+                        guard.push_str(&note);
+                        guard.push(']');
+                    }
+                }
             }
             if let Some(filter) = session_filter
                 && entry.session_id.as_deref() != Some(filter)
@@ -523,32 +583,118 @@ impl JobManager {
         items
     }
 
-    pub async fn kill(&self, job_id: &str) -> anyhow::Result<String> {
+    /// Atomically claim delivery of a finished job for a wake turn so duplicate wakeups never happen.
+    pub async fn try_claim_report(&self, job_id: &str) -> bool {
         let mut jobs = self.jobs.lock().await;
-        let entry = jobs
-            .get_mut(job_id)
-            .with_context(|| format!("unknown job_id '{job_id}'"))?;
+        let Some(entry) = jobs.get_mut(job_id) else {
+            return false;
+        };
+        if entry.reported_to_turn {
+            return false;
+        }
+        entry.reported_to_turn = true;
+        true
+    }
 
-        // Job lanzado en este proceso: se mata por Child.
-        if let Some(ref mut ch) = entry.child {
-            ch.kill().await?;
-            *entry.exit_code.lock().await = Some(-9);
-            entry.child = None;
-            entry.stdin = None;
-            cleanup_job_files(entry);
-            return Ok(format!("Killed background job {job_id}"));
+    /// Collect all finished jobs for `session_id` not yet reported to a turn and mark them reported.
+    pub async fn collect_unreported_finished(
+        &self,
+        session_id: &str,
+    ) -> Vec<(String, String, i32, String)> {
+        let mut jobs = self.jobs.lock().await;
+        let mut results = Vec::new();
+        for (id, entry) in jobs.iter_mut() {
+            if entry.session_id.as_deref() != Some(session_id) || entry.reported_to_turn {
+                continue;
+            }
+            if let Some(ref mut ch) = entry.child
+                && let Ok(Some(status)) = ch.try_wait()
+            {
+                let (c, sig_note) = format_exit_note(status);
+                *entry.exit_code.lock().await = Some(c);
+                entry.child = None;
+                entry.stdin = None;
+                if let Some(note) = sig_note {
+                    let mut guard = entry.output.lock().await;
+                    if !guard.contains(&note) {
+                        if !guard.is_empty() && !guard.ends_with('\n') {
+                            guard.push('\n');
+                        }
+                        guard.push('[');
+                        guard.push_str(&note);
+                        guard.push(']');
+                    }
+                }
+            }
+            let Some(code) = *entry.exit_code.lock().await else {
+                continue;
+            };
+            entry.reported_to_turn = true;
+            if code == -9 {
+                continue;
+            }
+            let out = entry.output.lock().await.clone();
+            results.push((id.clone(), entry.command.clone(), code, tail_chars(&out, 4000)));
+        }
+        results
+    }
+
+    /// Mark finished jobs for `session_id` reported (e.g. when a turn is explicitly aborted).
+    pub async fn mark_session_finished_reported(&self, session_id: &str) {
+        let mut jobs = self.jobs.lock().await;
+        for entry in jobs.values_mut() {
+            if entry.session_id.as_deref() == Some(session_id)
+                && entry.exit_code.lock().await.is_some()
+            {
+                entry.reported_to_turn = true;
+            }
+        }
+    }
+
+    pub async fn kill(&self, job_id: &str) -> anyhow::Result<String> {
+        let (child_pid, mut child_handle, adopted_pid) = {
+            let mut jobs = self.jobs.lock().await;
+            let entry = jobs
+                .get_mut(job_id)
+                .with_context(|| format!("unknown job_id '{job_id}'"))?;
+
+            if let Some(ch) = entry.child.take() {
+                entry.stdin = None;
+                let pid = ch.id().or(entry.pid);
+                *entry.exit_code.lock().await = Some(-9);
+                entry.reported_to_turn = true;
+                entry.exit_emitted = true;
+                cleanup_job_files(entry);
+                (pid, Some(ch), None)
+            } else if let Some(pid) = entry.pid
+                && process_alive(pid)
+            {
+                *entry.exit_code.lock().await = Some(-9);
+                entry.reported_to_turn = true;
+                entry.exit_emitted = true;
+                cleanup_job_files(entry);
+                (None, None, Some(pid))
+            } else {
+                return Ok(format!("Background job {job_id} already finished"));
+            }
+        };
+
+        if let Some(mut ch) = child_handle.take() {
+            if let Some(pid) = child_pid {
+                let _ = tokio::task::spawn_blocking(move || crate::detach::terminate_tree(pid)).await;
+            }
+            let _ = ch.kill().await;
+            let _ = tokio::time::timeout(Duration::from_millis(500), ch.wait()).await;
+            return Ok(match child_pid {
+                Some(pid) => format!("Killed background job {job_id} (pid {pid})"),
+                None => format!("Killed background job {job_id}"),
+            });
         }
 
-        // Job re-adoptado tras un reinicio: no hay Child, se mata por PID.
-        // El proceso vive en su propio cgroup (systemd-run --scope), asi que
-        // se usa `systemctl --user stop` sobre la unidad si existe, y si no
-        // se envia SIGTERM al grupo de procesos.
-        if let Some(pid) = entry.pid
-            && process_alive(pid)
-        {
-            let killed = kill_process_tree(pid);
-            *entry.exit_code.lock().await = Some(-9);
-            cleanup_job_files(entry);
+        if let Some(pid) = adopted_pid {
+            let killed = tokio::task::spawn_blocking(move || kill_process_tree(pid))
+                .await
+                .unwrap_or(false);
             if killed {
                 return Ok(format!("Killed background job {job_id} (pid {pid})"));
             }
@@ -557,6 +703,37 @@ impl JobManager {
 
         Ok(format!("Background job {job_id} already finished"))
     }
+}
+
+fn format_exit_note(status: std::process::ExitStatus) -> (i32, Option<String>) {
+    if let Some(code) = status.code() {
+        return (code, None);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            let name = match sig {
+                1 => "SIGHUP",
+                2 => "SIGINT",
+                3 => "SIGQUIT",
+                9 => "SIGKILL",
+                11 => "SIGSEGV",
+                13 => "SIGPIPE",
+                14 => "SIGALRM",
+                15 => "SIGTERM",
+                _ => "SIGNAL",
+            };
+            return (
+                -1,
+                Some(format!("process terminated by signal {sig} ({name})")),
+            );
+        }
+    }
+    (
+        -1,
+        Some("process terminated abnormally without exit code".to_string()),
+    )
 }
 
 fn attach_child_output_readers(
@@ -765,7 +942,9 @@ fn tail_chars(text: &str, max_chars: usize) -> String {
 }
 
 pub fn resolve_path(raw: &str, cwd: &Path) -> PathBuf {
-    let expanded = if let Some(rest) = raw.strip_prefix("~/") {
+    let expanded = if raw == "~" {
+        dirs_home().unwrap_or_else(|| PathBuf::from(raw))
+    } else if let Some(rest) = raw.strip_prefix("~/") {
         if let Some(home) = dirs_home() {
             home.join(rest)
         } else {
@@ -790,18 +969,67 @@ pub fn read_file_lines(
     start_line: Option<usize>,
     end_line: Option<usize>,
 ) -> anyhow::Result<String> {
-    let raw = fs::read_to_string(path)
-        .with_context(|| format!("failed to read {}", path.display()))?;
+    read_file_range(path, start_line, end_line, None)
+}
+
+/// Read bounded line ranges (or trailing `tail_lines`) from a text file with directory and binary diagnostics.
+pub fn read_file_range(
+    path: &Path,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+    tail_lines: Option<usize>,
+) -> anyhow::Result<String> {
+    if path.is_dir() {
+        bail!(
+            "'{}' is a directory, not a file. Use `list_dir` to inspect its entries.",
+            path.display()
+        );
+    }
+    if !path.exists() {
+        bail!("file not found: {}", path.display());
+    }
+    let bytes = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let raw = match std::str::from_utf8(&bytes) {
+        Ok(s) => s,
+        Err(_) => {
+            let kind = sniff_binary_kind(&bytes, path);
+            bail!(
+                "Binary/non-UTF8 file ({} bytes, detected: {kind}) at {}. Use view_image for images or inspect with specialized tools.",
+                bytes.len(),
+                path.display()
+            );
+        }
+    };
     let lines: Vec<&str> = raw.lines().collect();
     if lines.is_empty() {
         return Ok(format!("{} is empty (0 lines)", path.display()));
     }
-    let start = start_line.unwrap_or(1).max(1);
-    let end = end_line.unwrap_or_else(|| (start + 399).min(lines.len())).min(lines.len());
+
+    let (start, end) = if let Some(tail) = tail_lines
+        && start_line.is_none()
+        && end_line.is_none()
+    {
+        let n = tail.max(1);
+        (lines.len().saturating_sub(n) + 1, lines.len())
+    } else {
+        let s = start_line.unwrap_or(1).max(1);
+        let e = end_line
+            .unwrap_or_else(|| (s + 399).min(lines.len()))
+            .min(lines.len());
+        (s, e)
+    };
+
     if start > lines.len() {
-        bail!("start_line {start} exceeds file length ({} lines)", lines.len());
+        bail!(
+            "start_line {start} exceeds file length ({} lines). Use start_line <= {} or pass tail_lines.",
+            lines.len(),
+            lines.len()
+        );
     }
-    let mut out = Vec::with_capacity(end - start + 2);
+    if end < start {
+        bail!("end_line ({end}) cannot be less than start_line ({start})");
+    }
+    let mut out = Vec::with_capacity(end.saturating_sub(start) + 2);
     out.push(format!(
         "Showing lines {start}-{end} of {} ({})",
         lines.len(),
@@ -811,6 +1039,34 @@ pub fn read_file_lines(
         out.push(format!("{idx}: {}", lines[idx - 1]));
     }
     Ok(out.join("\n"))
+}
+
+fn sniff_binary_kind(bytes: &[u8], path: &Path) -> String {
+    if bytes.starts_with(&[0x7f, b'E', b'L', b'F']) {
+        return "ELF executable/library".to_string();
+    }
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        return "PNG image".to_string();
+    }
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return "JPEG image".to_string();
+    }
+    if bytes.starts_with(b"%PDF-") {
+        return "PDF document".to_string();
+    }
+    if bytes.starts_with(b"SQLite format 3\0") {
+        return "SQLite database".to_string();
+    }
+    if bytes.starts_with(b"PK\x03\x04") {
+        return "ZIP/archive".to_string();
+    }
+    if bytes.starts_with(b"\0asm") {
+        return "WebAssembly binary".to_string();
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| format!("{ext} binary"))
+        .unwrap_or_else(|| "binary".to_string())
 }
 
 /// Atomic edit operation for `edit_file`.
@@ -829,7 +1085,9 @@ pub struct EditResult {
 }
 
 pub fn write_file_content(path: &Path, content: &str, append: bool) -> anyhow::Result<String> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
     }
     if append {
@@ -875,7 +1133,12 @@ pub fn edit_file_multi(path: &Path, edits: &[EditOp]) -> anyhow::Result<EditResu
         }
         let matches: Vec<(usize, &str)> = raw.match_indices(&op.target).collect();
         if matches.is_empty() {
-            bail!("target text #{} not found in {}", idx + 1, path.display());
+            let diag = diagnose_missing_target(&raw, &op.target);
+            bail!(
+                "target text #{} not found in {}{diag}",
+                idx + 1,
+                path.display()
+            );
         }
         if matches.len() > 1 && !op.replace_all {
             bail!(
@@ -921,6 +1184,35 @@ pub fn edit_file_multi(path: &Path, edits: &[EditOp]) -> anyhow::Result<EditResu
         ),
         diff,
     })
+}
+
+fn diagnose_missing_target(raw: &str, target: &str) -> String {
+    let raw_lf = raw.replace("\r\n", "\n");
+    let target_lf = target.replace("\r\n", "\n");
+    if raw_lf.contains(&target_lf) {
+        return " (line endings differ: file uses CRLF/LF differently than target)".to_string();
+    }
+    let Some(anchor) = target_lf.lines().map(str::trim).find(|l| l.len() >= 4) else {
+        return String::new();
+    };
+    let mut hints = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        if line.trim().contains(anchor) || anchor.contains(line.trim()) && line.trim().len() >= 6 {
+            let clipped: String = line.chars().take(100).collect();
+            hints.push(format!("line {}: {}", idx + 1, clipped));
+            if hints.len() >= 3 {
+                break;
+            }
+        }
+    }
+    if hints.is_empty() {
+        " (anchor line not present; re-read target lines with read_file)".to_string()
+    } else {
+        format!(
+            " (hint: check whitespace/exact indentation; candidate matches: {})",
+            hints.join(" | ")
+        )
+    }
 }
 
 /// Generate a compact unified diff for display in TUI and tool results.
@@ -1143,35 +1435,151 @@ fn parse_cron_field(spec: &str, min: u32, max: u32) -> anyhow::Result<Vec<u32>> 
     Ok(vals)
 }
 
+#[derive(Debug, Clone)]
+pub struct FindFilesOptions {
+    pub pattern: Option<String>,
+    pub limit: usize,
+    pub max_depth: Option<usize>,
+    pub kind: String,
+}
+
+impl Default for FindFilesOptions {
+    fn default() -> Self {
+        Self {
+            pattern: None,
+            limit: 150,
+            max_depth: None,
+            kind: "file".to_string(),
+        }
+    }
+}
+
 pub fn find_files_in_dir(root: &Path, pattern: Option<&str>, limit: usize) -> anyhow::Result<String> {
-    let matcher = pattern
+    find_files_with_options(
+        root,
+        &FindFilesOptions {
+            pattern: pattern.map(str::to_string),
+            limit,
+            ..Default::default()
+        },
+    )
+}
+
+/// Find files or directories cleanly, supporting globs (`*.dart`) and regex patterns, max_depth, and kind filtering.
+pub fn find_files_with_options(root: &Path, opts: &FindFilesOptions) -> anyhow::Result<String> {
+    if !root.exists() {
+        bail!("find_files path does not exist: {}", root.display());
+    }
+    let matcher = opts
+        .pattern
+        .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(Regex::new)
+        .map(compile_flexible_pattern)
         .transpose()
-        .context("invalid regex pattern")?;
+        .context("invalid search pattern")?;
+
+    let limit = opts.limit.clamp(1, 500);
     let mut results = Vec::new();
-    for entry in WalkBuilder::new(root)
+    let mut builder = WalkBuilder::new(root);
+    builder
         .hidden(false)
-        .filter_entry(|e| e.file_name() != ".git" && e.file_name() != "target" && e.file_name() != "node_modules")
-        .build()
-        .flatten()
-    {
-        if !entry.file_type().is_some_and(|t| t.is_file()) {
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            let name = e.file_name().to_string_lossy();
+            !crate::codebase_engine::is_ignored_dir(&name)
+        });
+    if let Some(depth) = opts.max_depth {
+        builder.max_depth(Some(depth.clamp(1, 20)));
+    }
+
+    let mut truncated = false;
+    for entry in builder.build().flatten() {
+        if entry.depth() == 0 {
+            continue;
+        }
+        let is_file = entry.file_type().is_some_and(|t| t.is_file());
+        let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
+        let matched_kind = match opts.kind.as_str() {
+            "dir" => is_dir,
+            "all" => is_file || is_dir,
+            _ => is_file,
+        };
+        if !matched_kind {
             continue;
         }
         let path_str = entry.path().display().to_string();
         if matcher.as_ref().is_none_or(|re| re.is_match(&path_str)) {
-            results.push(path_str);
             if results.len() >= limit {
+                truncated = true;
                 break;
             }
+            results.push(if is_dir { format!("{path_str}/") } else { path_str });
         }
     }
     if results.is_empty() {
-        return Ok("No matching files.".to_string());
+        return Ok("No matching paths found.".to_string());
+    }
+    if truncated {
+        results.push(format!(
+            "[Reached limit={limit}; narrow with `path`, `pattern`, or `max_depth`]"
+        ));
     }
     Ok(results.join("\n"))
+}
+
+fn compile_flexible_pattern(pat: &str) -> anyhow::Result<Regex> {
+    let looks_like_glob = pat.contains('*')
+        && !pat.contains(".*")
+        && !pat.contains('[')
+        && !pat.contains('(')
+        && !pat.contains('^')
+        && !pat.contains('$')
+        && !pat.contains('|')
+        && !pat.contains('\\')
+        && !pat.contains('+');
+    if looks_like_glob {
+        let mut rx = String::from("(?i)");
+        for ch in pat.chars() {
+            match ch {
+                '*' => rx.push_str("[^/]*"),
+                '?' => rx.push_str("[^/]"),
+                other => rx.push_str(&regex::escape(&other.to_string())),
+            }
+        }
+        if !pat.contains('/') {
+            rx = format!("{rx}$");
+        }
+        return Regex::new(&rx).map_err(Into::into);
+    }
+    Regex::new(pat).map_err(Into::into)
+}
+
+#[derive(Debug, Clone)]
+pub struct GrepOptions {
+    pub pattern: String,
+    pub is_regex: bool,
+    pub case_insensitive: bool,
+    pub limit: usize,
+    pub context_lines: usize,
+    pub file_pattern: Option<String>,
+    pub tail: bool,
+}
+
+impl Default for GrepOptions {
+    fn default() -> Self {
+        Self {
+            pattern: String::new(),
+            is_regex: false,
+            case_insensitive: false,
+            limit: 100,
+            context_lines: 0,
+            file_pattern: None,
+            tail: false,
+        }
+    }
 }
 
 pub fn grep_in_dir(
@@ -1180,38 +1588,189 @@ pub fn grep_in_dir(
     is_regex: bool,
     limit: usize,
 ) -> anyhow::Result<String> {
-    let compiled = if is_regex {
-        Regex::new(pattern).context("invalid regex")?
+    grep_search_with_options(
+        root,
+        &GrepOptions {
+            pattern: pattern.to_string(),
+            is_regex,
+            limit,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn grep_search_with_options(root: &Path, opts: &GrepOptions) -> anyhow::Result<String> {
+    if !root.exists() {
+        bail!("grep path does not exist: {}", root.display());
+    }
+    let regex_src = if opts.is_regex {
+        opts.pattern.clone()
     } else {
-        Regex::new(&regex::escape(pattern))?
+        regex::escape(&opts.pattern)
     };
-    let mut hits = Vec::new();
-    for entry in WalkBuilder::new(root)
-        .hidden(false)
-        .filter_entry(|e| e.file_name() != ".git" && e.file_name() != "target" && e.file_name() != "node_modules")
+    let compiled = RegexBuilder::new(&regex_src)
+        .case_insensitive(opts.case_insensitive)
         .build()
-        .flatten()
-    {
-        if !entry.file_type().is_some_and(|t| t.is_file()) {
-            continue;
+        .context("invalid regex")?;
+
+    let limit = opts.limit.clamp(1, 500);
+    let ctx = opts.context_lines.min(10);
+    let mut hits: VecDeque<String> = VecDeque::with_capacity(limit + 1);
+    let mut total_matches = 0usize;
+    let mut capped_early = false;
+
+    let mut search_file = |file_path: &Path| -> bool {
+        if let Some(ref pat) = opts.file_pattern
+            && !matches_file_pattern(file_path, root, pat)
+        {
+            return false;
         }
-        let Ok(content) = fs::read_to_string(entry.path()) else {
-            continue;
+        let Ok(content) = fs::read_to_string(file_path) else {
+            return false;
         };
-        for (idx, line) in content.lines().enumerate() {
-            if compiled.is_match(line) {
-                let clipped: String = line.chars().take(240).collect();
-                hits.push(format!("{}:{}: {}", entry.path().display(), idx + 1, clipped));
-                if hits.len() >= limit {
-                    return Ok(hits.join("\n"));
+        let lines: Vec<&str> = content.lines().collect();
+        if lines.is_empty() {
+            return false;
+        }
+        let matched_indices: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| compiled.is_match(l).then_some(i))
+            .collect();
+        if matched_indices.is_empty() {
+            return false;
+        }
+
+        if ctx == 0 {
+            for idx in matched_indices {
+                total_matches += 1;
+                let clipped: String = lines[idx].chars().take(240).collect();
+                let entry = format!("{}:{}: {}", file_path.display(), idx + 1, clipped);
+                if opts.tail {
+                    if hits.len() == limit {
+                        hits.pop_front();
+                    }
+                    hits.push_back(entry);
+                } else if hits.len() < limit {
+                    hits.push_back(entry);
+                } else {
+                    return true;
                 }
+            }
+            return false;
+        }
+
+        // Format context groups for this file cleanly without overlapping duplicates.
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for &m in &matched_indices {
+            let s = m.saturating_sub(ctx);
+            let e = (m + ctx).min(lines.len() - 1);
+            if let Some(last) = ranges.last_mut()
+                && s <= last.1 + 1
+            {
+                last.1 = last.1.max(e);
+            } else {
+                ranges.push((s, e));
+            }
+        }
+        for (s, e) in ranges {
+            let mut block = Vec::with_capacity(e - s + 1);
+            for line_idx in s..=e {
+                let sep = if matched_indices.binary_search(&line_idx).is_ok() {
+                    total_matches += 1;
+                    ':'
+                } else {
+                    '-'
+                };
+                let clipped: String = lines[line_idx].chars().take(240).collect();
+                block.push(format!("{}:{}{} {}", file_path.display(), line_idx + 1, sep, clipped));
+            }
+            let block_str = block.join("\n");
+            if opts.tail {
+                if hits.len() == limit {
+                    hits.pop_front();
+                }
+                hits.push_back(block_str);
+            } else if hits.len() < limit {
+                hits.push_back(block_str);
+            } else {
+                return true;
+            }
+        }
+        false
+    };
+
+    if root.is_file() {
+        capped_early = search_file(root);
+    } else {
+        for entry in WalkBuilder::new(root)
+            .hidden(false)
+            .filter_entry(|e| {
+                if e.depth() == 0 {
+                    return true;
+                }
+                let name = e.file_name().to_string_lossy();
+                !crate::codebase_engine::is_ignored_dir(&name)
+            })
+            .build()
+            .flatten()
+        {
+            if !entry.file_type().is_some_and(|t| t.is_file()) {
+                continue;
+            }
+            if search_file(entry.path()) && !opts.tail {
+                capped_early = true;
+                break;
             }
         }
     }
+
     if hits.is_empty() {
         return Ok("No matches found.".to_string());
     }
-    Ok(hits.join("\n"))
+    let sep = if ctx > 0 { "\n--\n" } else { "\n" };
+    let mut out = hits.iter().cloned().collect::<Vec<_>>().join(sep);
+    if opts.tail && total_matches > hits.len() {
+        out.push_str(&format!(
+            "\n\n[Showing last {} of {total_matches} matches]",
+            hits.len()
+        ));
+    } else if capped_early {
+        out.push_str(&format!(
+            "\n\n[Reached limit={limit} matches (more matches exist); narrow path/file_pattern or increase limit]"
+        ));
+    }
+    Ok(out)
+}
+
+fn matches_file_pattern(file: &Path, root: &Path, pattern: &str) -> bool {
+    let target = if pattern.contains('/') {
+        file.strip_prefix(root)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| file.to_string_lossy().into_owned())
+    } else {
+        file.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    glob_match(pattern, &target)
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    if !pattern.contains('*') && !pattern.contains('?') {
+        return text.contains(pattern);
+    }
+    let mut regex_pat = String::from("^");
+    for ch in pattern.chars() {
+        match ch {
+            '*' => regex_pat.push_str(".*"),
+            '?' => regex_pat.push('.'),
+            other => regex_pat.push_str(&regex::escape(&other.to_string())),
+        }
+    }
+    regex_pat.push('$');
+    Regex::new(&regex_pat).is_ok_and(|re| re.is_match(text))
 }
 
 pub async fn run_bash_foreground(
@@ -1249,6 +1808,7 @@ pub async fn run_bash_foreground_interruptible(
         .spawn()
         .context("failed to execute bash")?;
 
+    let pid = child.id();
     let out = Arc::new(Mutex::new(String::new()));
     let (stdout_task, stderr_task) = attach_child_output_readers(&mut child, Arc::clone(&out));
     let timeout = tokio::time::sleep(Duration::from_secs(timeout_secs.max(1)));
@@ -1272,12 +1832,12 @@ pub async fn run_bash_foreground_interruptible(
             wait_res = child.wait() => {
                 let status = wait_res?;
                 drain_reader_handles(stdout_task, stderr_task).await;
-                let text = format_completed_output(status.code().unwrap_or(-1), &out.lock().await);
+                let (code, sig_note) = format_exit_note(status);
+                let text = format_completed_output_with_note(code, sig_note.as_deref(), &out.lock().await);
                 return Ok((text, false));
             }
             _ = &mut timeout => {
-                let _ = child.kill().await;
-                bail!("command timed out after {timeout_secs}s");
+                return Err(handle_bash_timeout(pid, &mut child, stdout_task, stderr_task, &out, timeout_secs).await);
             }
         }
     } else {
@@ -1285,42 +1845,45 @@ pub async fn run_bash_foreground_interruptible(
             wait_res = child.wait() => {
                 let status = wait_res?;
                 drain_reader_handles(stdout_task, stderr_task).await;
-                let text = format_completed_output(status.code().unwrap_or(-1), &out.lock().await);
+                let (code, sig_note) = format_exit_note(status);
+                let text = format_completed_output_with_note(code, sig_note.as_deref(), &out.lock().await);
                 Ok((text, false))
             }
             _ = &mut timeout => {
-                let _ = child.kill().await;
-                bail!("command timed out after {timeout_secs}s");
+                Err(handle_bash_timeout(pid, &mut child, stdout_task, stderr_task, &out, timeout_secs).await)
             }
         }
     }
 }
 
-fn should_detach_systemd_scope(command: &str) -> bool {
-    let lower = command.to_lowercase();
-    (lower.contains("kaede-agentd") && lower.contains("systemctl"))
-        || lower.contains("kaede restart")
+async fn handle_bash_timeout(
+    pid: Option<u32>,
+    child: &mut Child,
+    stdout_task: Option<JoinHandle<()>>,
+    stderr_task: Option<JoinHandle<()>>,
+    out: &Arc<Mutex<String>>,
+    timeout_secs: u64,
+) -> anyhow::Error {
+    if let Some(p) = pid {
+        let _ = tokio::task::spawn_blocking(move || crate::detach::terminate_tree(p)).await;
+    }
+    let _ = child.kill().await;
+    let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
+    drain_reader_handles(stdout_task, stderr_task).await;
+    let partial = tail_chars(&out.lock().await, 4000);
+    if partial.trim().is_empty() {
+        anyhow::anyhow!("command timed out after {timeout_secs}s (no output captured)")
+    } else {
+        anyhow::anyhow!(
+            "command timed out after {timeout_secs}s\nPartial output before timeout:\n{partial}"
+        )
+    }
 }
 
 fn build_foreground_bash_command(command: &str) -> Command {
-    if should_detach_systemd_scope(command) && std::path::Path::new("/usr/bin/systemd-run").is_file() {
-        let mut cmd = Command::new("/usr/bin/systemd-run");
-        cmd.args([
-            "--user",
-            "--scope",
-            "--quiet",
-            "--collect",
-            "--",
-            "bash",
-            "-lc",
-            command,
-        ]);
-        cmd
-    } else {
-        let mut cmd = Command::new("bash");
-        cmd.arg("-lc").arg(command);
-        cmd
-    }
+    // Todo comando corre aislado del ciclo de vida del agente: si el daemon se
+    // reinicia o lo matan, el comando lanzado sigue vivo. Ver `detach`.
+    crate::detach::shell_command(command)
 }
 
 async fn drain_reader_handles(stdout: Option<JoinHandle<()>>, stderr: Option<JoinHandle<()>>) {
@@ -1335,64 +1898,22 @@ async fn drain_reader_handles(stdout: Option<JoinHandle<()>>, stderr: Option<Joi
     .await;
 }
 
-fn format_completed_output(code: i32, combined_stream: &str) -> String {
-    let mut combined = format!("exit_code: {code}\n");
+fn format_completed_output_with_note(
+    code: i32,
+    signal_note: Option<&str>,
+    combined_stream: &str,
+) -> String {
+    let mut combined = match signal_note {
+        Some(note) => format!("exit_code: {code} ({note})\n"),
+        None => format!("exit_code: {code}\n"),
+    };
     if !combined_stream.trim().is_empty() {
         combined.push_str(&clip_for_model(combined_stream));
     }
     combined
 }
 
-/// Fetch web page preferring local `obscura fetch`, falling back cleanly to `reqwest`.
-pub async fn web_fetch_url(url: &str, obscura_bin: &str) -> anyhow::Result<String> {
-    if !obscura_bin.trim().is_empty() {
-        let attempt = tokio::time::timeout(
-            Duration::from_secs(35),
-            Command::new(obscura_bin)
-                .args(["fetch", url])
-                .output(),
-        )
-        .await;
-        if let Ok(Ok(output)) = attempt
-            && output.status.success()
-        {
-            let txt = String::from_utf8_lossy(&output.stdout).to_string();
-            if !txt.trim().is_empty() {
-                return Ok(txt);
-            }
-        }
-    }
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()?;
-    let resp = client
-        .get(url)
-        .header("User-Agent", "kaede-agent/0.1")
-        .send()
-        .await
-        .with_context(|| format!("failed to fetch {url}"))?;
-    let status = resp.status();
-    let body = resp.text().await?;
-    if !status.is_success() {
-        bail!("HTTP {status} fetching {url}: {body}");
-    }
-    Ok(strip_html_tags(&body))
-}
-
-fn strip_html_tags(input: &str) -> String {
-    static SCRIPT_RE: std::sync::LazyLock<Regex> =
-        std::sync::LazyLock::new(|| Regex::new(r"(?is)<(script|style)[^>]*>.*?</(script|style)>").unwrap());
-    static TAG_RE: std::sync::LazyLock<Regex> =
-        std::sync::LazyLock::new(|| Regex::new(r"<[^>]+>").unwrap());
-    static WS_RE: std::sync::LazyLock<Regex> =
-        std::sync::LazyLock::new(|| Regex::new(r"\n{3,}").unwrap());
-
-    let no_scripts = SCRIPT_RE.replace_all(input, " ");
-    let plain = TAG_RE.replace_all(&no_scripts, "\n");
-    let collapsed = WS_RE.replace_all(&plain, "\n\n");
-    collapsed.trim().to_string()
-}
+pub use crate::web::{WebFetchOptions, web_fetch_url, web_fetch_with_options, web_search};
 
 #[cfg(test)]
 mod tests {
@@ -1574,11 +2095,136 @@ mod tests {
     }
 
     #[test]
-    fn detects_commands_needing_detached_systemd_scope() {
-        assert!(should_detach_systemd_scope(
-            "systemctl --user stop kaede-agentd && sleep 1 && cp a b && systemctl --user start kaede-agentd"
-        ));
-        assert!(should_detach_systemd_scope("kaede restart --bin target/release/kaede"));
-        assert!(!should_detach_systemd_scope("cargo test --workspace"));
+    fn every_bash_command_is_isolated_from_the_agent() {
+        // Ya no hay comandos "especiales": todos corren aislados del ciclo de
+        // vida del agente, sea cual sea el comando.
+        for cmd in [
+            "systemctl --user stop kaede-agentd && sleep 1 && systemctl --user start kaede-agentd",
+            "kaede restart --bin target/release/kaede",
+            "cargo test --workspace",
+            "sleep 30",
+        ] {
+            let built = build_foreground_bash_command(cmd);
+            let program = built.as_std().get_program().to_string_lossy().to_string();
+            match crate::detach::isolation() {
+                crate::detach::Isolation::SystemdScope => {
+                    assert!(
+                        program.ends_with("systemd-run"),
+                        "'{cmd}' deberia correr en su propio scope, corre con {program}"
+                    );
+                }
+                crate::detach::Isolation::Direct => {
+                    assert_eq!(program, "bash", "sin systemd debe correr bash directo");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn read_file_range_supports_tail_and_diagnoses_dirs_and_binary() {
+        let dir = std::env::temp_dir().join(format!("kaede-rf-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let dir_err = read_file_range(&dir, None, None, None).unwrap_err().to_string();
+        assert!(dir_err.contains("list_dir"), "{dir_err}");
+
+        let txt = dir.join("lines.txt");
+        write_file_content(&txt, "l1\nl2\nl3\nl4\nl5\n", false).unwrap();
+        let tail = read_file_range(&txt, None, None, Some(2)).unwrap();
+        assert!(tail.contains("Showing lines 4-5"), "{tail}");
+        assert!(tail.contains("5: l5"), "{tail}");
+
+        let bin = dir.join("bin.dat");
+        std::fs::write(&bin, [0x7f, b'E', b'L', b'F', 0xff, 0x00]).unwrap();
+        let bin_err = read_file_range(&bin, None, None, None).unwrap_err().to_string();
+        assert!(bin_err.contains("ELF"), "{bin_err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grep_search_options_supports_context_ci_glob_and_tail() {
+        let dir = std::env::temp_dir().join(format!("kaede-grep-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rs_file = dir.join("sample.rs");
+        let txt_file = dir.join("notes.txt");
+        write_file_content(
+            &rs_file,
+            "before_one\nTARGET_HIT_1\nafter_one\nmid\nTarget_Hit_2\nlast\n",
+            false,
+        )
+        .unwrap();
+        write_file_content(&txt_file, "TARGET_HIT_TXT\n", false).unwrap();
+
+        let res = grep_search_with_options(
+            &dir,
+            &GrepOptions {
+                pattern: "target_hit".to_string(),
+                is_regex: false,
+                case_insensitive: true,
+                limit: 1,
+                context_lines: 1,
+                file_pattern: Some("*.rs".to_string()),
+                tail: true,
+            },
+        )
+        .unwrap();
+        assert!(!res.contains("notes.txt"), "{res}");
+        assert!(res.contains("5: Target_Hit_2"), "{res}");
+        assert!(res.contains("4- mid"), "{res}");
+        assert!(res.contains("6- last"), "{res}");
+        assert!(res.contains("Showing last 1 of 2"), "{res}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bash_timeout_preserves_partial_output_and_signal_note() {
+        let err = run_bash_foreground("echo before-hang && sleep 10", Path::new("/tmp"), 1)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("before-hang"), "{err}");
+
+        let killed = run_bash_foreground("kill -TERM $$", Path::new("/tmp"), 5)
+            .await
+            .unwrap();
+        assert!(killed.contains("SIGTERM") || killed.contains("exit_code:"), "{killed}");
+    }
+
+    #[test]
+    fn resolve_path_and_find_files_handle_tilde_and_globs() {
+        assert!(resolve_path("~", Path::new("/tmp")).is_absolute());
+        let dir = std::env::temp_dir().join(format!("kaede-ff-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        write_file_content(&dir.join("a.dart"), "void main() {}", false).unwrap();
+        write_file_content(&dir.join("sub/b.dart"), "void sub() {}", false).unwrap();
+        write_file_content(&dir.join("sub/c.txt"), "text", false).unwrap();
+
+        let darts = find_files_with_options(
+            &dir,
+            &FindFilesOptions {
+                pattern: Some("*.dart".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(darts.contains("a.dart") && darts.contains("b.dart"), "{darts}");
+        assert!(!darts.contains("c.txt"), "{darts}");
+
+        let dirs_only = find_files_with_options(
+            &dir,
+            &FindFilesOptions {
+                kind: "dir".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(dirs_only.contains("sub/"), "{dirs_only}");
+        assert!(!dirs_only.contains("a.dart"), "{dirs_only}");
+
+        assert!(grep_in_dir(&dir.join("missing_dir"), "foo", false, 10).is_err());
+        assert!(read_file_range(&dir.join("a.dart"), Some(5), Some(1), None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

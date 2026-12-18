@@ -1,14 +1,15 @@
 use crate::markdown::{render_diff, render_markdown};
 use anyhow::{Context, bail};
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event, EventStream, KeyCode, KeyEventKind, KeyModifiers,
-    MouseEventKind,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use futures::{SinkExt, StreamExt};
+use image::GenericImageView;
 use kaede_core::config::AgentConfig;
 use kaede_core::paths::KaedePaths;
 use kaede_core::protocol::{
@@ -19,13 +20,16 @@ use kaede_core::protocol::{
 use std::collections::HashSet;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use std::io::{self, Write as _};
-use std::path::Path;
+use std::os::unix::fs::FileTypeExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -33,6 +37,22 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::{connect_async, tungstenite::Message as WsMsg};
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// Geometria de la tira de adjuntos: cada tarjeta muestra una preview de la
+/// imagen (o un icono si no es raster) y el nombre en una linea dim debajo.
+///
+/// La preview se dibuja con medio bloque por celda, asi que `ROWS` filas de
+/// terminal dan `ROWS * 2` filas de pixeles: 16x10 pixeles reales, suficiente
+/// para reconocer la imagen de un vistazo.
+const ATTACH_PREVIEW_COLS: u16 = 16;
+const ATTACH_PREVIEW_ROWS: u16 = 5;
+const ATTACH_CARD_W: u16 = ATTACH_PREVIEW_COLS + 2;
+const ATTACH_CARD_H: u16 = ATTACH_PREVIEW_ROWS + 3;
+/// Ancho maximo de una tarjeta: el nombre manda hasta este tope.
+const ATTACH_CARD_MAX_W: u16 = 28;
+
+/// Cuantos pasos del checklist se pintan a la vez en el panel lateral.
+const STEP_WINDOW: usize = 14;
 
 const SLASH_HINTS: &[(&str, &str)] = &[
     ("/resume", "View session messages & tasks or resume another (/resume <id>)"),
@@ -83,7 +103,13 @@ pub struct TuiOptions {
 }
 
 enum EntryKind {
-    User { channel: ChannelKind, images: usize },
+    User {
+        channel: ChannelKind,
+        /// Nombres de los adjuntos que el usuario envio con este mensaje.
+        attachments: Vec<String>,
+        /// Hora local del mensaje (HH:MM), como en Telegram.
+        time: String,
+    },
     Preflight,
     ToolStart { name: String, call_id: String },
     ToolResult {
@@ -94,6 +120,9 @@ enum EntryKind {
     },
     Reasoning,
     Assistant,
+    /// Mensaje intermedio del agente durante un turno largo (lo que en
+    /// Telegram se ve como un mensaje aparte antes del resultado final).
+    Interim,
     Btw { question: String },
     Notice { level: String },
     Usage,
@@ -102,6 +131,45 @@ enum EntryKind {
 struct UiEntry {
     kind: EntryKind,
     body: String,
+}
+
+/// Adjunto pendiente de enviar, ya materializado en disco.
+///
+/// `preview` guarda una miniatura ya decodificada (RGBA) para las imagenes
+/// raster; los documentos solo llevan icono + nombre.
+struct PendingAttachment {
+    attachment: ImageAttachment,
+    /// Nombre visible en la tarjeta.
+    label: String,
+    /// Extension en minusculas, sin punto.
+    ext: String,
+    /// Miniatura ya escalada a `ATTACH_PREVIEW_COLS x ATTACH_PREVIEW_ROWS`.
+    preview: Option<ImagePreview>,
+}
+
+/// Miniatura RGBA ya reducida al tamano de la tarjeta.
+struct ImagePreview {
+    width: u16,
+    height: u16,
+    /// `width * height` pixeles RGBA.
+    pixels: Vec<[u8; 4]>,
+}
+
+impl PendingAttachment {
+    /// Icono de una celda segun el tipo de archivo.
+    fn icon(&self) -> &'static str {
+        match self.ext.as_str() {
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "svg" => "🖼",
+            "pdf" => "📕",
+            "zip" | "tar" | "gz" | "xz" | "7z" | "rar" => "📦",
+            "mp3" | "wav" | "ogg" | "flac" | "m4a" => "🎵",
+            "mp4" | "mkv" | "mov" | "webm" | "avi" => "🎬",
+            "rs" | "py" | "js" | "ts" | "go" | "c" | "h" | "cpp" | "java" | "sh" => "📜",
+            "json" | "toml" | "yaml" | "yml" | "xml" | "csv" => "🧾",
+            "md" | "txt" | "log" => "📄",
+            _ => "📎",
+        }
+    }
 }
 
 struct ContextModalState;
@@ -147,6 +215,8 @@ struct QuestionModalState {
 
 struct TuiState {
     session: Option<SessionSummary>,
+    connected: bool,
+    pending_reconnect_notice: Option<String>,
     running: bool,
     active_tool: Option<String>,
     spinner_tick: usize,
@@ -156,10 +226,7 @@ struct TuiState {
     show_reasoning: bool,
     show_tasks_panel: bool,
     steps: Vec<StepItem>,
-    /// Pasos inferidos de los eventos de tool, para que el panel muestre
-    /// progreso real aunque el modelo no llame a `update_steps`.
-    auto_steps: Vec<StepItem>,
-    /// Nombre de la tarea en curso, actualizado en vivo desde el primer tool.
+    /// Nombre de la accion en curso, actualizado en vivo desde el primer tool.
     live_task_title: Option<String>,
     subagents: Vec<SubagentInfo>,
     background_tasks: Vec<BackgroundTaskInfo>,
@@ -169,6 +236,8 @@ struct TuiState {
     known_sessions: HashSet<String>,
     input: String,
     cursor: usize,
+    /// Adjuntos pendientes de enviar (imagenes pegadas o documentos).
+    attachments: Vec<PendingAttachment>,
     slash_idx: usize,
     history: Vec<String>,
     history_idx: Option<usize>,
@@ -187,6 +256,8 @@ impl TuiState {
     fn new(context_window_tokens: u64) -> Self {
         Self {
             session: None,
+            connected: true,
+            pending_reconnect_notice: None,
             running: false,
             active_tool: None,
             spinner_tick: 0,
@@ -196,7 +267,6 @@ impl TuiState {
             show_reasoning: false,
             show_tasks_panel: true,
             steps: Vec::new(),
-            auto_steps: Vec::new(),
             live_task_title: None,
             subagents: Vec::new(),
             background_tasks: Vec::new(),
@@ -205,6 +275,7 @@ impl TuiState {
             known_sessions: HashSet::new(),
             input: String::new(),
             cursor: 0,
+            attachments: Vec::new(),
             slash_idx: 0,
             history: Vec::new(),
             history_idx: None,
@@ -292,59 +363,67 @@ impl TuiState {
         self.history_idx = None;
     }
 
-    /// Registra un paso inferido del evento de tool.
-    ///
-    /// El modelo no siempre llama a `update_steps`, asi que el panel de tareas
-    /// se quedaba congelado. Aqui se construye un checklist vivo a partir de
-    /// los tools reales: cada tool nuevo abre un paso `InProgress`, y el
-    /// anterior se cierra como `Done`.
-    fn track_auto_step(&mut self, tool: &str, preview: &str) {
-        // Cierra el paso anterior si seguia abierto.
-        if let Some(last) = self.auto_steps.last_mut()
-            && last.status == StepStatus::InProgress
-        {
-            last.status = StepStatus::Done;
+    /// Añade adjuntos pendientes evitando duplicados por ruta de origen.
+    fn add_attachments(&mut self, items: Vec<PendingAttachment>) -> usize {
+        let mut added = 0usize;
+        for item in items {
+            if self
+                .attachments
+                .iter()
+                .any(|a| a.attachment.source == item.attachment.source)
+            {
+                continue;
+            }
+            self.attachments.push(item);
+            added += 1;
         }
-        // El titulo de la tarea se fija con el primer tool util.
+        added
+    }
+
+    /// Quita el ultimo adjunto pendiente (Backspace con composer vacio).
+    fn pop_attachment(&mut self) -> Option<PendingAttachment> {
+        self.attachments.pop()
+    }
+
+    fn take_attachments(&mut self) -> Vec<ImageAttachment> {
+        self.attachments
+            .drain(..)
+            .map(|a| a.attachment)
+            .collect()
+    }
+
+    /// Inserta texto pegado en la posicion del cursor, normalizando CRLF.
+    fn insert_pasted_text(&mut self, text: &str) {
+        let clean = text.replace("\r\n", "\n").replace('\r', "\n");
+        let byte_idx = char_to_byte_idx(&self.input, self.cursor);
+        self.input.insert_str(byte_idx, &clean);
+        self.cursor += clean.chars().count();
+        self.slash_idx = 0;
+    }
+
+    /// Registra la actividad en curso a partir del evento de tool.
+    ///
+    /// El panel NO inventa un checklist con cada tool: eso convertia el plan en
+    /// un diario de acciones ("Revisar a.rs", "Ejecutar una accion") que no le
+    /// dice nada al usuario. El checklist es exclusivamente lo que el modelo
+    /// declara con `update_steps`; aqui solo se guarda el titulo de la accion
+    /// viva para la cabecera del panel.
+    fn track_auto_step(&mut self, tool: &str, preview: &str) {
         if self.live_task_title.is_none() {
             self.live_task_title = Some(describe_tool_action(tool, preview));
         }
-        self.auto_steps.push(StepItem {
-            title: describe_tool_action(tool, preview),
-            status: StepStatus::InProgress,
-        });
-        // Techo de 12 pasos: mas alla el panel deja de ser legible.
-        if self.auto_steps.len() > 12 {
-            let drain = self.auto_steps.len() - 12;
-            self.auto_steps.drain(..drain);
-        }
     }
 
-    /// Cierra el paso abierto correspondiente a un tool que termino.
-    fn complete_auto_step(&mut self, _tool: &str, ok: bool) {
-        if let Some(last) = self.auto_steps.last_mut()
-            && last.status == StepStatus::InProgress
-        {
-            last.status = if ok {
-                StepStatus::Done
-            } else {
-                StepStatus::Failed
-            };
-        }
-    }
+    /// Cierra la actividad viva cuando el tool termina.
+    fn complete_auto_step(&mut self, _tool: &str, _ok: bool) {}
 
-    /// Pasos a mostrar: los del modelo si los hay, si no los inferidos.
+    /// Pasos a mostrar: exclusivamente los que declaro el modelo.
     fn effective_steps(&self) -> &[StepItem] {
-        if self.steps.is_empty() {
-            &self.auto_steps
-        } else {
-            &self.steps
-        }
+        &self.steps
     }
 
-    /// Reinicia el tracking automatico al empezar un turno nuevo.
+    /// Reinicia la actividad viva al empezar un turno nuevo.
     fn reset_auto_steps(&mut self) {
-        self.auto_steps.clear();
         self.live_task_title = None;
     }
 
@@ -364,6 +443,32 @@ impl TuiState {
             EntryKind::Assistant => Some(e.body.as_str()),
             _ => None,
         })
+    }
+
+    fn set_disconnected(&mut self, notice: Option<String>) {
+        self.connected = false;
+        self.running = false;
+        self.active_tool = None;
+        self.live_reasoning.clear();
+        self.live_text.clear();
+        self.reset_auto_steps();
+        if let Some(msg) = notice {
+            self.push(EntryKind::Notice { level: "warn".into() }, msg);
+        }
+    }
+
+    fn apply_tui_input(&mut self, input: TuiInput, current_session: &mut String, open_picker: &mut bool) {
+        match input {
+            TuiInput::Server(ev) => self.apply_event(ev, current_session, open_picker),
+            TuiInput::ConnectionChanged { connected, notice } => {
+                if connected {
+                    self.connected = true;
+                    self.pending_reconnect_notice = notice;
+                } else {
+                    self.set_disconnected(notice);
+                }
+            }
+        }
     }
 
     fn apply_event(&mut self, ev: ServerEvent, current_session: &mut String, open_picker: &mut bool) {
@@ -391,6 +496,7 @@ impl TuiState {
                 self.live_reasoning.clear();
                 self.live_text.clear();
                 self.active_tool = None;
+                self.reset_auto_steps();
 
                 for m in messages {
                     match m.role.as_str() {
@@ -407,7 +513,12 @@ impl TuiState {
                                 self.push(
                                     EntryKind::User {
                                         channel: m.source_channel,
-                                        images: m.images.len(),
+                                        attachments: m
+                                            .images
+                                            .iter()
+                                            .map(|i| i.label().to_string())
+                                            .collect(),
+                                        time: hhmm_from_rfc3339(&m.created_at),
                                     },
                                     m.content,
                                 );
@@ -460,6 +571,7 @@ impl TuiState {
                             .as_deref()
                             .unwrap_or("running in live turn")
                             .to_string();
+                        self.track_auto_step(tool, &brief);
                         self.push(
                             EntryKind::ToolStart {
                                 name: tool.clone(),
@@ -468,6 +580,9 @@ impl TuiState {
                             brief,
                         );
                     }
+                }
+                if let Some(msg) = self.pending_reconnect_notice.take() {
+                    self.push(EntryKind::Notice { level: "info".into() }, msg);
                 }
             }
             ServerEvent::ActiveRunsUpdated { runs } => {
@@ -548,6 +663,7 @@ impl TuiState {
                 session_id,
                 channel,
                 user_text,
+                images,
                 ..
             } => {
                 self.known_sessions.insert(session_id);
@@ -556,16 +672,33 @@ impl TuiState {
                 self.live_reasoning.clear();
                 self.live_text.clear();
                 self.reset_auto_steps();
-                self.push(EntryKind::User { channel, images: 0 }, user_text);
+                self.push(
+                    EntryKind::User {
+                        channel,
+                        attachments: images.iter().map(|i| i.label().to_string()).collect(),
+                        time: now_hhmm(),
+                    },
+                    user_text,
+                );
             }
             ServerEvent::TurnRedirected {
-                channel, user_text, ..
+                channel,
+                user_text,
+                images,
+                ..
             } => {
                 self.running = true;
                 self.active_tool = None;
                 self.live_reasoning.clear();
                 self.live_text.clear();
-                self.push(EntryKind::User { channel, images: 0 }, user_text);
+                self.push(
+                    EntryKind::User {
+                        channel,
+                        attachments: images.iter().map(|i| i.label().to_string()).collect(),
+                        time: now_hhmm(),
+                    },
+                    user_text,
+                );
             }
             ServerEvent::MemoryPreflight {
                 top_score,
@@ -635,7 +768,9 @@ impl TuiState {
                     self.push(EntryKind::Reasoning, r);
                 }
                 if !text.trim().is_empty() {
-                    self.push(EntryKind::Assistant, text);
+                    // Mensaje intermedio del turno: burbuja propia, igual que en
+                    // Telegram, para que el progreso se lea sin esperar al final.
+                    self.push(EntryKind::Interim, text);
                 }
             }
             ServerEvent::TurnComplete {
@@ -775,9 +910,276 @@ pub async fn connect_or_autostart(
     bail!("timed out waiting for kaede daemon socket at {}", sock.display())
 }
 
+#[derive(Debug)]
+enum TuiInput {
+    Server(ServerEvent),
+    ConnectionChanged {
+        connected: bool,
+        notice: Option<String>,
+    },
+}
+
+enum PumpOutcome {
+    Disconnected,
+    Shutdown,
+}
+
+#[derive(Clone)]
+struct ReconnectSpec {
+    cfg: AgentConfig,
+    paths: KaedePaths,
+    ws_url: Option<String>,
+    ws_token: String,
+    autostart: bool,
+    init_frame: ClientFrame,
+}
+
+fn update_tracked_session_from_frame(tracked_session: &Arc<Mutex<String>>, frame: &ClientFrame) {
+    match frame {
+        ClientFrame::Subscribe { session_id } if session_id != "__latest__" => {
+            *tracked_session.lock().unwrap() = session_id.clone();
+        }
+        ClientFrame::Command {
+            command: ControlCommand::SwitchSession { session_id },
+            ..
+        } => {
+            *tracked_session.lock().unwrap() = session_id.clone();
+        }
+        _ => {}
+    }
+}
+
+fn update_tracked_session_from_event(tracked_session: &Arc<Mutex<String>>, ev: &ServerEvent) {
+    if let ServerEvent::Snapshot { session, .. } = ev {
+        *tracked_session.lock().unwrap() = session.id.clone();
+    }
+}
+
+fn subscription_frame_for_reconnect(
+    tracked_session: &Arc<Mutex<String>>,
+    init_frame: &ClientFrame,
+) -> ClientFrame {
+    let sid = tracked_session.lock().unwrap().clone();
+    if sid.is_empty() {
+        init_frame.clone()
+    } else {
+        ClientFrame::Subscribe { session_id: sid }
+    }
+}
+
+async fn connect_unix_with_grace(
+    cfg: &AgentConfig,
+    paths: &KaedePaths,
+    autostart: bool,
+    is_reconnect: bool,
+) -> anyhow::Result<UnixStream> {
+    if !is_reconnect {
+        return connect_or_autostart(cfg, paths, autostart).await;
+    }
+    let sock = cfg
+        .daemon
+        .unix_socket
+        .clone()
+        .unwrap_or_else(|| paths.daemon_socket.clone());
+    // Tras un reinicio controlado (systemd / watchdog), esperamos brevemente
+    // al socket gestionado por el servicio antes de intentar autoarrancar uno nuevo.
+    for _ in 0..12 {
+        if let Ok(stream) = UnixStream::connect(&sock).await {
+            return Ok(stream);
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    connect_or_autostart(cfg, paths, autostart).await
+}
+
+enum DaemonTransport {
+    Unix {
+        lines: tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+        writer: tokio::net::unix::OwnedWriteHalf,
+    },
+    Ws {
+        tx: futures::stream::SplitSink<
+            tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
+            WsMsg,
+        >,
+        rx: futures::stream::SplitStream<
+            tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
+        >,
+    },
+}
+
+impl DaemonTransport {
+    async fn connect(
+        spec: &ReconnectSpec,
+        sub_frame: &ClientFrame,
+        is_reconnect: bool,
+    ) -> anyhow::Result<Self> {
+        let mut conn = if let Some(ref url) = spec.ws_url {
+            let (mut ws_stream, _) = connect_async(url)
+                .await
+                .with_context(|| format!("failed to connect WebSocket {url}"))?;
+            if !spec.ws_token.is_empty() {
+                let raw = serde_json::to_string(&ClientFrame::Auth {
+                    token: spec.ws_token.clone(),
+                })?;
+                ws_stream.send(WsMsg::Text(raw.into())).await?;
+            }
+            let (tx, rx) = ws_stream.split();
+            Self::Ws { tx, rx }
+        } else {
+            let stream =
+                connect_unix_with_grace(&spec.cfg, &spec.paths, spec.autostart, is_reconnect)
+                    .await?;
+            let (reader, writer) = stream.into_split();
+            Self::Unix {
+                lines: BufReader::new(reader).lines(),
+                writer,
+            }
+        };
+        if !conn.send_frame(sub_frame).await {
+            bail!("failed to send initial subscription frame");
+        }
+        Ok(conn)
+    }
+
+    async fn send_frame(&mut self, frame: &ClientFrame) -> bool {
+        let Ok(mut raw) = serde_json::to_string(frame) else {
+            return true;
+        };
+        match self {
+            Self::Unix { writer, .. } => {
+                raw.push('\n');
+                writer.write_all(raw.as_bytes()).await.is_ok()
+            }
+            Self::Ws { tx, .. } => tx.send(WsMsg::Text(raw.into())).await.is_ok(),
+        }
+    }
+
+    /// Returns `None` when the underlying socket/WebSocket disconnects or errors.
+    async fn next_event(&mut self) -> Option<Option<ServerEvent>> {
+        match self {
+            Self::Unix { lines, .. } => match lines.next_line().await {
+                Ok(Some(line)) => Some(serde_json::from_str::<ServerEvent>(&line).ok()),
+                Ok(None) | Err(_) => None,
+            },
+            Self::Ws { rx, .. } => loop {
+                match rx.next().await {
+                    Some(Ok(WsMsg::Text(raw))) => {
+                        return Some(serde_json::from_str::<ServerEvent>(&raw).ok());
+                    }
+                    Some(Ok(WsMsg::Ping(_))) | Some(Ok(WsMsg::Pong(_))) => continue,
+                    Some(Ok(WsMsg::Close(_))) | Some(Err(_)) | None => return None,
+                    Some(Ok(_)) => continue,
+                }
+            },
+        }
+    }
+}
+
+async fn pump_transport(
+    conn: &mut DaemonTransport,
+    rx_out: &mut mpsc::UnboundedReceiver<ClientFrame>,
+    tx_in: &mpsc::UnboundedSender<TuiInput>,
+    tracked_session: &Arc<Mutex<String>>,
+) -> PumpOutcome {
+    loop {
+        tokio::select! {
+            maybe_frame = rx_out.recv() => {
+                let Some(frame) = maybe_frame else {
+                    return PumpOutcome::Shutdown;
+                };
+                update_tracked_session_from_frame(tracked_session, &frame);
+                if !conn.send_frame(&frame).await {
+                    return PumpOutcome::Disconnected;
+                }
+            }
+            maybe_ev = conn.next_event() => {
+                let Some(parsed) = maybe_ev else {
+                    return PumpOutcome::Disconnected;
+                };
+                if let Some(ev) = parsed {
+                    update_tracked_session_from_event(tracked_session, &ev);
+                    if tx_in.send(TuiInput::Server(ev)).is_err() {
+                        return PumpOutcome::Shutdown;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn run_transport_supervisor(
+    mut conn: DaemonTransport,
+    spec: ReconnectSpec,
+    mut rx_out: mpsc::UnboundedReceiver<ClientFrame>,
+    tx_in: mpsc::UnboundedSender<TuiInput>,
+    tracked_session: Arc<Mutex<String>>,
+) {
+    loop {
+        match pump_transport(&mut conn, &mut rx_out, &tx_in, &tracked_session).await {
+            PumpOutcome::Shutdown => break,
+            PumpOutcome::Disconnected => {
+                if tx_in
+                    .send(TuiInput::ConnectionChanged {
+                        connected: false,
+                        notice: Some("Conexión con el daemon perdida. Reconectando...".into()),
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                let mut attempt = 0u32;
+                conn = loop {
+                    let backoff_ms = match attempt {
+                        0 => 350,
+                        1..=4 => 700,
+                        _ => 1500,
+                    };
+                    attempt = attempt.saturating_add(1);
+                    let delay = tokio::time::sleep(Duration::from_millis(backoff_ms));
+                    tokio::pin!(delay);
+                    loop {
+                        tokio::select! {
+                            _ = &mut delay => break,
+                            _ = tx_in.closed() => return,
+                            maybe = rx_out.recv() => {
+                                if maybe.is_none() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    let sub_frame =
+                        subscription_frame_for_reconnect(&tracked_session, &spec.init_frame);
+                    let conn_res = tokio::select! {
+                        _ = tx_in.closed() => return,
+                        res = DaemonTransport::connect(&spec, &sub_frame, true) => res,
+                    };
+                    if let Ok(next) = conn_res {
+                        if tx_in
+                            .send(TuiInput::ConnectionChanged {
+                                connected: true,
+                                notice: Some("Reconectado al daemon.".into()),
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        break next;
+                    }
+                };
+            }
+        }
+    }
+}
+
 pub async fn run_tui(cfg: &AgentConfig, paths: &KaedePaths, opts: TuiOptions) -> anyhow::Result<()> {
-    let (tx_out, mut rx_out) = mpsc::unbounded_channel::<ClientFrame>();
-    let (tx_in, mut rx_in) = mpsc::unbounded_channel::<ServerEvent>();
+    let (tx_out, rx_out) = mpsc::unbounded_channel::<ClientFrame>();
+    let (tx_in, mut rx_in) = mpsc::unbounded_channel::<TuiInput>();
     let cwd = std::env::current_dir()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| ".".to_string());
@@ -806,65 +1208,43 @@ pub async fn run_tui(cfg: &AgentConfig, paths: &KaedePaths, opts: TuiOptions) ->
         ),
     };
 
-    if let Some(url) = opts.ws_url {
-        let env_map = cfg.load_env_map(paths);
-        let token = cfg.resolve_secret(&cfg.daemon.auth_token, &cfg.daemon.auth_token_env, &env_map);
-        let (ws_stream, _) = connect_async(&url)
-            .await
-            .with_context(|| format!("failed to connect WebSocket {url}"))?;
-        let (mut ws_tx, mut ws_rx) = ws_stream.split();
-        if !token.is_empty() {
-            let raw = serde_json::to_string(&ClientFrame::Auth { token })?;
-            ws_tx.send(WsMsg::Text(raw.into())).await?;
-        }
-        let sub = serde_json::to_string(&init_frame)?;
-        ws_tx.send(WsMsg::Text(sub.into())).await?;
-
-        tokio::spawn(async move {
-            while let Some(frame) = rx_out.recv().await {
-                if let Ok(raw) = serde_json::to_string(&frame)
-                    && ws_tx.send(WsMsg::Text(raw.into())).await.is_err()
-                {
-                    break;
-                }
-            }
-        });
-        tokio::spawn(async move {
-            while let Some(Ok(WsMsg::Text(raw))) = ws_rx.next().await {
-                if let Ok(ev) = serde_json::from_str::<ServerEvent>(&raw) {
-                    let _ = tx_in.send(ev);
-                }
-            }
-        });
+    let tracked_session = Arc::new(Mutex::new(if initial_session == "__latest__" {
+        String::new()
     } else {
-        let stream = connect_or_autostart(cfg, paths, opts.autostart).await?;
-        let (reader, mut writer) = stream.into_split();
-        let sub = serde_json::to_string(&init_frame)?;
-        writer.write_all(format!("{sub}\n").as_bytes()).await?;
+        initial_session.clone()
+    }));
 
-        tokio::spawn(async move {
-            while let Some(frame) = rx_out.recv().await {
-                if let Ok(mut raw) = serde_json::to_string(&frame) {
-                    raw.push('\n');
-                    if writer.write_all(raw.as_bytes()).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        });
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(reader).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if let Ok(ev) = serde_json::from_str::<ServerEvent>(&line) {
-                    let _ = tx_in.send(ev);
-                }
-            }
-        });
-    }
+    let ws_token = if opts.ws_url.is_some() {
+        let env_map = cfg.load_env_map(paths);
+        cfg.resolve_secret(&cfg.daemon.auth_token, &cfg.daemon.auth_token_env, &env_map)
+    } else {
+        String::new()
+    };
+    let spec = ReconnectSpec {
+        cfg: cfg.clone(),
+        paths: paths.clone(),
+        ws_url: opts.ws_url,
+        ws_token,
+        autostart: opts.autostart,
+        init_frame: init_frame.clone(),
+    };
+    let conn = DaemonTransport::connect(&spec, &init_frame, false).await?;
+    tokio::spawn(run_transport_supervisor(
+        conn,
+        spec,
+        rx_out,
+        tx_in,
+        Arc::clone(&tracked_session),
+    ));
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -874,6 +1254,7 @@ pub async fn run_tui(cfg: &AgentConfig, paths: &KaedePaths, opts: TuiOptions) ->
         &mut rx_in,
         initial_session,
         cwd,
+        paths.blobs_dir.clone(),
         opts.initial_prompt,
         opts.initial_mode,
         opts.initial_model,
@@ -885,7 +1266,8 @@ pub async fn run_tui(cfg: &AgentConfig, paths: &KaedePaths, opts: TuiOptions) ->
     execute!(
         terminal.backend_mut(),
         LeaveAlternateScreen,
-        DisableMouseCapture
+        DisableMouseCapture,
+        DisableBracketedPaste
     )?;
     terminal.show_cursor()?;
     res
@@ -895,9 +1277,10 @@ pub async fn run_tui(cfg: &AgentConfig, paths: &KaedePaths, opts: TuiOptions) ->
 async fn tui_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     tx_out: &mpsc::UnboundedSender<ClientFrame>,
-    rx_in: &mut mpsc::UnboundedReceiver<ServerEvent>,
+    rx_in: &mut mpsc::UnboundedReceiver<TuiInput>,
     mut current_session: String,
     cwd: String,
+    blobs_dir: PathBuf,
     mut pending_initial_prompt: Option<String>,
     mut pending_mode: Option<SessionMode>,
     mut pending_model: Option<String>,
@@ -913,7 +1296,8 @@ async fn tui_loop(
 
         tokio::select! {
             _ = spinner_interval.tick() => {
-                if state.running
+                if !state.connected
+                    || state.running
                     || state.steps.iter().any(|s| s.status == StepStatus::InProgress)
                     || state.subagents.iter().any(|s| s.status == SubagentStatus::Running)
                     || state.background_tasks.iter().any(|j| j.running)
@@ -923,8 +1307,8 @@ async fn tui_loop(
                 }
             }
             Some(ev) = rx_in.recv() => {
-                state.apply_event(ev, &mut current_session, &mut open_picker_next);
-                if !current_session.is_empty() {
+                state.apply_tui_input(ev, &mut current_session, &mut open_picker_next);
+                if state.connected && !current_session.is_empty() {
                     if let Some(m) = pending_mode.take() {
                         let _ = tx_out.send(ClientFrame::Command {
                             session_id: current_session.clone(),
@@ -973,6 +1357,39 @@ async fn tui_loop(
                     }
                     continue;
                 }
+                if let Event::Paste(text) = term_ev {
+                    // Bracketed paste: el terminal entrega el texto completo de una
+                    // vez. Si son rutas de fichero, se adjuntan; si no, se inserta
+                    // como texto normal en el composer.
+                    // Con un modal abierto el composer no es el foco: se ignora.
+                    if state.question_modal.is_some()
+                        || state.context_modal.is_some()
+                        || state.picker.is_some()
+                        || state.diff_modal.is_some()
+                        || state.tasks_modal.is_some()
+                    {
+                        continue;
+                    }
+                    let files = pasted_text_as_files(&text);
+                    if !files.is_empty() {
+                        let items: Vec<PendingAttachment> = files
+                            .iter()
+                            .filter_map(|p| pending_from_path(p))
+                            .collect();
+                        let added = state.add_attachments(items);
+                        if added > 0 {
+                            state.push(
+                                EntryKind::Notice {
+                                    level: "info".into(),
+                                },
+                                format!("Adjuntado(s) {added} archivo(s) desde el portapapeles."),
+                            );
+                        }
+                    } else {
+                        state.insert_pasted_text(&text);
+                    }
+                    continue;
+                }
                 if let Event::Key(key) = term_ev {
                     if key.kind != KeyEventKind::Press {
                         continue;
@@ -980,7 +1397,7 @@ async fn tui_loop(
 
                     // Global Ctrl+C: interrupt active generation or double-press to exit.
                     if (key.code, key.modifiers) == (KeyCode::Char('c'), KeyModifiers::CONTROL) {
-                        if state.running {
+                        if state.connected && state.running {
                             let _ = tx_out.send(ClientFrame::Command {
                                 session_id: current_session.clone(),
                                 command: ControlCommand::Abort,
@@ -1234,7 +1651,7 @@ async fn tui_loop(
                     let slash_matches = matching_slash_hints(&state.input);
                     match (key.code, key.modifiers) {
                         (KeyCode::Esc, _) => {
-                            if state.running {
+                            if state.connected && state.running {
                                 let _ = tx_out.send(ClientFrame::Command {
                                     session_id: current_session.clone(),
                                     command: ControlCommand::Abort,
@@ -1302,6 +1719,71 @@ async fn tui_loop(
                         }
                         (KeyCode::Char('w'), KeyModifiers::CONTROL) => {
                             state.delete_prev_word();
+                        }
+                        (KeyCode::Char('v'), KeyModifiers::CONTROL) => {
+                            if state.question_modal.is_some()
+                                || state.picker.is_some()
+                                || state.diff_modal.is_some()
+                                || state.tasks_modal.is_some()
+                                || state.context_modal.is_some()
+                            {
+                                continue;
+                            }
+                            // Ctrl+V unificado: imagen, ficheros o texto del portapapeles.
+                            let payload = read_clipboard();
+                            match payload {
+                                ClipboardPayload::Image { .. } | ClipboardPayload::Files(_) => {
+                                    let items = materialize_clipboard(payload, &blobs_dir);
+                                    let added = state.add_attachments(items);
+                                    if added > 0 {
+                                        state.push(
+                                            EntryKind::Notice {
+                                                level: "info".into(),
+                                            },
+                                            format!(
+                                                "Adjuntado(s) {added} archivo(s) desde el portapapeles."
+                                            ),
+                                        );
+                                    } else {
+                                        state.push(
+                                            EntryKind::Notice {
+                                                level: "warn".into(),
+                                            },
+                                            "No se pudo leer el portapapeles.",
+                                        );
+                                    }
+                                }
+                                ClipboardPayload::Text(text) => {
+                                    let files = pasted_text_as_files(&text);
+                                    if !files.is_empty() {
+                                        let items: Vec<PendingAttachment> = files
+                                            .iter()
+                                            .filter_map(|p| pending_from_path(p))
+                                            .collect();
+                                        let added = state.add_attachments(items);
+                                        if added > 0 {
+                                            state.push(
+                                                EntryKind::Notice {
+                                                    level: "info".into(),
+                                                },
+                                                format!(
+                                                    "Adjuntado(s) {added} archivo(s) desde el portapapeles."
+                                                ),
+                                            );
+                                        }
+                                    } else {
+                                        state.insert_pasted_text(&text);
+                                    }
+                                }
+                                ClipboardPayload::Empty => {
+                                    state.push(
+                                        EntryKind::Notice {
+                                            level: "warn".into(),
+                                        },
+                                        "Portapapeles vacio o sin soporte (wl-paste/xclip).",
+                                    );
+                                }
+                            }
                         }
                         (KeyCode::Left, _) => {
                             state.cursor = state.cursor.saturating_sub(1);
@@ -1384,7 +1866,18 @@ async fn tui_loop(
                             state.scroll_from_bottom = state.scroll_from_bottom.saturating_sub(6);
                         }
                         (KeyCode::Backspace, _) => {
-                            state.backspace_char();
+                            if state.input.is_empty() && !state.attachments.is_empty() {
+                                if let Some(removed) = state.pop_attachment() {
+                                    state.push(
+                                        EntryKind::Notice {
+                                            level: "info".into(),
+                                        },
+                                        format!("Adjunto quitado: {}", removed.label),
+                                    );
+                                }
+                            } else {
+                                state.backspace_char();
+                            }
                         }
                         (KeyCode::Delete, _) => {
                             state.delete_char_at_cursor();
@@ -1395,17 +1888,17 @@ async fn tui_loop(
                         }
                         (KeyCode::Enter, _) => {
                             let msg = state.input.trim().to_string();
-                            state.clear_input();
-                            if msg.is_empty() {
+                            if msg.is_empty() && state.attachments.is_empty() {
                                 continue;
                             }
-                            if state.history.last().is_none_or(|h| h != &msg) {
+                            if state.history.last().is_none_or(|h| h != &msg) && !msg.is_empty() {
                                 state.history.push(msg.clone());
                             }
                             if msg == "/quit" || msg == "/exit" {
                                 break;
                             }
                             if msg == "/help" {
+                                state.clear_input();
                                 let help_text = SLASH_HINTS
                                     .iter()
                                     .map(|(k, v)| format!("{k:16} {v}"))
@@ -1421,20 +1914,8 @@ async fn tui_loop(
                                 );
                                 continue;
                             }
-                            if msg == "/resume" || msg == "/sessions" {
-                                open_picker_next = true;
-                                let _ = tx_out.send(ClientFrame::ListSessions);
-                                continue;
-                            }
-                            if msg == "/tasks" || msg == "/agents" {
-                                if !current_session.is_empty() {
-                                    let _ = tx_out.send(ClientFrame::ListTasks {
-                                        session_id: current_session.clone(),
-                                    });
-                                }
-                                continue;
-                            }
                             if msg == "/diff" {
+                                state.clear_input();
                                 let active_cwd = state
                                     .session
                                     .as_ref()
@@ -1447,12 +1928,8 @@ async fn tui_loop(
                                 });
                                 continue;
                             }
-                            if msg == "/context" || msg == "/status" {
-                                state.context_modal = Some(ContextModalState);
-                                let _ = tx_out.send(ClientFrame::Status);
-                                continue;
-                            }
                             if msg == "/copy" {
+                                state.clear_input();
                                 if let Some(last) = state.last_assistant_text() {
                                     let msg_out = match copy_to_clipboard(last) {
                                         Ok(tool) => format!("Copied latest response ({} chars) via {tool}", last.len()),
@@ -1474,7 +1951,38 @@ async fn tui_loop(
                                 }
                                 continue;
                             }
+                            if !state.connected {
+                                state.push(
+                                    EntryKind::Notice {
+                                        level: "warn".into(),
+                                    },
+                                    "Daemon desconectado. Mensaje y adjuntos conservados; espera la reconexión.",
+                                );
+                                continue;
+                            }
+                            if msg == "/resume" || msg == "/sessions" {
+                                state.clear_input();
+                                open_picker_next = true;
+                                let _ = tx_out.send(ClientFrame::ListSessions);
+                                continue;
+                            }
+                            if msg == "/tasks" || msg == "/agents" {
+                                state.clear_input();
+                                if !current_session.is_empty() {
+                                    let _ = tx_out.send(ClientFrame::ListTasks {
+                                        session_id: current_session.clone(),
+                                    });
+                                }
+                                continue;
+                            }
+                            if msg == "/context" || msg == "/status" {
+                                state.clear_input();
+                                state.context_modal = Some(ContextModalState);
+                                let _ = tx_out.send(ClientFrame::Status);
+                                continue;
+                            }
                             if let Some(btw_q) = msg.strip_prefix("/btw ") {
+                                state.clear_input();
                                 let q = btw_q.trim();
                                 if !q.is_empty() && !current_session.is_empty() {
                                     let _ = tx_out.send(ClientFrame::Btw {
@@ -1485,6 +1993,15 @@ async fn tui_loop(
                                 continue;
                             }
                             if let Some(plan_rest) = msg.strip_prefix("/plan") {
+                                if current_session.is_empty() {
+                                    state.push(
+                                        EntryKind::Notice {
+                                            level: "warn".into(),
+                                        },
+                                        "Connecting session... input preserved, try again in a moment.",
+                                    );
+                                    continue;
+                                }
                                 let trimmed_task = plan_rest.trim();
                                 let _ = tx_out.send(ClientFrame::Command {
                                     session_id: current_session.clone(),
@@ -1493,14 +2010,17 @@ async fn tui_loop(
                                     },
                                     channel: ChannelKind::Tui,
                                 });
-                                if !trimmed_task.is_empty() && !current_session.is_empty() {
+                                if !trimmed_task.is_empty() || !state.attachments.is_empty() {
+                                    let pending = state.take_attachments();
+                                    state.clear_input();
                                     let active_cwd = state
                                         .session
                                         .as_ref()
                                         .map(|s| s.cwd.clone())
                                         .unwrap_or_else(|| cwd.clone());
-                                    let (clean_msg, images) =
+                                    let (clean_msg, mut images) =
                                         extract_at_images(trimmed_task, Path::new(&active_cwd));
+                                    images.extend(pending);
                                     let _ = tx_out.send(ClientFrame::SendMessage {
                                         session_id: current_session.clone(),
                                         text: clean_msg,
@@ -1508,10 +2028,13 @@ async fn tui_loop(
                                         channel: ChannelKind::Tui,
                                         cwd: Some(active_cwd),
                                     });
+                                } else {
+                                    state.clear_input();
                                 }
                                 continue;
                             }
                             if let Some(cmd) = parse_tui_command(&msg, &mut current_session) {
+                                state.clear_input();
                                 let _ = tx_out.send(ClientFrame::Command {
                                     session_id: current_session.clone(),
                                     command: cmd,
@@ -1524,18 +2047,21 @@ async fn tui_loop(
                                     EntryKind::Notice {
                                         level: "warn".into(),
                                     },
-                                    "Connecting session... try again in a moment.",
+                                    "Connecting session... input and attachments preserved, try again in a moment.",
                                 );
                                 continue;
                             }
+                            let pending = state.take_attachments();
+                            state.clear_input();
                             state.scroll_from_bottom = 0;
                             let active_cwd = state
                                 .session
                                 .as_ref()
                                 .map(|s| s.cwd.clone())
                                 .unwrap_or_else(|| cwd.clone());
-                            let (clean_msg, images) =
+                            let (clean_msg, mut images) =
                                 extract_at_images(&msg, Path::new(&active_cwd));
+                            images.extend(pending);
                             let _ = tx_out.send(ClientFrame::SendMessage {
                                 session_id: current_session.clone(),
                                 text: clean_msg,
@@ -1573,6 +2099,21 @@ fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
         .nth(char_idx)
         .map(|(b, _)| b)
         .unwrap_or(s.len())
+}
+
+/// Hora local actual en formato `HH:MM`, para las burbujas del feed.
+fn now_hhmm() -> String {
+    chrono::Local::now().format("%H:%M").to_string()
+}
+
+/// Extrae `HH:MM` en hora local de un timestamp RFC3339.
+///
+/// Si el timestamp no se puede parsear se devuelve vacio: la burbuja
+/// simplemente no muestra hora en vez de mostrar basura.
+fn hhmm_from_rfc3339(ts: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(ts)
+        .map(|dt| dt.with_timezone(&chrono::Local).format("%H:%M").to_string())
+        .unwrap_or_default()
 }
 
 fn collect_workspace_diff(cwd: &str) -> String {
@@ -1628,6 +2169,458 @@ fn copy_to_clipboard(text: &str) -> anyhow::Result<&'static str> {
         }
     }
     bail!("neither wl-copy, xclip, nor xsel succeeded")
+}
+
+/// Contenido relevante del portapapeles del sistema.
+enum ClipboardPayload {
+    Text(String),
+    Files(Vec<PathBuf>),
+    Image { bytes: Vec<u8>, mime: String },
+    Empty,
+}
+
+/// Ejecuta un binario y devuelve stdout si termina con exito.
+fn run_capture(bin: &str, args: &[&str]) -> Option<Vec<u8>> {
+    run_capture_env(bin, args, &[])
+}
+
+/// Ejecuta un binario con variables de entorno extra y un timeout duro.
+///
+/// Sin timeout, un `wl-paste` colgado (portapapeles vacio o compositor
+/// ocupado) congela el event loop del TUI y el usuario no ve nada al pulsar
+/// Ctrl+V. Preferimos rendirnos y avisar antes que bloquear la interfaz.
+fn run_capture_env(bin: &str, args: &[&str], envs: &[(&str, &str)]) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+
+    let mut cmd = StdCommand::new(bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().ok()?;
+
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+
+    let deadline = Duration::from_millis(1500);
+    match rx.recv_timeout(deadline) {
+        Ok(buf) => {
+            // El proceso ya cerro stdout; esperamos su codigo de salida.
+            let status = child.wait().ok()?;
+            if status.success() { Some(buf) } else { None }
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            None
+        }
+    }
+}
+
+/// Resuelve el socket Wayland real.
+///
+/// `WAYLAND_DISPLAY` puede venir vacio en sesiones lanzadas desde systemd o
+/// desde un lanzador grafico, y entonces `wl-paste` cae al default
+/// `wayland-0`, que puede no existir si el compositor usa otro nombre. Aqui se
+/// busca el socket de verdad en `XDG_RUNTIME_DIR` y se devuelve el nombre a
+/// exportar.
+fn resolve_wayland_display() -> Option<String> {
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+
+    if let Some(current) = std::env::var_os("WAYLAND_DISPLAY") {
+        let current = current.to_string_lossy().to_string();
+        if !current.is_empty() {
+            // Si es ruta absoluta o el socket existe, vale tal cual.
+            let p = PathBuf::from(&current);
+            if p.is_absolute() && p.exists() {
+                return Some(current);
+            }
+            if let Some(ref dir) = runtime_dir
+                && dir.join(&current).exists()
+            {
+                return Some(current);
+            }
+        }
+    }
+
+    // Escaneo: cualquier `wayland-*` que sea un socket.
+    let dir = runtime_dir?;
+    let mut candidates: Vec<String> = std::fs::read_dir(&dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            if !name.starts_with("wayland-") || name.ends_with(".lock") {
+                return None;
+            }
+            // Un socket real: el fichero existe y no es regular.
+            let meta = e.metadata().ok()?;
+            if meta.file_type().is_socket() {
+                Some(name)
+            } else {
+                None
+            }
+        })
+        .collect();
+    candidates.sort();
+    candidates.into_iter().next()
+}
+
+/// Lee el portapapeles unificado: imagenes, ficheros o texto.
+///
+/// Prioriza Wayland (`wl-paste`) cuando hay sesion Wayland y cae a X11
+/// (`xclip`/`xsel`). El orden de preferencia es imagen > ficheros > texto para
+/// que copiar una imagen desde un navegador o un capturador no se pierda como
+/// texto vacio.
+fn read_clipboard() -> ClipboardPayload {
+    let wl_display = resolve_wayland_display();
+
+    if let Some(ref display) = wl_display
+        && let Some(payload) = read_clipboard_wl(display)
+    {
+        return payload;
+    }
+    if let Some(payload) = read_clipboard_x11() {
+        return payload;
+    }
+    ClipboardPayload::Empty
+}
+
+fn read_clipboard_wl(display: &str) -> Option<ClipboardPayload> {
+    let envs: [(&str, &str); 1] = [("WAYLAND_DISPLAY", display)];
+    let wl = |args: &[&str]| run_capture_env("wl-paste", args, &envs);
+
+    let types_raw = wl(&["--list-types"])?;
+    let types = String::from_utf8_lossy(&types_raw).to_string();
+    let has = |t: &str| types.lines().any(|l| l.trim() == t);
+
+    if has("text/uri-list")
+        && let Some(raw) = wl(&["--type", "text/uri-list", "--no-newline"])
+    {
+        let files = parse_uri_list(&String::from_utf8_lossy(&raw));
+        if !files.is_empty() {
+            return Some(ClipboardPayload::Files(files));
+        }
+    }
+
+    for mime in ["image/png", "image/jpeg", "image/webp", "image/gif"] {
+        if has(mime)
+            && let Some(bytes) = wl(&["--type", mime, "--no-newline"])
+            && !bytes.is_empty()
+        {
+            return Some(ClipboardPayload::Image {
+                bytes,
+                mime: mime.to_string(),
+            });
+        }
+    }
+
+    for mime in ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"] {
+        if has(mime)
+            && let Some(raw) = wl(&["--type", mime, "--no-newline"])
+        {
+            let text = String::from_utf8_lossy(&raw).to_string();
+            if !text.is_empty() {
+                return Some(ClipboardPayload::Text(text));
+            }
+        }
+    }
+    None
+}
+
+fn read_clipboard_x11() -> Option<ClipboardPayload> {
+    let targets_raw = run_capture("xclip", &["-selection", "clipboard", "-o", "-t", "TARGETS"])?;
+    let targets = String::from_utf8_lossy(&targets_raw).to_string();
+    let has = |t: &str| targets.lines().any(|l| l.trim() == t);
+
+    if has("text/uri-list")
+        && let Some(raw) = run_capture(
+            "xclip",
+            &["-selection", "clipboard", "-o", "-t", "text/uri-list"],
+        )
+    {
+        let files = parse_uri_list(&String::from_utf8_lossy(&raw));
+        if !files.is_empty() {
+            return Some(ClipboardPayload::Files(files));
+        }
+    }
+
+    for mime in ["image/png", "image/jpeg", "image/webp", "image/gif"] {
+        if has(mime)
+            && let Some(bytes) =
+                run_capture("xclip", &["-selection", "clipboard", "-o", "-t", mime])
+            && !bytes.is_empty()
+        {
+            return Some(ClipboardPayload::Image {
+                bytes,
+                mime: mime.to_string(),
+            });
+        }
+    }
+
+    for mime in ["UTF8_STRING", "text/plain;charset=utf-8", "text/plain"] {
+        if has(mime)
+            && let Some(raw) =
+                run_capture("xclip", &["-selection", "clipboard", "-o", "-t", mime])
+        {
+            let text = String::from_utf8_lossy(&raw).to_string();
+            if !text.is_empty() {
+                return Some(ClipboardPayload::Text(text));
+            }
+        }
+    }
+    None
+}
+
+/// Extrae rutas locales de un `text/uri-list` (`file:///ruta` por linea).
+fn parse_uri_list(raw: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let path = if let Some(rest) = line.strip_prefix("file://") {
+            // `file:///home/x` -> `/home/x`; `file://host/x` se descarta.
+            let rest = rest.trim_start_matches("localhost");
+            percent_decode(rest)
+        } else if line.starts_with('/') {
+            line.to_string()
+        } else {
+            continue;
+        };
+        let p = PathBuf::from(path);
+        if p.is_file() {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// MIME aproximado a partir de la extension del fichero.
+fn mime_from_ext(ext: &str) -> &'static str {
+    match ext {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "gz" | "tgz" => "application/gzip",
+        "tar" => "application/x-tar",
+        "7z" => "application/x-7z-compressed",
+        "rar" => "application/vnd.rar",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "flac" => "audio/flac",
+        "m4a" => "audio/mp4",
+        "mp4" => "video/mp4",
+        "mkv" => "video/x-matroska",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "avi" => "video/x-msvideo",
+        "json" => "application/json",
+        "toml" => "application/toml",
+        "yaml" | "yml" => "application/yaml",
+        "xml" => "application/xml",
+        "csv" => "text/csv",
+        "md" => "text/markdown",
+        "txt" | "log" => "text/plain",
+        "rs" | "py" | "js" | "ts" | "go" | "c" | "h" | "cpp" | "java" | "sh" => {
+            "text/plain"
+        }
+        _ => "application/octet-stream",
+    }
+}
+
+/// Construye un adjunto pendiente a partir de una ruta en disco.
+fn pending_from_path(path: &Path) -> Option<PendingAttachment> {
+    if !path.is_file() {
+        return None;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mime = mime_from_ext(&ext).to_string();
+    let label = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("archivo")
+        .to_string();
+    let size = std::fs::metadata(path).ok().map(|m| m.len());
+    let attachment = ImageAttachment {
+        source: path.display().to_string(),
+        mime,
+        caption: None,
+        name: Some(label.clone()),
+        size,
+    };
+    let preview = if attachment.is_raster_image() {
+        build_preview(path)
+    } else {
+        None
+    };
+    Some(PendingAttachment {
+        attachment,
+        label,
+        ext,
+        preview,
+    })
+}
+
+/// Guarda bytes de imagen del portapapeles en el directorio de blobs y devuelve
+/// el adjunto listo para enviar.
+fn pending_from_image_bytes(bytes: &[u8], mime: &str, blobs_dir: &Path) -> Option<PendingAttachment> {
+    let ext = match mime {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        _ => "png",
+    };
+    std::fs::create_dir_all(blobs_dir).ok()?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path = blobs_dir.join(format!("clip-{stamp}.{ext}"));
+    std::fs::write(&path, bytes).ok()?;
+    let label = format!("clipboard.{ext}");
+    let attachment = ImageAttachment {
+        source: path.display().to_string(),
+        mime: mime.to_string(),
+        caption: None,
+        name: Some(label.clone()),
+        size: Some(bytes.len() as u64),
+    };
+    let preview = build_preview(&path);
+    Some(PendingAttachment {
+        attachment,
+        label,
+        ext: ext.to_string(),
+        preview,
+    })
+}
+
+/// Decodifica y reduce la imagen al tamano de la tarjeta de preview.
+///
+/// Se usa `Lanczos3` (y no `Triangle`) porque bajar una captura de 2560px a 16
+/// columnas con un filtro barato la convierte en una mancha: con Lanczos los
+/// bordes y el texto grande siguen siendo reconocibles. Los pixeles con alfa
+/// se componen sobre el fondo oscuro del terminal para que un PNG transparente
+/// no se vea como un rectangulo negro.
+fn build_preview(path: &Path) -> Option<ImagePreview> {
+    let img = image::open(path).ok()?;
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let target_w = ATTACH_PREVIEW_COLS as u32;
+    let target_h = (ATTACH_PREVIEW_ROWS as u32) * 2;
+    let scale = (target_w as f32 / w as f32).min(target_h as f32 / h as f32);
+    let nw = ((w as f32 * scale).round() as u32).clamp(1, target_w);
+    let nh = ((h as f32 * scale).round() as u32).clamp(1, target_h);
+    let resized = img
+        .resize_exact(nw, nh, image::imageops::FilterType::Lanczos3)
+        .to_rgba8();
+    // Fondo del terminal (gris muy oscuro): asi una imagen con alfa se lee
+    // igual que en un visor y no aparece como un bloque negro.
+    const BG: [u8; 3] = [24, 24, 30];
+    let mut pixels = Vec::with_capacity((nw * nh) as usize);
+    for p in resized.pixels() {
+        let a = p[3] as u32;
+        let blend = |c: u8, bg: u8| -> u8 {
+            (((c as u32 * a) + (bg as u32 * (255 - a))) / 255) as u8
+        };
+        pixels.push([
+            blend(p[0], BG[0]),
+            blend(p[1], BG[1]),
+            blend(p[2], BG[2]),
+            255,
+        ]);
+    }
+    Some(ImagePreview {
+        width: nw as u16,
+        height: nh as u16,
+        pixels,
+    })
+}
+
+/// Convierte el contenido del portapapeles en adjuntos pendientes.
+fn materialize_clipboard(payload: ClipboardPayload, blobs_dir: &Path) -> Vec<PendingAttachment> {
+    match payload {
+        ClipboardPayload::Files(paths) => paths
+            .iter()
+            .filter_map(|p| pending_from_path(p))
+            .collect(),
+        ClipboardPayload::Image { bytes, mime } => {
+            pending_from_image_bytes(&bytes, &mime, blobs_dir)
+                .into_iter()
+                .collect()
+        }
+        ClipboardPayload::Text(_) | ClipboardPayload::Empty => Vec::new(),
+    }
+}
+
+/// Detecta si un texto pegado es en realidad una lista de rutas de fichero
+/// (algunos gestores de ficheros copian la ruta como texto plano).
+fn pasted_text_as_files(text: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for raw_line in text.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if ((line.starts_with('\'') && line.ends_with('\''))
+            || (line.starts_with('"') && line.ends_with('"')))
+            && line.len() >= 2
+        {
+            line = &line[1..line.len() - 1];
+        }
+        let candidate = if let Some(rest) = line.strip_prefix("file://") {
+            PathBuf::from(percent_decode(rest.trim_start_matches("localhost")))
+        } else {
+            PathBuf::from(line)
+        };
+        if candidate.is_file() {
+            out.push(candidate);
+        } else {
+            return Vec::new();
+        }
+    }
+    out
 }
 
 fn extract_at_images(input: &str, cwd: &Path) -> (String, Vec<ImageAttachment>) {
@@ -1831,7 +2824,13 @@ fn render_ui(f: &mut ratatui::Frame, state: &TuiState, active_session: &str) {
     };
 
     let input_lines = composer_visual_lines(&state.input, area.width);
-    let composer_h = input_lines + 2;
+    let attach_h = if state.attachments.is_empty() {
+        0
+    } else {
+        ATTACH_CARD_H + 2
+    };
+    let avail_composer = area.height.saturating_sub(attach_h + 9).max(3);
+    let composer_h = (input_lines + 2).min(avail_composer);
     let has_bg_runs = !state.visible_background_runs(active_session).is_empty();
     let show_active_strip = !state.effective_steps().is_empty()
         || !state.subagents.is_empty()
@@ -1841,6 +2840,9 @@ fn render_ui(f: &mut ratatui::Frame, state: &TuiState, active_session: &str) {
     let mut root_constraints = vec![Constraint::Length(2), Constraint::Min(6)];
     if !slash_matches.is_empty() {
         root_constraints.push(Constraint::Length((slash_matches.len() + 2) as u16));
+    }
+    if attach_h > 0 {
+        root_constraints.push(Constraint::Length(attach_h));
     }
     root_constraints.push(Constraint::Length(composer_h));
     root_constraints.push(Constraint::Length(1));
@@ -1907,6 +2909,11 @@ fn render_ui(f: &mut ratatui::Frame, state: &TuiState, active_session: &str) {
         next_slot += 1;
     }
 
+    if attach_h > 0 {
+        render_attachments(f, root[next_slot], state);
+        next_slot += 1;
+    }
+
     render_composer(f, root[next_slot], state);
     next_slot += 1;
     render_bottom_statusline(f, root[next_slot], state, active_session);
@@ -1946,7 +2953,14 @@ fn render_header(f: &mut ratatui::Frame, area: Rect, state: &TuiState, active_se
         ("Build", Color::Cyan, ".", "...", "")
     };
 
-    let status_span = if state.running {
+    let status_span = if !state.connected {
+        Span::styled(
+            format!("{spin} reconnecting"),
+            Style::default()
+                .fg(Color::Red)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if state.running {
         let what = state
             .active_tool
             .as_deref()
@@ -2062,13 +3076,12 @@ fn render_feed(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
     while i < total_entries {
         let entry = &state.entries[i];
         match &entry.kind {
-            EntryKind::User { channel, images } => {
+            EntryKind::User {
+                channel,
+                attachments,
+                time,
+            } => {
                 lines.push(Line::from(""));
-                let img_badge = if *images > 0 {
-                    format!(" [+{images} img]")
-                } else {
-                    String::new()
-                };
                 let (pill_label, pill_bg, msg_fg) = match channel {
                     ChannelKind::Telegram => (" TG ", Color::Rgb(24, 118, 180), Color::LightCyan),
                     ChannelKind::Discord => (" DC ", Color::Rgb(88, 101, 242), Color::LightBlue),
@@ -2091,9 +3104,11 @@ fn render_feed(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
                     ),
                     Span::raw(" "),
                 ];
-                if !img_badge.is_empty() {
-                    header.push(Span::styled(img_badge, Style::default().fg(Color::Magenta)));
-                    header.push(Span::raw(" "));
+                if !time.is_empty() {
+                    header.push(Span::styled(
+                        format!("{time} "),
+                        Style::default().fg(Color::DarkGray),
+                    ));
                 }
                 header.push(Span::styled(
                     entry.body.clone(),
@@ -2102,9 +3117,31 @@ fn render_feed(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
                         .add_modifier(Modifier::BOLD),
                 ));
                 lines.push(Line::from(header));
+                // Adjuntos del mensaje: se listan bajo la burbuja para que se
+                // vea exactamente con que se envio, no solo que "hubo algo".
+                for name in attachments {
+                    lines.push(Line::from(vec![
+                        Span::styled("    📎 ", Style::default().fg(Color::Magenta)),
+                        Span::styled(name.clone(), Style::default().fg(Color::Gray)),
+                    ]));
+                }
                 i += 1;
             }
             EntryKind::Assistant => {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    "◆ Kaede",
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                )));
+                lines.extend(render_markdown(&entry.body));
+                i += 1;
+            }
+            EntryKind::Interim => {
+                // Mensaje intermedio del turno: se ve como una burbuja aparte,
+                // igual que en Telegram, para que el progreso del agente sea
+                // legible sin esperar al resultado final.
                 lines.push(Line::from(""));
                 lines.push(Line::from(Span::styled(
                     "◆ Kaede",
@@ -2230,6 +3267,31 @@ fn render_feed(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
     f.render_widget(feed, area);
 }
 
+/// Recorta el checklist a una ventana legible centrada en el paso activo.
+///
+/// Devuelve `(ventana, ocultos_antes, ocultos_despues)`. Con planes largos
+/// (decenas de pasos atomicos) el panel debe seguir mostrando el trabajo real
+/// en curso sin perder el total, que se refleja en la barra de progreso.
+fn step_window(steps: &[StepItem], max_visible: usize) -> (&[StepItem], usize, usize) {
+    let max_visible = max_visible.max(1);
+    if steps.len() <= max_visible {
+        return (steps, 0, 0);
+    }
+    // Ancla: el paso en curso; si no hay, el primer pendiente; si no, el final.
+    let anchor = steps
+        .iter()
+        .position(|s| s.status == StepStatus::InProgress)
+        .or_else(|| steps.iter().position(|s| s.status == StepStatus::Pending))
+        .unwrap_or(steps.len() - 1);
+    let half = max_visible / 2;
+    let mut start = anchor.saturating_sub(half);
+    if start + max_visible > steps.len() {
+        start = steps.len() - max_visible;
+    }
+    let end = start + max_visible;
+    (&steps[start..end], start, steps.len() - end)
+}
+
 fn render_tasks_panel(
     f: &mut ratatui::Frame,
     area: Rect,
@@ -2279,7 +3341,17 @@ fn render_tasks_panel(
         ]));
         lines.push(Line::from(""));
 
-        for st in steps {
+        // Ventana de pasos: con planes largos se pinta el bloque alrededor del
+        // paso activo en vez de recortar el plan. El progreso (barra y
+        // contadores) siempre refleja el total real.
+        let (window, hidden_before, hidden_after) = step_window(steps, STEP_WINDOW);
+        if hidden_before > 0 {
+            lines.push(Line::from(Span::styled(
+                format!("  … {hidden_before} paso(s) anteriores"),
+                Style::default().fg(Color::DarkGray),
+            )));
+        }
+        for st in window {
             let (icon, col, txt_style) = match st.status {
                 StepStatus::Done => (
                     "✓".to_string(),
@@ -2316,6 +3388,12 @@ fn render_tasks_panel(
                 ),
                 Span::styled(st.title.clone(), txt_style),
             ]));
+        }
+        if hidden_after > 0 {
+            lines.push(Line::from(Span::styled(
+                format!("  … {hidden_after} paso(s) siguientes"),
+                Style::default().fg(Color::DarkGray),
+            )));
         }
     }
 
@@ -2441,6 +3519,143 @@ fn render_tasks_panel(
     f.render_widget(panel, area);
 }
 
+/// Pinta la tira de adjuntos pendientes: una tarjeta por archivo con preview
+/// de la imagen (bloques de color real) o icono, y el nombre en dim debajo.
+fn render_attachments(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .title(format!(
+            " Adjuntos ({}) — Backspace con el prompt vacio quita el ultimo ",
+            state.attachments.len()
+        ));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let mut x = inner.x;
+    for item in &state.attachments {
+        if x >= inner.right() {
+            break;
+        }
+        let card_w = attachment_card_width(item).min(inner.right() - x);
+        let card = Rect {
+            x,
+            y: inner.y,
+            width: card_w,
+            height: ATTACH_CARD_H.min(inner.height),
+        };
+        render_attachment_card(f, card, item);
+        x = x.saturating_add(card_w + 1);
+    }
+}
+
+/// Ancho de tarjeta: el de la preview, ensanchado si el nombre no cabe, con
+/// tope para que quepan varias tarjetas en pantalla.
+fn attachment_card_width(item: &PendingAttachment) -> u16 {
+    let label_w = item.label.chars().map(char_cell_width).sum::<usize>() as u16;
+    ATTACH_CARD_W.max(label_w + 2).min(ATTACH_CARD_MAX_W)
+}
+
+fn render_attachment_card(f: &mut ratatui::Frame, area: Rect, item: &PendingAttachment) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::DarkGray));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    // Zona de preview: filas superiores. La ultima fila del interior es el nombre.
+    let name_row = inner.y + inner.height.saturating_sub(1);
+    let preview_h = inner.height.saturating_sub(1);
+
+    if let Some(ref preview) = item.preview {
+        draw_image_preview(f.buffer_mut(), inner, preview_h, preview);
+    } else {
+        // Documento: icono centrado en la zona de preview.
+        let icon = item.icon();
+        let icon_w = char_cell_width(icon.chars().next().unwrap_or(' ')) as u16;
+        let ix = inner.x + inner.width.saturating_sub(icon_w) / 2;
+        let iy = inner.y + preview_h.saturating_sub(1) / 2;
+        if preview_h > 0 {
+            f.buffer_mut().set_stringn(
+                ix,
+                iy,
+                icon,
+                inner.width as usize,
+                Style::default().fg(Color::Cyan),
+            );
+        }
+    }
+
+    // Nombre en la ultima fila, recortado al ancho de la tarjeta.
+    let max_chars = inner.width as usize;
+    let label: String = if item.label.chars().count() > max_chars && max_chars > 1 {
+        let mut s: String = item.label.chars().take(max_chars - 1).collect();
+        s.push('…');
+        s
+    } else {
+        item.label.clone()
+    };
+    f.buffer_mut().set_stringn(
+        inner.x,
+        name_row,
+        label,
+        inner.width as usize,
+        Style::default().fg(Color::Gray),
+    );
+}
+
+/// Dibuja la miniatura RGBA usando medio bloque por celda (dos filas de pixeles
+/// por fila de terminal) con color verdadero.
+fn draw_image_preview(buf: &mut Buffer, area: Rect, max_rows: u16, preview: &ImagePreview) {
+    if max_rows == 0 || preview.width == 0 || preview.height == 0 {
+        return;
+    }
+    let cols = preview.width.min(area.width);
+    let rows = preview.height.div_ceil(2).min(max_rows);
+    let off_x = area.x + area.width.saturating_sub(cols) / 2;
+    let off_y = area.y + max_rows.saturating_sub(rows) / 2;
+
+    for row in 0..rows {
+        for col in 0..cols {
+            let top_y = row * 2;
+            let bot_y = top_y + 1;
+            let top = pixel_at(preview, col, top_y);
+            let bot = pixel_at(preview, col, bot_y);
+            let (symbol, fg, bg) = match (top, bot) {
+                (Some(t), Some(b)) => (
+                    "▀",
+                    Color::Rgb(t[0], t[1], t[2]),
+                    Color::Rgb(b[0], b[1], b[2]),
+                ),
+                (Some(t), None) => ("▀", Color::Rgb(t[0], t[1], t[2]), Color::Reset),
+                (None, Some(b)) => ("▄", Color::Rgb(b[0], b[1], b[2]), Color::Reset),
+                (None, None) => continue,
+            };
+            if let Some(cell) = buf.cell_mut((off_x + col, off_y + row)) {
+                cell.set_symbol(symbol);
+                cell.set_fg(fg);
+                cell.set_bg(bg);
+            }
+        }
+    }
+}
+
+fn pixel_at(preview: &ImagePreview, x: u16, y: u16) -> Option<[u8; 4]> {
+    if x >= preview.width || y >= preview.height {
+        return None;
+    }
+    let idx = (y as usize) * (preview.width as usize) + (x as usize);
+    preview.pixels.get(idx).copied()
+}
+
 fn render_composer(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
     let border_col = if state.running {
         Color::Yellow
@@ -2463,7 +3678,7 @@ fn render_composer(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
             ),
             Span::styled("▏", Style::default().fg(border_col)),
             Span::styled(
-                " Ask anything, /resume sessions, @file or @image.png...",
+                " Ask anything, Ctrl+V to attach images/files, @file or @image.png...",
                 Style::default().fg(Color::DarkGray),
             ),
         ])]
@@ -2521,7 +3736,12 @@ fn render_bottom_statusline(
     let spin = SPINNER[state.spinner_tick % SPINNER.len()];
     let mut parts: Vec<Span<'static>> = vec![Span::raw(" ")];
 
-    if state.running {
+    if !state.connected {
+        parts.push(Span::styled(
+            format!("{spin} RECONNECTING"),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ));
+    } else if state.running {
         let what = state
             .active_tool
             .as_deref()
@@ -2667,41 +3887,98 @@ fn format_bytes(b: usize) -> String {
 
 /// Describe en lenguaje natural que hace un tool, para el checklist vivo.
 ///
-/// Se usa el nombre del tool mas una pista del argumento principal, de forma
-/// que el panel muestre "Leer daemon.rs" en vez de "read_file".
+/// Un paso es un resultado, nunca el mecanismo: el panel debe mostrar
+/// "Compilar el proyecto", no "Ejecutar cargo build --release". Por eso los
+/// comandos de shell se traducen a su intencion y, si no se reconocen, se
+/// describen de forma generica sin arrastrar el comando ni el nombre del tool.
 fn describe_tool_action(tool: &str, preview: &str) -> String {
     let brief = format_tool_arg_brief(tool, preview);
     let short: String = brief.chars().take(48).collect();
     let verb = match tool {
-        "read_file" => "Leer",
-        "write_file" => "Escribir",
-        "edit_file" => "Editar",
-        "bash" => "Ejecutar",
-        "grep_search" | "search_code" => "Buscar",
-        "find_files" => "Listar",
-        "web_fetch" => "Descargar",
-        "view_image" => "Ver imagen",
-        "memory_recall" => "Recordar",
-        "memory_write" => "Guardar memoria",
-        "update_steps" => "Actualizar plan",
-        "invoke_subagent" | "parallel_tasks" => "Delegar",
-        "get_architecture" => "Analizar arquitectura",
-        "search_graph" => "Buscar en grafo",
-        "trace_path" => "Trazar llamadas",
-        "get_code_snippet" => "Leer símbolo",
-        "query_graph" => "Consultar grafo",
-        "index_repository" => "Indexar repo",
-        "tool_search" => "Buscar tool",
-        "tool_call_mcp" => "Llamar MCP",
-        "ask_question" => "Preguntar",
-        "send_media" => "Enviar archivo",
-        _ => return if short.is_empty() { tool.to_string() } else { format!("{tool}: {short}") },
+        "read_file" => "Revisar",
+        "write_file" => "Crear",
+        "edit_file" => "Modificar",
+        "bash" => return describe_shell_intent(&brief),
+        "grep_search" | "search_code" => "Buscar en el código",
+        "find_files" => "Localizar archivos",
+        "web_fetch" => "Consultar la web",
+        "view_image" => "Inspeccionar la imagen",
+        "memory_recall" => "Recuperar contexto de memoria",
+        "memory_write" | "memory_update" => "Guardar aprendizaje en memoria",
+        "memory_delete" => "Depurar memoria",
+        "update_steps" => "Actualizar el plan",
+        "invoke_subagent" | "parallel_tasks" => "Delegar trabajo en paralelo",
+        "get_architecture" => "Analizar la arquitectura",
+        "search_graph" => "Buscar en el grafo de código",
+        "trace_path" => "Trazar el flujo de llamadas",
+        "get_code_snippet" => "Leer la implementación",
+        "query_graph" => "Consultar el grafo de código",
+        "index_repository" => "Indexar el repositorio",
+        "tool_search" => "Descubrir una capacidad",
+        "tool_call_mcp" => "Usar una integración externa",
+        "ask_question" => "Consultar al usuario",
+        "send_media" => "Entregar un archivo",
+        "sys_probe" => "Inspeccionar el sistema",
+        "service_ctl" => "Revisar el servicio",
+        "port_scan" => "Revisar puertos en escucha",
+        "json_query" => "Consultar datos estructurados",
+        "file_outline" => "Mapear la estructura del archivo",
+        _ => "Ejecutar una acción",
     };
     if short.is_empty() {
         verb.to_string()
     } else {
         format!("{verb} {short}")
     }
+}
+
+/// Traduce un comando de shell a la intencion que representa.
+///
+/// Nunca devuelve el comando: un checklist con `cargo build` o `git status`
+/// no describe progreso, describe teclas pulsadas.
+fn describe_shell_intent(command: &str) -> String {
+    let lower = command.to_lowercase();
+    let first = lower
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let has = |needle: &str| lower.contains(needle);
+    let intent = match first.as_str() {
+        "cargo" if has("build") || has("check") => "Compilar el proyecto",
+        "cargo" if has("test") || has("nextest") => "Ejecutar las pruebas",
+        "cargo" if has("clippy") || has("fmt") => "Revisar el estilo y los avisos",
+        "cargo" if has("run") => "Ejecutar el binario",
+        "cargo" => "Trabajar sobre el proyecto Rust",
+        "git" if has("status") || has("diff") || has("log") => "Revisar el estado del repositorio",
+        "git" if has("commit") => "Registrar los cambios",
+        "git" if has("push") || has("pull") || has("fetch") => "Sincronizar el repositorio",
+        "git" => "Operar sobre el repositorio",
+        "systemctl" | "service" => "Gestionar el servicio",
+        "journalctl" => "Revisar los registros del servicio",
+        "npm" | "pnpm" | "yarn" | "bun" | "npx" => "Trabajar sobre el proyecto JavaScript",
+        "python" | "python3" | "pip" | "pip3" | "uv" | "poetry" => "Trabajar sobre el proyecto Python",
+        "go" => "Trabajar sobre el proyecto Go",
+        "make" | "cmake" | "ninja" => "Construir el proyecto",
+        "ls" | "find" | "tree" => "Localizar archivos",
+        "cat" | "head" | "tail" | "less" => "Revisar el contenido de un archivo",
+        "grep" | "rg" | "awk" | "sed" => "Buscar en el contenido",
+        "curl" | "wget" => "Consultar un recurso remoto",
+        "docker" | "podman" | "kubectl" => "Operar sobre contenedores",
+        "adb" | "fastboot" => "Operar sobre el dispositivo Android",
+        "pacman" | "yay" | "paru" | "apt" | "apt-get" | "dnf" => "Gestionar paquetes del sistema",
+        "cp" | "mv" | "mkdir" | "rm" | "ln" | "install" => "Reorganizar archivos",
+        "chmod" | "chown" => "Ajustar permisos",
+        "ps" | "top" | "htop" | "pgrep" | "pkill" | "kill" => "Inspeccionar procesos",
+        "df" | "du" | "lsblk" | "mount" => "Revisar el almacenamiento",
+        "ip" | "ss" | "ping" | "nc" | "nmap" => "Revisar la red",
+        "echo" | "printf" => "Comprobar un valor",
+        _ => "Ejecutar una acción en la terminal",
+    };
+    intent.to_string()
 }
 
 fn format_tool_arg_brief(name: &str, raw: &str) -> String {
@@ -2773,7 +4050,13 @@ fn summarize_trajectory_counts(slice: &[UiEntry]) -> (usize, usize, Vec<(String,
                     failed += 1;
                 }
             }
-            EntryKind::Reasoning | EntryKind::Usage | EntryKind::User { .. } | EntryKind::Assistant | EntryKind::Btw { .. } | EntryKind::Notice { .. } => {}
+            EntryKind::Reasoning
+            | EntryKind::Usage
+            | EntryKind::User { .. }
+            | EntryKind::Assistant
+            | EntryKind::Interim
+            | EntryKind::Btw { .. }
+            | EntryKind::Notice { .. } => {}
         }
     }
     let total = completed_tools.max(started_tools);
@@ -3526,53 +4809,270 @@ mod tests {
     }
 
     #[test]
-    fn describe_tool_action_uses_spanish_verbs() {
-        assert_eq!(
-            describe_tool_action("read_file", r#"{"path":"src/main.rs"}"#),
-            "Leer src/main.rs"
-        );
-        assert_eq!(
-            describe_tool_action("bash", r#"{"command":"cargo build"}"#),
-            "Ejecutar cargo build"
-        );
-        // Tool desconocido: cae al nombre con su argumento.
-        assert!(describe_tool_action("custom_tool", r#"{"path":"x"}"#).contains("custom_tool"));
+    fn parse_uri_list_extracts_local_files() {
+        let dir = std::env::temp_dir().join(format!("kaede-uri-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("con espacio.txt");
+        std::fs::write(&f, b"hola").unwrap();
+        let uri = format!("file://{}\n", f.display().to_string().replace(' ', "%20"));
+        let files = parse_uri_list(&uri);
+        assert_eq!(files.len(), 1, "no se extrajo la ruta: {uri}");
+        assert_eq!(files[0], f);
+        // Una URI remota o inexistente se descarta.
+        assert!(parse_uri_list("file://host/x\n").is_empty());
+        assert!(parse_uri_list("https://example.com/a.png").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn auto_steps_track_tool_lifecycle() {
+    fn pasted_text_as_files_only_matches_real_paths() {
+        let dir = std::env::temp_dir().join(format!("kaede-paste-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("doc.pdf");
+        std::fs::write(&f, b"%PDF").unwrap();
+        let files = pasted_text_as_files(&f.display().to_string());
+        assert_eq!(files.len(), 1);
+        let quoted_single = pasted_text_as_files(&format!("'{}'", f.display()));
+        assert_eq!(quoted_single.len(), 1);
+        let quoted_double = pasted_text_as_files(&format!("\"{}\"", f.display()));
+        assert_eq!(quoted_double.len(), 1);
+        // Texto normal no debe interpretarse como fichero.
+        assert!(pasted_text_as_files("hola mundo").is_empty());
+        assert!(pasted_text_as_files("/ruta/que/no/existe").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_from_path_builds_icon_and_preview() {
+        let dir = std::env::temp_dir().join(format!("kaede-att-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Documento: sin preview, con icono y nombre.
+        let pdf = dir.join("informe.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4").unwrap();
+        let att = pending_from_path(&pdf).expect("adjunto pdf");
+        assert!(att.preview.is_none());
+        assert_eq!(att.label, "informe.pdf");
+        assert_eq!(att.ext, "pdf");
+        assert_eq!(att.icon(), "📕");
+        assert_eq!(att.attachment.mime, "application/pdf");
+
+        // Imagen: preview RGBA reducida al tamano de tarjeta.
+        let png = dir.join("foto.png");
+        let img = image::RgbaImage::from_pixel(64, 32, image::Rgba([255, 0, 0, 255]));
+        img.save(&png).unwrap();
+        let att = pending_from_path(&png).expect("adjunto png");
+        let preview = att.preview.expect("preview de imagen");
+        assert!(preview.width <= ATTACH_PREVIEW_COLS);
+        assert!(preview.height <= ATTACH_PREVIEW_ROWS * 2);
+        assert_eq!(preview.pixels.len(), (preview.width * preview.height) as usize);
+        assert_eq!(preview.pixels[0], [255, 0, 0, 255]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_from_image_bytes_writes_blob_and_previews() {
+        let dir = std::env::temp_dir().join(format!("kaede-blob-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(8, 8, image::Rgba([0, 255, 0, 255]))
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .unwrap();
+        let att = pending_from_image_bytes(buf.get_ref(), "image/png", &dir).expect("adjunto");
+        assert_eq!(att.ext, "png");
+        assert!(att.preview.is_some());
+        assert!(Path::new(&att.attachment.source).is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_attachments_dedupe_and_take() {
+        let dir = std::env::temp_dir().join(format!("kaede-state-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.txt");
+        std::fs::write(&f, b"x").unwrap();
+        let mut state = TuiState::new(1024);
+        let item = pending_from_path(&f).unwrap();
+        assert_eq!(state.add_attachments(vec![item]), 1);
+        // Duplicado por misma ruta: no se anade.
+        let dup = pending_from_path(&f).unwrap();
+        assert_eq!(state.add_attachments(vec![dup]), 0);
+        assert_eq!(state.attachments.len(), 1);
+        let taken = state.take_attachments();
+        assert_eq!(taken.len(), 1);
+        assert!(state.attachments.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn insert_pasted_text_normalizes_newlines_at_cursor() {
+        let mut state = TuiState::new(1024);
+        state.set_input("ab".to_string());
+        state.cursor = 1;
+        state.insert_pasted_text("X\r\nY");
+        assert_eq!(state.input, "aX\nYb");
+        assert_eq!(state.cursor, 4);
+    }
+
+    #[test]
+    fn render_attachments_draws_preview_and_name() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let dir = std::env::temp_dir().join(format!("kaede-render-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("foto.png");
+        image::RgbaImage::from_pixel(32, 16, image::Rgba([255, 0, 0, 255]))
+            .save(&png)
+            .unwrap();
+        let pdf = dir.join("informe.pdf");
+        std::fs::write(&pdf, b"%PDF").unwrap();
+
+        let mut state = TuiState::new(1024);
+        state.add_attachments(vec![
+            pending_from_path(&png).unwrap(),
+            pending_from_path(&pdf).unwrap(),
+        ]);
+
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| render_ui(f, &state, "sess-1")).unwrap();
+        let buf = term.backend().buffer().clone();
+        let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+
+        // La tira de adjuntos aparece con su titulo y los dos nombres.
+        assert!(text.contains("Adjuntos (2)"), "sin titulo de adjuntos");
+        assert!(text.contains("foto.png"), "sin nombre de imagen");
+        assert!(text.contains("informe.pdf"), "sin nombre de documento");
+        // La imagen se pinta con medio bloque de color real.
+        assert!(text.contains('▀'), "sin preview de imagen");
+        // El documento usa su icono.
+        assert!(text.contains('📕'), "sin icono de documento");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_wayland_display_finds_real_socket() {
+        // Si hay sesion Wayland, la resolucion debe devolver un socket que
+        // exista de verdad, aunque WAYLAND_DISPLAY venga vacio.
+        let resolved = resolve_wayland_display();
+        if let Some(ref d) = resolved {
+            let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+            if let Some(dir) = dir {
+                assert!(
+                    dir.join(d).exists(),
+                    "resolve_wayland_display devolvio {d} pero el socket no existe"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn run_capture_env_times_out_instead_of_hanging() {
+        // Un comando que nunca termina no debe colgar el event loop.
+        let start = Instant::now();
+        let out = run_capture_env("sleep", &["30"], &[]);
+        assert!(out.is_none(), "sleep 30 no deberia devolver salida");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "run_capture_env bloqueo demasiado: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn describe_tool_action_uses_spanish_verbs() {
+        assert_eq!(
+            describe_tool_action("read_file", r#"{"path":"src/main.rs"}"#),
+            "Revisar src/main.rs"
+        );
+        // Un paso es un resultado, no el comando: nunca se filtra el comando.
+        let build = describe_tool_action("bash", r#"{"command":"cargo build --release"}"#);
+        assert_eq!(build, "Compilar el proyecto");
+        assert!(!build.contains("cargo"));
+        assert_eq!(
+            describe_tool_action("bash", r#"{"command":"git status -s"}"#),
+            "Revisar el estado del repositorio"
+        );
+        assert_eq!(
+            describe_tool_action("bash", r#"{"command":"systemctl --user restart kaede-agentd"}"#),
+            "Gestionar el servicio"
+        );
+        // Tool desconocido: descripcion generica, sin nombre de tool ni comando.
+        let unknown = describe_tool_action("custom_tool", r#"{"path":"x"}"#);
+        assert!(!unknown.contains("custom_tool"), "got: {unknown}");
+        assert!(unknown.starts_with("Ejecutar una acción"));
+    }
+
+    #[test]
+    fn step_window_centers_on_active_step_and_keeps_totals() {
+        let steps: Vec<StepItem> = (0..40)
+            .map(|i| StepItem {
+                title: format!("Paso {i}"),
+                status: if i == 25 {
+                    StepStatus::InProgress
+                } else if i < 25 {
+                    StepStatus::Done
+                } else {
+                    StepStatus::Pending
+                },
+            })
+            .collect();
+        let (window, before, after) = step_window(&steps, 10);
+        assert_eq!(window.len(), 10);
+        assert!(before > 0 && after > 0);
+        assert_eq!(before + window.len() + after, steps.len());
+        assert!(
+            window.iter().any(|s| s.status == StepStatus::InProgress),
+            "la ventana debe incluir el paso activo"
+        );
+        // Plan corto: se muestra entero.
+        let short = &steps[..5];
+        let (w, b, a) = step_window(short, 10);
+        assert_eq!((w.len(), b, a), (5, 0, 0));
+    }
+
+    #[test]
+    fn panel_never_invents_a_checklist_from_tools() {
+        // El panel solo muestra el plan que declara el modelo. Los tools no
+        // generan pasos: eso convertia el checklist en un diario de acciones.
         let mut st = TuiState::new(1_048_576);
-        assert!(st.effective_steps().is_empty());
+        for i in 0..30 {
+            st.track_auto_step("read_file", &format!(r#"{{"path":"f{i}.rs"}}"#));
+        }
+        assert!(
+            st.effective_steps().is_empty(),
+            "los tools no deben inventar pasos: {:?}",
+            st.effective_steps()
+        );
+        // Pero si se guarda la accion viva para la cabecera del panel.
+        assert_eq!(st.live_task_title.as_deref(), Some("Revisar f0.rs"));
+    }
+
+    #[test]
+    fn live_activity_title_tracks_first_tool_and_resets() {
+        let mut st = TuiState::new(1_048_576);
+        assert!(st.live_task_title.is_none());
 
         st.track_auto_step("read_file", r#"{"path":"a.rs"}"#);
-        assert_eq!(st.effective_steps().len(), 1);
-        assert_eq!(st.effective_steps()[0].status, StepStatus::InProgress);
-        assert_eq!(st.live_task_title.as_deref(), Some("Leer a.rs"));
+        assert_eq!(st.live_task_title.as_deref(), Some("Revisar a.rs"));
 
-        st.complete_auto_step("read_file", true);
-        assert_eq!(st.effective_steps()[0].status, StepStatus::Done);
-
-        // Un segundo tool abre otro paso y cierra el anterior.
+        // El titulo vivo no cambia con el siguiente tool del mismo turno.
         st.track_auto_step("bash", r#"{"command":"ls"}"#);
-        assert_eq!(st.effective_steps().len(), 2);
-        assert_eq!(st.effective_steps()[1].status, StepStatus::InProgress);
+        assert_eq!(st.live_task_title.as_deref(), Some("Revisar a.rs"));
 
-        // Un fallo marca Failed.
-        st.complete_auto_step("bash", false);
-        assert_eq!(st.effective_steps()[1].status, StepStatus::Failed);
-
-        // El reset limpia todo al empezar turno.
+        // El reset lo limpia al empezar turno.
         st.reset_auto_steps();
-        assert!(st.effective_steps().is_empty());
         assert!(st.live_task_title.is_none());
     }
 
     #[test]
-    fn explicit_steps_take_precedence_over_auto_steps() {
+    fn checklist_comes_only_from_the_model() {
         let mut st = TuiState::new(1_048_576);
         st.track_auto_step("read_file", r#"{"path":"a.rs"}"#);
-        assert_eq!(st.effective_steps().len(), 1);
-        // Si el modelo llama a update_steps, mandan los suyos.
+        assert!(st.effective_steps().is_empty());
+        // Si el modelo llama a update_steps, esos son los pasos.
         st.steps = vec![StepItem {
             title: "Paso del modelo".to_string(),
             status: StepStatus::InProgress,
@@ -3608,7 +5108,7 @@ mod tests {
                     name: "memory_recall".into(),
                     call_id: "1".into(),
                 },
-                body: "AniMaple".into(),
+                body: "memory-recall".into(),
             },
             UiEntry {
                 kind: EntryKind::ToolResult {
@@ -3737,5 +5237,198 @@ mod tests {
         let bg = st.visible_background_runs(&current);
         assert_eq!(bg.len(), 1);
         assert_eq!(bg[0].session_id, "s-cli-bg");
+    }
+
+    #[test]
+    fn disconnect_clears_transient_run_and_reconnect_snapshot_restores_notice() {
+        use kaede_core::protocol::UsageMetrics;
+        let mut st = TuiState::new(32_000);
+        let mut current = "cli-1217-test".to_string();
+        let mut open_picker = false;
+
+        st.apply_tui_input(
+            TuiInput::Server(ServerEvent::ToolStart {
+                session_id: current.clone(),
+                run_id: "r1".into(),
+                call_id: "c1".into(),
+                name: "bash".into(),
+                preview: r#"{"command":"ls"}"#.into(),
+            }),
+            &mut current,
+            &mut open_picker,
+        );
+        st.running = true;
+        assert!(st.live_task_title.is_some());
+
+        st.apply_tui_input(
+            TuiInput::ConnectionChanged {
+                connected: false,
+                notice: Some("Conexión perdida".into()),
+            },
+            &mut current,
+            &mut open_picker,
+        );
+        assert!(!st.connected);
+        assert!(!st.running);
+        assert!(st.active_tool.is_none());
+        assert!(st.live_task_title.is_none());
+        assert!(st.entries.iter().any(|e| e.body == "Conexión perdida"));
+
+        st.apply_tui_input(
+            TuiInput::ConnectionChanged {
+                connected: true,
+                notice: Some("Reconectado".into()),
+            },
+            &mut current,
+            &mut open_picker,
+        );
+        assert!(st.connected);
+
+        st.apply_tui_input(
+            TuiInput::Server(ServerEvent::Snapshot {
+                session: SessionSummary {
+                    id: current.clone(),
+                    title: "Test".into(),
+                    cwd: "/tmp".into(),
+                    mode: SessionMode::Build,
+                    model: "m".into(),
+                    route: RouteTarget::All,
+                    steps: vec![],
+                    usage: UsageMetrics::default(),
+                    created_at: "2026-01-01T00:00:00Z".into(),
+                    updated_at: "2026-01-01T00:00:00Z".into(),
+                    message_count: 0,
+                },
+                messages: vec![],
+                running: false,
+                subagents: vec![],
+                background_tasks: vec![],
+                pending_question: None,
+                active_run: None,
+                active_runs: vec![],
+            }),
+            &mut current,
+            &mut open_picker,
+        );
+        assert!(st.entries.iter().any(|e| e.body == "Reconectado"));
+    }
+
+    #[tokio::test]
+    async fn unix_supervisor_reconnects_and_resubscribes_after_daemon_drop() {
+        use kaede_core::protocol::UsageMetrics;
+        use tokio::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("kaede-tui-reconn-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let sock_path = dir.join("kaede.sock");
+        let _ = std::fs::remove_file(&sock_path);
+
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let server_task = tokio::spawn(async move {
+            let summary = SessionSummary {
+                id: "cli-reconn-1".into(),
+                title: "Reconn".into(),
+                cwd: "/tmp".into(),
+                mode: SessionMode::Build,
+                model: "m".into(),
+                route: RouteTarget::All,
+                steps: vec![],
+                usage: UsageMetrics::default(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+                updated_at: "2026-01-01T00:00:00Z".into(),
+                message_count: 0,
+            };
+
+            // First daemon connection: reply with Snapshot, then drop socket (simulate restart).
+            let (s1, _) = listener.accept().await.unwrap();
+            let (r1, mut w1) = s1.into_split();
+            let mut l1 = BufReader::new(r1).lines();
+            let first_req = l1.next_line().await.unwrap().unwrap();
+            assert!(first_req.contains("create_session"));
+            let snap1 = serde_json::to_string(&ServerEvent::Snapshot {
+                session: summary.clone(),
+                messages: vec![],
+                running: true,
+                subagents: vec![],
+                background_tasks: vec![],
+                pending_question: None,
+                active_run: None,
+                active_runs: vec![],
+            })
+            .unwrap();
+            w1.write_all(format!("{snap1}\n").as_bytes()).await.unwrap();
+            drop(w1);
+            drop(l1);
+
+            // Second daemon connection: must receive Subscribe for cli-reconn-1.
+            let (s2, _) = listener.accept().await.unwrap();
+            let (r2, mut w2) = s2.into_split();
+            let mut l2 = BufReader::new(r2).lines();
+            let second_req: ClientFrame =
+                serde_json::from_str(&l2.next_line().await.unwrap().unwrap()).unwrap();
+            match second_req {
+                ClientFrame::Subscribe { session_id } => assert_eq!(session_id, "cli-reconn-1"),
+                other => panic!("expected Subscribe, got {other:?}"),
+            }
+            let snap2 = serde_json::to_string(&ServerEvent::Snapshot {
+                session: summary,
+                messages: vec![],
+                running: false,
+                subagents: vec![],
+                background_tasks: vec![],
+                pending_question: None,
+                active_run: None,
+                active_runs: vec![],
+            })
+            .unwrap();
+            w2.write_all(format!("{snap2}\n").as_bytes()).await.unwrap();
+        });
+
+        let mut cfg = AgentConfig::default();
+        cfg.daemon.unix_socket = Some(sock_path.clone());
+        let paths = KaedePaths::resolve().unwrap();
+        let init_frame = ClientFrame::CreateSession {
+            title: None,
+            cwd: Some("/tmp".into()),
+            model: None,
+            channel: Some(ChannelKind::Tui),
+        };
+        let spec = ReconnectSpec {
+            cfg,
+            paths,
+            ws_url: None,
+            ws_token: String::new(),
+            autostart: false,
+            init_frame: init_frame.clone(),
+        };
+        let conn = DaemonTransport::connect(&spec, &init_frame, false).await.unwrap();
+        let (tx_out, rx_out) = mpsc::unbounded_channel();
+        let (tx_in, mut rx_in) = mpsc::unbounded_channel();
+        let tracked = Arc::new(Mutex::new(String::new()));
+        let sup = tokio::spawn(run_transport_supervisor(conn, spec, rx_out, tx_in, tracked));
+
+        let mut saw_disconnected = false;
+        let mut saw_reconnected = false;
+        let mut saw_final_snapshot = false;
+        let deadline = tokio::time::sleep(Duration::from_secs(5));
+        tokio::pin!(deadline);
+        while !(saw_disconnected && saw_reconnected && saw_final_snapshot) {
+            tokio::select! {
+                _ = &mut deadline => panic!("timed out waiting for reconnect events"),
+                ev = rx_in.recv() => match ev.unwrap() {
+                    TuiInput::ConnectionChanged { connected: false, .. } => saw_disconnected = true,
+                    TuiInput::ConnectionChanged { connected: true, .. } => saw_reconnected = true,
+                    TuiInput::Server(ServerEvent::Snapshot { running: false, .. }) if saw_reconnected => {
+                        saw_final_snapshot = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        drop(tx_out);
+        drop(rx_in);
+        let _ = sup.await;
+        server_task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

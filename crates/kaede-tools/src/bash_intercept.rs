@@ -116,11 +116,7 @@ pub fn detect(
     // rutas relativas igual que lo haría el shell.
     let (cmd, effective_cwd) = match split_cd_prefix(cmd) {
         Some((dir, rest)) => {
-            let base = if Path::new(&dir).is_absolute() {
-                PathBuf::from(&dir)
-            } else {
-                cwd.join(&dir)
-            };
+            let base = crate::native::resolve_path(&dir, cwd);
             (rest, base)
         }
         None => (cmd.to_string(), cwd.to_path_buf()),

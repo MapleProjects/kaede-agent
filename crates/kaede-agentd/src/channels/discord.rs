@@ -463,7 +463,7 @@ pub async fn run_discord_adapter(app: Arc<DaemonApp>, token: String) {
     load_persisted_dc_cooldowns(&app.store);
     let http = match Client::builder()
         .timeout(Duration::from_secs(60))
-        .user_agent("kaede-agent (https://github.com/maple/kaede-agent, 0.1)")
+        .user_agent(concat!("kaede-agent/", env!("CARGO_PKG_VERSION")))
         .build()
     {
         Ok(c) => c,
@@ -2053,7 +2053,7 @@ fn extract_message_content(msg: &Value) -> String {
     if !direct.is_empty() {
         return direct;
     }
-    // Forwarded message snapshots (Hermes pattern).
+    // Forwarded message snapshots.
     if let Some(snaps) = msg.get("message_snapshots").and_then(|v| v.as_array()) {
         let parts: Vec<String> = snaps
             .iter()

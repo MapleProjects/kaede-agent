@@ -380,6 +380,10 @@ impl StateStore {
     ///
     /// A session counts as interrupted when it was actively marked `in_progress`, when its
     /// newest message is not a terminal assistant reply, or when tool calls remain unanswered.
+    ///
+    /// Sessions created with a `cli-` prefix are shared between ephemeral one-shot CLI invocations
+    /// and interactive TUI sessions: only `cli-` sessions with persistent interactive channels
+    /// (`tui`, `telegram`, `discord`, `whatsapp`) are eligible for auto-resume.
     pub fn list_interrupted_sessions(
         &self,
         max_age_hours: u64,
@@ -395,7 +399,14 @@ impl StateStore {
                  SELECT MAX(id) FROM messages WHERE session_id = s.id
              )
              WHERE s.updated_at >= ?1
-               AND s.id NOT LIKE 'cli-%'
+               AND (
+                   s.id NOT LIKE 'cli-%'
+                   OR EXISTS (
+                       SELECT 1 FROM messages pm
+                       WHERE pm.session_id = s.id
+                         AND pm.source_channel IN ('tui', 'telegram', 'discord', 'whatsapp')
+                   )
+               )
              ORDER BY s.updated_at DESC",
         )?;
         let rows = stmt
@@ -910,6 +921,41 @@ impl StateStore {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// Fetch the text content of the latest `user` message in `session_id`.
+    pub fn latest_user_prompt(&self, session_id: &str) -> Option<String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT content FROM messages
+             WHERE session_id = ?1 AND role = 'user'
+             ORDER BY id DESC LIMIT 1",
+            params![session_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    /// Refresh the `preflight_context` stored on the latest `user` message in `session_id`
+    /// after mid-turn memory/workflow mutations so the trailing system context never serves stale revisions.
+    pub fn update_latest_preflight_context(
+        &self,
+        session_id: &str,
+        preflight_context: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE messages SET preflight_context = ?1
+             WHERE id = (
+                 SELECT id FROM messages
+                 WHERE session_id = ?2 AND role = 'user'
+                 ORDER BY id DESC LIMIT 1
+             )",
+            params![preflight_context, session_id],
+        )?;
+        Ok(())
     }
 
     /// Replace older messages before the tail with a single summary message during compaction.
@@ -1666,10 +1712,32 @@ mod tests {
         assert_eq!(found.len(), 1);
         store.mark_turn_in_progress("s1", false).unwrap();
 
-        // Ephemeral cli-% sessions should not trigger startup auto-resume, and kv_state persists.
+        // Ephemeral cli-% sessions (empty or one-shot ChannelKind::Cli) must stay excluded,
+        // while interactive TUI sessions (ChannelKind::Tui) must auto-resume when interrupted.
         store.ensure_session("cli-1209-abcd", "CLI shot", "/tmp", "m").unwrap();
         store.mark_turn_in_progress("cli-1209-abcd", true).unwrap();
         assert_eq!(store.list_interrupted_sessions(24, 3).unwrap().len(), 1);
+
+        store.ensure_session("cli-1209-oneshot", "CLI prompt", "/tmp", "m").unwrap();
+        store
+            .append_message("cli-1209-oneshot", "user", "ping", "", &[], None, None, &[], None, ChannelKind::Cli)
+            .unwrap();
+        store.mark_turn_in_progress("cli-1209-oneshot", true).unwrap();
+        assert_eq!(store.list_interrupted_sessions(24, 3).unwrap().len(), 1);
+
+        store.ensure_session("cli-1217-tui", "Interactive TUI", "/tmp", "m").unwrap();
+        store
+            .append_message("cli-1217-tui", "user", "trabaja", "", &[], None, None, &[], None, ChannelKind::Tui)
+            .unwrap();
+        store
+            .append_message("cli-1217-tui", "assistant", "", "", &calls[..1], None, None, &[], None, ChannelKind::Tui)
+            .unwrap();
+        store.mark_turn_in_progress("cli-1217-tui", true).unwrap();
+        let tui_found = store.list_interrupted_sessions(24, 3).unwrap();
+        assert_eq!(tui_found.len(), 2);
+        assert!(tui_found.iter().any(|s| s.session_id == "cli-1217-tui"));
+        assert_eq!(store.last_user_channel("cli-1217-tui").unwrap(), Some(ChannelKind::Tui));
+        store.mark_turn_in_progress("cli-1217-tui", false).unwrap();
         store.set_kv("tg_progress:s1:123", "999").unwrap();
         assert_eq!(store.get_kv("tg_progress:s1:123").unwrap().as_deref(), Some("999"));
         store.delete_kv("tg_progress:s1:123").unwrap();

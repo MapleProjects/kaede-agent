@@ -19,11 +19,14 @@ pub fn extract(path: &Path, rel_path: &str, content: &str) -> (Vec<Symbol>, Vec<
         "Rust" => extract_rust(rel_path, content),
         "Go" => extract_go(rel_path, content),
         "Python" => extract_python(rel_path, content),
+        "Dart" => extract_dart(rel_path, content),
         "JavaScript" | "TypeScript" => extract_js(rel_path, content),
         "Java" | "Kotlin" | "C#" => extract_jvm(rel_path, content),
         "C" | "C++" => extract_c(rel_path, content),
         "Ruby" => extract_ruby(rel_path, content),
         "PHP" => extract_php(rel_path, content),
+        "Swift" => extract_swift(rel_path, content),
+        "Lua" => extract_lua(rel_path, content),
         "Shell" => extract_shell(rel_path, content),
         _ => Vec::new(),
     };
@@ -60,9 +63,13 @@ fn extract_relations(
         "Rust" => Some(r"^\s*use\s+([a-zA-Z0-9_:]+)"),
         "Python" => Some(r"^\s*(?:from\s+([a-zA-Z0-9_.]+)\s+import|import\s+([a-zA-Z0-9_.]+))"),
         "Go" => Some(r#"^\s*(?:import\s+)?"([a-zA-Z0-9_./-]+)"\s*$"#),
+        "Dart" => Some(r#"^\s*(?:import|export|part)\s+['"]([^'"]+)['"]"#),
         "JavaScript" | "TypeScript" => {
             Some(r#"^\s*import\s+.*?from\s+['"]([^'"]+)['"]"#)
         }
+        "Java" | "Kotlin" => Some(r"^\s*import\s+(?:static\s+)?([a-zA-Z0-9_.*]+)"),
+        "C#" => Some(r"^\s*using\s+(?:static\s+)?([a-zA-Z0-9_.]+)"),
+        "C" | "C++" => Some(r#"^\s*#include\s+[<"]([^>"]+)[>"]"#),
         _ => None,
     };
     if let Some(pattern) = import_re
@@ -654,6 +661,300 @@ fn extract_shell(rel_path: &str, content: &str) -> Vec<Symbol> {
     out
 }
 
+fn extract_dart(rel_path: &str, content: &str) -> Vec<Symbol> {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut out = Vec::new();
+    let type_re = Regex::new(
+        r"^\s*(?:(?:abstract|base|final|interface|sealed|mixin)\s+)*(class|mixin|enum|extension)\s+([A-Za-z_][A-Za-z0-9_]*)",
+    )
+    .unwrap();
+    let typedef_re = Regex::new(r"^\s*typedef\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap();
+    let getter_re = Regex::new(
+        r"^\s*(?:static\s+|external\s+|covariant\s+|late\s+|final\s+)*[\w<>?\[\], ]+\s+get\s+([A-Za-z_][A-Za-z0-9_]*)\b",
+    )
+    .unwrap();
+    let setter_re = Regex::new(
+        r"^\s*(?:static\s+|external\s+)*set\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(",
+    )
+    .unwrap();
+    let fn_re = Regex::new(
+        r"^\s*(?:(?:static|external|factory|const|covariant)\s+)*(?:[A-Za-z_][\w<>?,\s\[\].]*\s+)?([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?)\s*(?:<[^>]+>)?\s*\(",
+    )
+    .unwrap();
+
+    let mut class_end = 0usize;
+    let mut in_class: Option<String> = None;
+
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("//")
+            || trimmed.starts_with("import ")
+            || trimmed.starts_with("export ")
+            || trimmed.starts_with("part ")
+            || trimmed.starts_with('@')
+        {
+            continue;
+        }
+        let line_no = i + 1;
+        if in_class.is_some() && line_no > class_end {
+            in_class = None;
+        }
+
+        if let Some(caps) = type_re.captures(line) {
+            let kw = &caps[1];
+            let name = caps[2].to_string();
+            let label = match kw {
+                "enum" => "Enum",
+                "mixin" | "extension" => "Trait",
+                _ => "Class",
+            };
+            class_end = block_end(&lines, i);
+            in_class = Some(name.clone());
+            out.push(Symbol {
+                label: label.to_string(),
+                name: name.clone(),
+                qualified_name: format!("{rel_path}::{name}"),
+                file_path: rel_path.to_string(),
+                start_line: line_no,
+                end_line: class_end,
+                signature: trimmed.to_string(),
+            });
+            continue;
+        }
+
+        if let Some(caps) = typedef_re.captures(line) {
+            let name = caps[1].to_string();
+            out.push(Symbol {
+                label: "Type".to_string(),
+                name: name.clone(),
+                qualified_name: format!("{rel_path}::{name}"),
+                file_path: rel_path.to_string(),
+                start_line: line_no,
+                end_line: line_no,
+                signature: trimmed.to_string(),
+            });
+            continue;
+        }
+
+        if let Some(caps) = getter_re.captures(line) {
+            let name = caps[1].to_string();
+            let (label, qn) = match in_class {
+                Some(ref cls) => ("Method", format!("{rel_path}::{cls}::{name}")),
+                None => ("Function", format!("{rel_path}::{name}")),
+            };
+            let end = if trimmed.contains('{') {
+                block_end(&lines, i)
+            } else {
+                line_no
+            };
+            out.push(Symbol {
+                label: label.to_string(),
+                name,
+                qualified_name: qn,
+                file_path: rel_path.to_string(),
+                start_line: line_no,
+                end_line: end,
+                signature: trimmed.to_string(),
+            });
+            continue;
+        }
+
+        if let Some(caps) = setter_re.captures(line) {
+            let name = caps[1].to_string();
+            let (label, qn) = match in_class {
+                Some(ref cls) => ("Method", format!("{rel_path}::{cls}::{name}")),
+                None => ("Function", format!("{rel_path}::{name}")),
+            };
+            let end = block_end(&lines, i);
+            out.push(Symbol {
+                label: label.to_string(),
+                name,
+                qualified_name: qn,
+                file_path: rel_path.to_string(),
+                start_line: line_no,
+                end_line: end,
+                signature: trimmed.to_string(),
+            });
+            continue;
+        }
+
+        let indent = line.chars().take_while(|c| *c == ' ').count();
+        let is_decl_indent = if in_class.is_some() { indent <= 4 } else { indent == 0 };
+        if !is_decl_indent || trimmed.starts_with("return ") || trimmed.contains(" = ") {
+            continue;
+        }
+
+        if let Some(caps) = fn_re.captures(line) {
+            let name = caps[1].to_string();
+            let base_name = name.split('.').next().unwrap_or(&name);
+            if matches!(
+                base_name,
+                "if" | "for"
+                    | "while"
+                    | "switch"
+                    | "catch"
+                    | "return"
+                    | "await"
+                    | "throw"
+                    | "setState"
+                    | "assert"
+                    | "super"
+                    | "this"
+                    | "new"
+                    | "print"
+                    | "debugPrint"
+            ) {
+                continue;
+            }
+            let has_body = lines
+                .iter()
+                .skip(i)
+                .take(5)
+                .any(|l| l.contains('{') || l.contains("=>"));
+            if !has_body {
+                continue;
+            }
+            let (label, qn) = match in_class {
+                Some(ref cls) => ("Method", format!("{rel_path}::{cls}::{name}")),
+                None => ("Function", format!("{rel_path}::{name}")),
+            };
+            let has_arrow_only = !trimmed.contains('{')
+                && lines
+                    .iter()
+                    .skip(i)
+                    .take(4)
+                    .any(|l| l.contains("=>") && !l.contains('{'));
+            let end = if has_arrow_only {
+                lines
+                    .iter()
+                    .enumerate()
+                    .skip(i)
+                    .take(8)
+                    .find(|(_, l)| l.trim_end().ends_with(';'))
+                    .map(|(idx, _)| idx + 1)
+                    .unwrap_or(line_no)
+            } else {
+                block_end(&lines, i)
+            };
+            out.push(Symbol {
+                label: label.to_string(),
+                name,
+                qualified_name: qn,
+                file_path: rel_path.to_string(),
+                start_line: line_no,
+                end_line: end,
+                signature: trimmed.to_string(),
+            });
+        }
+    }
+    out
+}
+
+fn extract_swift(rel_path: &str, content: &str) -> Vec<Symbol> {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut out = Vec::new();
+    let type_re = Regex::new(
+        r"^\s*(?:public|private|internal|fileprivate|open|final|\s)*(class|struct|enum|protocol|actor)\s+([A-Za-z0-9_]+)",
+    )
+    .unwrap();
+    let fn_re = Regex::new(
+        r"^\s*(?:public|private|internal|fileprivate|open|override|static|class|mutating|\s)*func\s+([A-Za-z0-9_]+)",
+    )
+    .unwrap();
+    let mut scope_end = 0usize;
+    let mut in_scope: Option<String> = None;
+
+    for (i, line) in lines.iter().enumerate() {
+        let line_no = i + 1;
+        if in_scope.is_some() && line_no > scope_end {
+            in_scope = None;
+        }
+        if let Some(caps) = type_re.captures(line) {
+            let label = match &caps[1] {
+                "struct" => "Struct",
+                "enum" => "Enum",
+                "protocol" => "Trait",
+                _ => "Class",
+            };
+            let name = caps[2].to_string();
+            scope_end = block_end(&lines, i);
+            in_scope = Some(name.clone());
+            out.push(Symbol {
+                label: label.to_string(),
+                name: name.clone(),
+                qualified_name: format!("{rel_path}::{name}"),
+                file_path: rel_path.to_string(),
+                start_line: line_no,
+                end_line: scope_end,
+                signature: line.trim().to_string(),
+            });
+        } else if let Some(caps) = fn_re.captures(line) {
+            let name = caps[1].to_string();
+            let (label, qn) = match in_scope {
+                Some(ref cls) => ("Method", format!("{rel_path}::{cls}::{name}")),
+                None => ("Function", format!("{rel_path}::{name}")),
+            };
+            out.push(Symbol {
+                label: label.to_string(),
+                name,
+                qualified_name: qn,
+                file_path: rel_path.to_string(),
+                start_line: line_no,
+                end_line: block_end(&lines, i),
+                signature: line.trim().to_string(),
+            });
+        }
+    }
+    out
+}
+
+fn extract_lua(rel_path: &str, content: &str) -> Vec<Symbol> {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut out = Vec::new();
+    let fn_re = Regex::new(r"^\s*(?:local\s+)?function\s+([A-Za-z0-9_.:]+)\s*\(").unwrap();
+
+    for (i, line) in lines.iter().enumerate() {
+        if let Some(caps) = fn_re.captures(line) {
+            let name = caps[1].to_string();
+            let mut depth = 0i32;
+            let mut end_line = i + 1;
+            for (j, l) in lines.iter().enumerate().skip(i) {
+                let t = l.trim();
+                if t.starts_with("function ")
+                    || t.starts_with("local function ")
+                    || t.ends_with(" then")
+                    || t.ends_with(" do")
+                {
+                    depth += 1;
+                }
+                if t == "end" || t.starts_with("end ") {
+                    depth -= 1;
+                    if depth <= 0 {
+                        end_line = j + 1;
+                        break;
+                    }
+                }
+            }
+            let label = if name.contains(':') || name.contains('.') {
+                "Method"
+            } else {
+                "Function"
+            };
+            out.push(Symbol {
+                label: label.to_string(),
+                name: name.clone(),
+                qualified_name: format!("{rel_path}::{name}"),
+                file_path: rel_path.to_string(),
+                start_line: i + 1,
+                end_line,
+                signature: line.trim().to_string(),
+            });
+        }
+    }
+    out
+}
+
 use regex::Regex;
 
 #[cfg(test)]
@@ -797,6 +1098,61 @@ fn caller() {
             calls.iter().any(|r| r.source_qn.contains("caller") && r.target_qn.contains("helper")),
             "no detecto caller->helper: {calls:?}"
         );
+    }
+
+    #[test]
+    fn extracts_dart_classes_methods_getters_and_imports() {
+        let src = r#"
+import 'package:flutter/material.dart';
+import '../services/app_player.dart';
+
+class EpisodePageState {
+  bool _userPaused = false;
+
+  bool get isPaused => _userPaused;
+
+  void _togglePlayPause() {
+    _pauseInternal();
+  }
+
+  Future<void> _pauseInternal() async {
+    _userPaused = true;
+  }
+}
+
+void topLevelHelper() {}
+"#;
+        let (syms, rels) = extract(&PathBuf::from("episode_page.dart"), "lib/pages/episode_page.dart", src);
+        let n = names(&syms);
+        assert!(n.contains(&"EpisodePageState".to_string()), "{n:?}");
+        assert!(n.contains(&"isPaused".to_string()), "{n:?}");
+        assert!(n.contains(&"_togglePlayPause".to_string()), "{n:?}");
+        assert!(n.contains(&"_pauseInternal".to_string()), "{n:?}");
+        assert!(n.contains(&"topLevelHelper".to_string()), "{n:?}");
+
+        let toggle = syms.iter().find(|s| s.name == "_togglePlayPause").unwrap();
+        assert_eq!(toggle.label, "Method");
+        assert!(toggle.qualified_name.contains("EpisodePageState"));
+        assert!(rels.iter().any(|r| r.kind == "IMPORTS" && r.target_qn.contains("app_player.dart")));
+        assert!(rels.iter().any(|r| r.kind == "CALLS" && r.target_qn.contains("_pauseInternal")));
+    }
+
+    #[test]
+    fn extracts_swift_and_lua_symbols() {
+        let (s_syms, _) = extract(
+            &PathBuf::from("a.swift"),
+            "a.swift",
+            "public final class Player {\n  func play() {}\n}\n",
+        );
+        assert!(s_syms.iter().any(|s| s.name == "Player" && s.label == "Class"));
+        assert!(s_syms.iter().any(|s| s.name == "play" && s.label == "Method"));
+
+        let (l_syms, _) = extract(
+            &PathBuf::from("a.lua"),
+            "a.lua",
+            "local function setup(opts)\n  return opts\nend\n",
+        );
+        assert!(l_syms.iter().any(|s| s.name == "setup" && s.label == "Function"));
     }
 
     #[test]

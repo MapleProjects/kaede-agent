@@ -141,7 +141,7 @@ pub fn render_markdown(text: &str) -> Vec<Line<'static>> {
     lines
 }
 
-/// Render a unified diff string with green/red syntax highlighting matching Antigravity CLI.
+/// Render a unified diff string with green/red syntax highlighting.
 pub fn render_diff(diff: &str) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     for line in diff.lines().take(60) {
@@ -201,7 +201,7 @@ fn render_table(raw_rows: &[&str], out: &mut Vec<Line<'static>>) {
             continue;
         }
         for (idx, cell) in row.iter().enumerate() {
-            widths[idx] = widths[idx].max(cell.chars().count()).min(36);
+            widths[idx] = widths[idx].max(cell.chars().count()).min(44);
         }
     }
 
@@ -214,24 +214,82 @@ fn render_table(raw_rows: &[&str], out: &mut Vec<Line<'static>>) {
             )));
             continue;
         }
-        let mut cells = Vec::with_capacity(cols);
-        for (c_idx, w) in widths.iter().enumerate() {
-            let val = row.get(c_idx).map(String::as_str).unwrap_or("");
-            let clipped: String = val.chars().take(*w).collect();
-            let pad = w.saturating_sub(clipped.chars().count());
-            cells.push(format!("{clipped}{}", " ".repeat(pad)));
-        }
+        let wrapped_cols: Vec<Vec<String>> = widths
+            .iter()
+            .enumerate()
+            .map(|(c_idx, w)| {
+                let val = row.get(c_idx).map(String::as_str).unwrap_or("");
+                wrap_table_cell(val, *w)
+            })
+            .collect();
+        let row_lines = wrapped_cols.iter().map(Vec::len).max().unwrap_or(1);
         let style = if r_idx == 0 {
             Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(Color::White)
         };
-        out.push(Line::from(vec![
-            Span::styled("│ ", Style::default().fg(Color::DarkGray)),
-            Span::styled(cells.join(" │ "), style),
-            Span::styled(" │", Style::default().fg(Color::DarkGray)),
-        ]));
+        for line_idx in 0..row_lines {
+            let mut cells = Vec::with_capacity(cols);
+            for (c_idx, w) in widths.iter().enumerate() {
+                let seg = wrapped_cols[c_idx]
+                    .get(line_idx)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let pad = w.saturating_sub(seg.chars().count());
+                cells.push(format!("{seg}{}", " ".repeat(pad)));
+            }
+            out.push(Line::from(vec![
+                Span::styled("│ ", Style::default().fg(Color::DarkGray)),
+                Span::styled(cells.join(" │ "), style),
+                Span::styled(" │", Style::default().fg(Color::DarkGray)),
+            ]));
+        }
     }
+}
+
+fn wrap_table_cell(text: &str, width: usize) -> Vec<String> {
+    if width == 0 || text.chars().count() <= width {
+        return vec![text.to_string()];
+    }
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    let mut cur_len = 0usize;
+    for word in text.split_whitespace() {
+        let wlen = word.chars().count();
+        if cur_len > 0 && cur_len + 1 + wlen <= width {
+            cur.push(' ');
+            cur.push_str(word);
+            cur_len += 1 + wlen;
+        } else if cur_len == 0 && wlen <= width {
+            cur.push_str(word);
+            cur_len = wlen;
+        } else {
+            if !cur.is_empty() {
+                lines.push(std::mem::take(&mut cur));
+                cur_len = 0;
+            }
+            if wlen <= width {
+                cur.push_str(word);
+                cur_len = wlen;
+            } else {
+                let mut buf = String::new();
+                for ch in word.chars() {
+                    buf.push(ch);
+                    if buf.chars().count() == width {
+                        lines.push(std::mem::take(&mut buf));
+                    }
+                }
+                if !buf.is_empty() {
+                    cur = buf;
+                    cur_len = cur.chars().count();
+                }
+            }
+        }
+    }
+    if !cur.is_empty() || lines.is_empty() {
+        lines.push(cur);
+    }
+    lines
 }
 
 fn is_separator_row(row: &[String]) -> bool {
@@ -338,5 +396,13 @@ mod tests {
         assert!(lines.len() >= 7);
         let diff_lines = render_diff("--- a/x.rs\n+++ b/x.rs\n@@ -1,1 +1,1 @@\n-old\n+new");
         assert_eq!(diff_lines.len(), 5);
+
+        let long_table = "| Servicios | Detalle |\n| --- | --- |\n| `systemd` | `kaede-agentd`, `kaede-watchdog`, `kaede-automount` |\n";
+        let t_rendered: String = render_markdown(long_table)
+            .into_iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(t_rendered.contains("kaede-automount"), "{t_rendered}");
     }
 }

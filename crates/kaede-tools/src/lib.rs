@@ -6,14 +6,21 @@ pub mod codebase_engine;
 pub mod codebase_extract;
 pub mod codebase_index;
 pub mod codebase_tools;
+pub mod credential_tool;
+pub mod detach;
+pub mod fs_tools;
 pub mod json_query;
 pub mod mcp;
 pub mod native;
+pub mod proc_tools;
 pub mod registry;
 pub mod system_tools;
+pub mod web;
+pub mod workflow_tool;
 
 pub use codebase::{call_http as codebase_call_http, is_codebase_tool};
 pub use codebase_tools::{CodebaseTools, NATIVE_CODEBASE_TOOLS, is_native_codebase_tool};
+pub use detach::{Isolation, isolation, program_command, shell_command, terminate_tree};
 pub use system_tools::{SYSTEM_TOOLS, is_system_tool};
 pub use mcp::{McpManager, McpServerStatus};
 pub use native::{

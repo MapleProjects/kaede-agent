@@ -3,6 +3,7 @@
 pub mod config;
 pub mod paths;
 pub mod protocol;
+pub mod steps;
 pub mod store;
 
 pub use config::AgentConfig;
