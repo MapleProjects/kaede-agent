@@ -1598,11 +1598,15 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "chrono",
+ "futures",
  "ignore",
+ "image",
  "kaede-core",
  "kaede-llm",
  "kaede-memory",
+ "libc",
  "regex",
  "reqwest",
  "rusqlite",
@@ -1610,6 +1614,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tokio",
+ "tokio-tungstenite 0.26.2",
  "tracing",
  "uuid",
 ]

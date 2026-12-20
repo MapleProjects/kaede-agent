@@ -1246,10 +1246,18 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                         )
                                         .await;
                                         for item in &media {
-                                            let _ = send_media_file(
+                                            if let Err(err) = send_media_file(
                                                 &out_http, &out_base, d.chat_id, item,
                                             )
-                                            .await;
+                                            .await
+                                            {
+                                                tracing::error!(
+                                                    chat_id = d.chat_id,
+                                                    path = %item.path,
+                                                    error = %err,
+                                                    "Telegram media delivery failed"
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -1268,10 +1276,18 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                         )
                                         .await;
                                         for item in &media {
-                                            let _ = send_media_file(
+                                            if let Err(err) = send_media_file(
                                                 &out_http, &out_base, chat_id, item,
                                             )
-                                            .await;
+                                            .await
+                                            {
+                                                tracing::error!(
+                                                    chat_id,
+                                                    path = %item.path,
+                                                    error = %err,
+                                                    "Telegram media delivery failed"
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -3787,38 +3803,189 @@ async fn send_chat_action(http: &Client, base: &str, chat_id: i64, action: &str)
     Ok(())
 }
 
+/// Guess a MIME type from the file extension so Telegram can classify the upload.
+fn media_mime_for(path: &Path) -> Option<&'static str> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "ogg" | "opus" => "audio/ogg",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "m4a" => "audio/mp4",
+        "pdf" => "application/pdf",
+        "txt" | "log" | "md" => "text/plain",
+        "json" => "application/json",
+        "zip" => "application/zip",
+        _ => return None,
+    })
+}
+
+/// Telegram caps captions at 1024 characters; a longer one fails the whole upload.
+fn clip_caption(caption: &str) -> String {
+    const MAX_CAPTION_CHARS: usize = 1024;
+    if caption.chars().count() <= MAX_CAPTION_CHARS {
+        return caption.to_string();
+    }
+    let mut out: String = caption.chars().take(MAX_CAPTION_CHARS - 1).collect();
+    out.push('…');
+    out
+}
+
+/// POST one multipart media upload and surface Bot API rejections.
+///
+/// The previous implementation discarded the response body, so every 400/403
+/// (oversized photo, wrong MIME, bad caption) looked like a successful delivery
+/// and the file silently never reached the user.
+#[allow(clippy::too_many_arguments)]
+async fn post_media(
+    http: &Client,
+    base: &str,
+    chat_id: i64,
+    endpoint: &str,
+    field: &str,
+    path: &Path,
+    fname: &str,
+    mime: Option<&'static str>,
+    caption: Option<&str>,
+) -> anyhow::Result<i64> {
+    tg_cooldown_guard(chat_id)?;
+    let bytes = tokio::fs::read(path).await?;
+    let mut part = multipart::Part::bytes(bytes).file_name(fname.to_string());
+    if let Some(m) = mime {
+        part = part.mime_str(m)?;
+    }
+    let mut form = multipart::Form::new()
+        .text("chat_id", chat_id.to_string())
+        .part(field.to_string(), part);
+    if let Some(cap) = caption {
+        form = form.text("caption", cap.to_string());
+    }
+    let resp = http
+        .post(format!("{base}/{endpoint}"))
+        .multipart(form)
+        .send()
+        .await?;
+    let status = resp.status();
+    let val: Value = resp.json().await.unwrap_or(Value::Null);
+    if !status.is_success() || val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        if status.as_u16() == 429 {
+            record_tg_rate_limit(chat_id, &val);
+        }
+        anyhow::bail!("Telegram {endpoint} failed ({status}): {val}");
+    }
+    Ok(val
+        .pointer("/result/message_id")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0))
+}
+
 async fn send_media_file(
     http: &Client,
     base: &str,
     chat_id: i64,
     media: &MediaDelivery,
 ) -> anyhow::Result<()> {
-    tg_cooldown_guard(chat_id)?;
     let path = Path::new(&media.path);
-    let bytes = tokio::fs::read(path).await?;
+    if !path.is_file() {
+        anyhow::bail!("media file is missing or not a regular file: {}", path.display());
+    }
     let fname = path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("attachment")
         .to_string();
+    let mime = media_mime_for(path);
+    let caption = media.caption.as_deref().map(clip_caption);
     let (endpoint, field) = match media.kind.as_str() {
         "photo" => ("sendPhoto", "photo"),
         "audio" => ("sendAudio", "audio"),
         _ => ("sendDocument", "document"),
     };
-    let part = multipart::Part::bytes(bytes).file_name(fname);
-    let mut form = multipart::Form::new()
-        .text("chat_id", chat_id.to_string())
-        .part(field, part);
-    if let Some(ref cap) = media.caption {
-        form = form.text("caption", cap.clone());
+    match post_media(
+        http,
+        base,
+        chat_id,
+        endpoint,
+        field,
+        path,
+        &fname,
+        mime,
+        caption.as_deref(),
+    )
+    .await
+    {
+        Ok(mid) => {
+            tracing::info!(
+                chat_id,
+                message_id = mid,
+                kind = %media.kind,
+                path = %media.path,
+                "Telegram media delivered"
+            );
+            Ok(())
+        }
+        Err(err) => {
+            // sendPhoto/sendAudio reject oversized or mislabeled files; the same
+            // bytes almost always go through as a plain document.
+            if endpoint != "sendDocument" {
+                tracing::warn!(
+                    chat_id,
+                    kind = %media.kind,
+                    error = %err,
+                    "Telegram media rejected; retrying as document"
+                );
+                match post_media(
+                    http,
+                    base,
+                    chat_id,
+                    "sendDocument",
+                    "document",
+                    path,
+                    &fname,
+                    mime,
+                    caption.as_deref(),
+                )
+                .await
+                {
+                    Ok(mid) => {
+                        tracing::info!(
+                            chat_id,
+                            message_id = mid,
+                            path = %media.path,
+                            "Telegram media delivered as document fallback"
+                        );
+                        return Ok(());
+                    }
+                    Err(fallback_err) => {
+                        tracing::error!(
+                            chat_id,
+                            path = %media.path,
+                            error = %fallback_err,
+                            "Telegram media delivery failed (document fallback)"
+                        );
+                        return Err(fallback_err);
+                    }
+                }
+            }
+            tracing::error!(
+                chat_id,
+                path = %media.path,
+                error = %err,
+                "Telegram media delivery failed"
+            );
+            Err(err)
+        }
     }
-    let _ = http
-        .post(format!("{base}/{endpoint}"))
-        .multipart(form)
-        .send()
-        .await?;
-    Ok(())
 }
 
 /// Download a Telegram file into `blobs_dir`, keeping the original extension when known.
@@ -4475,6 +4642,57 @@ mod tests {
         assert_eq!(entries[2].1, "chunk-3");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// End-to-end check against the real Bot API. Ignored by default; run with
+    /// `KAEDE_TG_LIVE_TEST=1 cargo test --release -p kaede-agentd live_media -- --ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn live_media_delivery_reaches_telegram() {
+        let envf = std::env::var("HOME").unwrap() + "/.config/kaede-agent/.env";
+        let raw = std::fs::read_to_string(&envf).expect("read .env");
+        let token = raw
+            .lines()
+            .find_map(|l| l.strip_prefix("TELEGRAM_BOT_TOKEN="))
+            .map(|v| v.trim().trim_matches('"').trim_matches('\'').to_string())
+            .filter(|v| !v.is_empty())
+            .expect("TELEGRAM_BOT_TOKEN in .env");
+        let chat_id: i64 = std::env::var("KAEDE_TG_LIVE_CHAT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1_491_147_811);
+        let path = std::env::var("KAEDE_TG_LIVE_FILE")
+            .unwrap_or_else(|_| "/tmp/kaede_verify.png".to_string());
+        let http = Client::new();
+        let base = format!("https://api.telegram.org/bot{token}");
+        let media = MediaDelivery {
+            path,
+            kind: "photo".to_string(),
+            caption: Some("live test".to_string()),
+        };
+        send_media_file(&http, &base, chat_id, &media)
+            .await
+            .expect("media delivery must succeed");
+    }
+
+    #[test]
+    fn media_mime_is_guessed_from_extension() {
+        assert_eq!(media_mime_for(Path::new("/tmp/shot.PNG")), Some("image/png"));
+        assert_eq!(media_mime_for(Path::new("/tmp/a.jpeg")), Some("image/jpeg"));
+        assert_eq!(media_mime_for(Path::new("/tmp/a.mp3")), Some("audio/mpeg"));
+        assert_eq!(media_mime_for(Path::new("/tmp/a.pdf")), Some("application/pdf"));
+        assert_eq!(media_mime_for(Path::new("/tmp/a.unknownext")), None);
+        assert_eq!(media_mime_for(Path::new("/tmp/noext")), None);
+    }
+
+    #[test]
+    fn media_caption_is_clipped_to_telegram_limit() {
+        let short = "hola";
+        assert_eq!(clip_caption(short), "hola");
+        let long = "x".repeat(2000);
+        let clipped = clip_caption(&long);
+        assert_eq!(clipped.chars().count(), 1024);
+        assert!(clipped.ends_with('…'));
     }
 
     #[test]

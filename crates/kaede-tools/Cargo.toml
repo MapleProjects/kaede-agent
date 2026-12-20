@@ -7,11 +7,15 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+base64.workspace = true
 chrono.workspace = true
+futures.workspace = true
 ignore.workspace = true
+image.workspace = true
 kaede-core = { path = "../kaede-core" }
 kaede-llm = { path = "../kaede-llm" }
 kaede-memory = { path = "../kaede-memory" }
+libc = "0.2"
 regex.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
@@ -19,5 +23,6 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
 tracing.workspace = true
 uuid.workspace = true

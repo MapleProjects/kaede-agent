@@ -58,7 +58,7 @@ async fn health_handler(State(app): State<Arc<DaemonApp>>) -> impl IntoResponse 
     Json(json!({
         "ok": true,
         "memory_backend": app.memory.backend_name(),
-        "model": app.cfg.provider.model,
+        "model": app.active_model(),
         "sessions": sessions,
         "active_runs": runs
     }))
@@ -240,7 +240,7 @@ async fn handle_client_frame(
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| ".".to_string())
                 });
-            let model_resolved = model.unwrap_or_else(|| app.cfg.provider.model.clone());
+            let model_resolved = model.unwrap_or_else(|| app.active_model());
             match app.store.create_fresh_session(
                 prefix,
                 title.as_deref(),
@@ -424,7 +424,7 @@ async fn handle_client_frame(
                 active_runs,
                 sessions_count,
                 memory_backend: app.memory.backend_name().to_string(),
-                model: app.cfg.provider.model.clone(),
+                model: app.active_model(),
             });
         }
     }

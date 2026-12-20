@@ -142,77 +142,89 @@ impl LlmClient {
         cancel: Option<&CancelSignal>,
     ) -> anyhow::Result<StreamOutcome> {
         let mut last_err = None;
-        let max_attempts = 6u32;
-        for (ep_idx, ep) in self.endpoints.iter().enumerate() {
-            let model = if ep_idx == 0 && !req.model.trim().is_empty() {
-                req.model.as_str()
-            } else {
-                ep.default_model.as_str()
-            };
+        let has_fallbacks = self.endpoints.len() > 1;
+        let attempts_per_ep = if has_fallbacks { 2u32 } else { u32::MAX };
+        let mut global_attempt = 0u32;
 
-            for attempt in 0..max_attempts {
-                if cancel.is_some_and(CancelSignal::is_cancelled) {
-                    return Ok(StreamOutcome::Cancelled(CompletionResult::default()));
-                }
-                match self
-                    .stream_once(ep, model, req, observer.as_ref(), cancel)
-                    .await
-                {
-                    Ok(outcome) => return Ok(outcome),
-                    Err(err) => {
-                        if cancel.is_some_and(CancelSignal::is_cancelled) {
-                            return Ok(StreamOutcome::Cancelled(CompletionResult::default()));
-                        }
-                        let transient = is_transient_llm_error(&err);
-                        tracing::warn!(
-                            provider = %ep.name,
-                            attempt = attempt + 1,
-                            max_attempts,
-                            transient,
-                            error = %err,
-                            "LLM request attempt failed"
-                        );
-                        last_err = Some(err);
-                        if !transient || attempt + 1 >= max_attempts {
-                            break;
-                        }
-                        let backoff_secs = parse_retry_after_secs(last_err.as_ref().unwrap())
-                            .unwrap_or(match attempt {
-                                0 => 2,
-                                1 => 5,
-                                2 => 10,
-                                3 => 18,
-                                _ => 25,
-                            })
-                            .clamp(2, 60);
-                        if let Some(ref tx) = observer {
-                            let reason: String = last_err
-                                .as_ref()
-                                .map(|e| e.to_string())
-                                .unwrap_or_default()
-                                .chars()
-                                .take(90)
-                                .collect();
-                            let _ = tx.send(StreamObserver::Retry {
-                                attempt: attempt + 2,
-                                max_attempts,
-                                wait_secs: backoff_secs,
-                                reason,
-                            });
-                        }
-                        if let Some(sig) = cancel {
-                            tokio::select! {
-                                biased;
-                                _ = sig.cancelled() => {
-                                    return Ok(StreamOutcome::Cancelled(CompletionResult::default()));
-                                }
-                                _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+        // Reintento infinito ante caídas de red, DNS o errores transitorios del proveedor:
+        // solo se detiene cuando hay respuesta, se cancela (`CancelSignal` / `/abort`),
+        // o todos los proveedores devuelven un error permanente (400/401/403/413...).
+        loop {
+            let mut any_transient = false;
+            for (ep_idx, ep) in self.endpoints.iter().enumerate() {
+                let model = if ep_idx == 0 && !req.model.trim().is_empty() {
+                    req.model.as_str()
+                } else {
+                    ep.default_model.as_str()
+                };
+
+                let mut ep_attempt = 0u32;
+                while ep_attempt < attempts_per_ep {
+                    if cancel.is_some_and(CancelSignal::is_cancelled) {
+                        return Ok(StreamOutcome::Cancelled(CompletionResult::default()));
+                    }
+                    match self
+                        .stream_once(ep, model, req, observer.as_ref(), cancel)
+                        .await
+                    {
+                        Ok(outcome) => return Ok(outcome),
+                        Err(err) => {
+                            if cancel.is_some_and(CancelSignal::is_cancelled) {
+                                return Ok(StreamOutcome::Cancelled(CompletionResult::default()));
                             }
-                        } else {
-                            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                            let transient = is_transient_llm_error(&err);
+                            global_attempt = global_attempt.saturating_add(1);
+                            tracing::warn!(
+                                provider = %ep.name,
+                                attempt = global_attempt,
+                                transient,
+                                error = %err,
+                                "LLM request attempt failed"
+                            );
+                            let retry_after = parse_retry_after_secs(&err);
+                            let reason: String = err.to_string().chars().take(90).collect();
+                            last_err = Some(err);
+                            if !transient {
+                                break;
+                            }
+                            any_transient = true;
+                            ep_attempt = ep_attempt.saturating_add(1);
+
+                            let backoff_secs = retry_after
+                                .unwrap_or(match global_attempt.saturating_sub(1) {
+                                    0 => 2,
+                                    1 => 5,
+                                    2 => 10,
+                                    3 => 18,
+                                    4 => 25,
+                                    _ => 30,
+                                })
+                                .clamp(2, 120);
+                            if let Some(ref tx) = observer {
+                                let _ = tx.send(StreamObserver::Retry {
+                                    attempt: global_attempt.saturating_add(1),
+                                    max_attempts: 0,
+                                    wait_secs: backoff_secs,
+                                    reason,
+                                });
+                            }
+                            if let Some(sig) = cancel {
+                                tokio::select! {
+                                    biased;
+                                    _ = sig.cancelled() => {
+                                        return Ok(StreamOutcome::Cancelled(CompletionResult::default()));
+                                    }
+                                    _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                                }
+                            } else {
+                                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                            }
                         }
                     }
                 }
+            }
+            if !any_transient {
+                break;
             }
         }
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("all LLM providers failed")))
@@ -360,6 +372,11 @@ fn is_transient_llm_error(err: &anyhow::Error) -> bool {
         || s.contains("502")
         || s.contains("504")
         || s.contains("500")
+        || s.contains("520")
+        || s.contains("521")
+        || s.contains("522")
+        || s.contains("523")
+        || s.contains("524")
         || s.contains("429")
         || s.contains("425")
         || s.contains("408")
@@ -372,9 +389,24 @@ fn is_transient_llm_error(err: &anyhow::Error) -> bool {
         || s.contains("timed out")
         || s.contains("timeout")
         || s.contains("connection reset")
+        || s.contains("reset by peer")
         || s.contains("connection closed")
+        || s.contains("connection refused")
         || s.contains("broken pipe")
         || s.contains("unexpected eof")
+        || s.contains("stream ended")
+        || s.contains("incomplete message")
+        || s.contains("dns error")
+        || s.contains("failed to lookup address")
+        || s.contains("network is unreachable")
+        || s.contains("no route to host")
+        || s.contains("error sending request")
+        || s.contains("os error 101")
+        || s.contains("os error 104")
+        || s.contains("os error 110")
+        || s.contains("os error 111")
+        || s.contains("os error 32")
+        || s.contains("tls")
         || s.contains("llm http send failed")
         || s.contains("stream chunk error")
 }
@@ -629,6 +661,18 @@ mod tests {
 
         let e400 = anyhow::anyhow!("provider x returned 400 Bad Request: invalid_request_error");
         assert!(!is_transient_llm_error(&e400));
+
+        let e401 = anyhow::anyhow!("provider x returned 401 Unauthorized: invalid_api_key");
+        assert!(!is_transient_llm_error(&e401));
+
+        let e413 = anyhow::anyhow!("provider x returned 413 Payload Too Large");
+        assert!(!is_transient_llm_error(&e413));
+
+        let edns = anyhow::anyhow!("LLM HTTP send failed: error sending request (dns error: failed to lookup address information)");
+        assert!(is_transient_llm_error(&edns));
+
+        let eoffline = anyhow::anyhow!("Network is unreachable (os error 101)");
+        assert!(is_transient_llm_error(&eoffline));
     }
 
     #[tokio::test]

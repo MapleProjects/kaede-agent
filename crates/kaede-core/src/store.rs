@@ -721,6 +721,17 @@ impl StateStore {
         Ok(())
     }
 
+    /// Set the model on every session (global model switch).
+    pub fn update_all_sessions_model(&self, model: &str) -> anyhow::Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE sessions SET model = ?1, updated_at = ?2",
+            params![model, now],
+        )?;
+        Ok(())
+    }
+
     pub fn update_session_route(&self, session_id: &str, route: &RouteTarget) -> anyhow::Result<()> {
         let now = Utc::now().to_rfc3339();
         let raw = serde_json::to_string(route)?;

@@ -18,22 +18,28 @@
 
 use crate::protocol::{StepItem, StepStatus};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-/// Absolute ceiling per sibling list level (root or direct subtasks of one node).
-pub const HARD_MAX_STEPS: usize = 200;
-/// Default ceiling per sibling list level when config does not override it.
-pub const DEFAULT_MAX_STEPS: usize = 60;
-/// Absolute ceiling for total nodes across the entire hierarchical task tree.
-pub const HARD_MAX_TOTAL_STEPS: usize = 500;
-/// Default ceiling for total nodes across the entire tree (e.g. 12 main tasks + 80+ subtasks).
-pub const DEFAULT_MAX_TOTAL_STEPS: usize = 250;
-/// Maximum allowed nesting depth (0 = root, up to 5 = nested sub-subtasks).
-pub const MAX_TREE_DEPTH: usize = 6;
+/// Absolute ceiling per sibling list level (`usize::MAX` = no artificial cap).
+pub const HARD_MAX_STEPS: usize = usize::MAX;
+/// Default ceiling per sibling list level (`0` = unlimited).
+pub const DEFAULT_MAX_STEPS: usize = 0;
+/// Absolute ceiling for total nodes across the tree (`usize::MAX` = no artificial cap).
+pub const HARD_MAX_TOTAL_STEPS: usize = usize::MAX;
+/// Default ceiling for total nodes across the entire tree (`0` = unlimited).
+pub const DEFAULT_MAX_TOTAL_STEPS: usize = 0;
+/// Maximum allowed nesting depth to prevent stack overflow on pathological JSON.
+pub const MAX_TREE_DEPTH: usize = 64;
 /// Default minimum plan size suggested to the model for non-trivial work.
 pub const DEFAULT_MIN_PLAN_STEPS: usize = 8;
 /// Longest accepted step title, in characters.
 pub const MAX_TITLE_CHARS: usize = 140;
+/// Longest accepted verification note, in characters.
+pub const MAX_NOTE_CHARS: usize = 280;
+/// Minimum trimmed character count for a leaf closure verification `note`.
+pub const MIN_EVIDENCE_NOTE_CHARS: usize = 12;
+/// Minimum trimmed character count when marking a leaf `skipped` in strict mode.
+pub const MIN_SKIP_NOTE_CHARS: usize = 8;
 /// Longest accepted explicit step id, in characters.
 pub const MAX_ID_CHARS: usize = 32;
 
@@ -61,6 +67,7 @@ const SHELL_BINARIES: &[&str] = &[
 
 /// Native tool names: a step titled after a tool is a mechanism, not a task.
 const TOOL_NAMES: &[&str] = &[
+    "act",
     "ask_question",
     "bash",
     "cancel_schedule",
@@ -95,6 +102,7 @@ const TOOL_NAMES: &[&str] = &[
     "rename_session",
     "schedule",
     "search_graph",
+    "see",
     "send_media",
     "send_message",
     "service_ctl",
@@ -102,8 +110,13 @@ const TOOL_NAMES: &[&str] = &[
     "tool_call_mcp",
     "tool_search",
     "trace_path",
+    "ui_key",
+    "ui_mouse",
+    "ui_screen",
+    "ui_window",
     "update_steps",
     "view_image",
+    "web",
     "web_fetch",
     "web_search",
     "workflow",
@@ -113,14 +126,16 @@ const TOOL_NAMES: &[&str] = &[
 /// How the checklist is validated and completed.
 #[derive(Debug, Clone, Copy)]
 pub struct StepPolicy {
-    /// Maximum number of sibling steps accepted at any single level (clamped to [`HARD_MAX_STEPS`]).
+    /// Maximum number of sibling steps accepted at any single level (`0` = unlimited).
     pub max_steps: usize,
-    /// Maximum number of total nodes across the entire tree (clamped to [`HARD_MAX_TOTAL_STEPS`]).
+    /// Maximum number of total nodes across the entire tree (`0` = unlimited).
     pub max_total_steps: usize,
     /// Append (or move to the end of root) the mandatory memory-evaluation step.
     pub auto_memory_step: bool,
     /// Reject titles that look like shell commands, flags, or tool names.
     pub reject_command_steps: bool,
+    /// Enforce one active leaf at a time, no bulk `done`, sequential ordering, and evidence `note`.
+    pub strict_sequential: bool,
 }
 
 impl Default for StepPolicy {
@@ -130,25 +145,27 @@ impl Default for StepPolicy {
             max_total_steps: DEFAULT_MAX_TOTAL_STEPS,
             auto_memory_step: true,
             reject_command_steps: true,
+            strict_sequential: true,
         }
     }
 }
 
 impl StepPolicy {
-    /// Per-level ceiling actually applied, always inside `1..=HARD_MAX_STEPS`.
+    /// Per-level ceiling actually applied (`0` maps to `usize::MAX`).
     pub fn effective_max(&self) -> usize {
-        self.max_steps.clamp(1, HARD_MAX_STEPS)
+        if self.max_steps == 0 {
+            HARD_MAX_STEPS
+        } else {
+            self.max_steps
+        }
     }
 
-    /// Total-tree ceiling actually applied across all tasks and subtasks.
+    /// Total-tree ceiling actually applied across all tasks and subtasks (`0` maps to `usize::MAX`).
     pub fn effective_total_max(&self) -> usize {
-        let level_max = self.effective_max();
         if self.max_total_steps == 0 {
-            level_max
-                .saturating_mul(4)
-                .clamp(DEFAULT_MAX_TOTAL_STEPS, HARD_MAX_TOTAL_STEPS)
+            HARD_MAX_TOTAL_STEPS
         } else {
-            self.max_total_steps.clamp(level_max, HARD_MAX_TOTAL_STEPS)
+            self.max_total_steps
         }
     }
 }
@@ -159,6 +176,7 @@ pub struct NodePatch {
     pub target: String,
     pub title: Option<String>,
     pub status: Option<StepStatus>,
+    pub note: Option<String>,
     pub subtasks: Option<Vec<StepItem>>,
     pub add_subtasks: Vec<StepItem>,
     pub prepend_subtasks: bool,
@@ -273,13 +291,62 @@ pub struct NormalizedSteps {
 }
 
 impl NormalizedSteps {
+    /// Format the active single-leaf focus card so the model stays locked on one step at a time.
+    pub fn format_focus_card(&self) -> String {
+        if !self.resumable_parents.is_empty() {
+            let (pid, ptitle) = &self.resumable_parents[0];
+            return format!(
+                "[ACTIVE STEP FOCUS]\n\
+                 All subtasks inside [{pid}] '{ptitle}' are finished. Verify the parent outcome and close [{pid}] with `status=\"done\"` (or add more subtasks) before advancing.\n\
+                 Full plan remains visible above so user clarifications can edit steps (`action=\"update\"`), prepend urgent detours (`action=\"add_subtasks\", prepend=true`), or add tasks (`action=\"add_tasks\"`)."
+            );
+        }
+        let Some(active) = active_node_info(&self.steps) else {
+            return String::new();
+        };
+        if is_memory_step(&active.title) {
+            return format!(
+                "[ACTIVE STEP FOCUS]\n\
+                 All non-memory tasks are finished. Now close final step [{}] '{}'.",
+                active.id, active.title
+            );
+        }
+        let ctx = active
+            .parent_title
+            .as_deref()
+            .map(|p| format!(" (inside '{p}')"))
+            .unwrap_or_default();
+        format!(
+            "[ACTIVE STEP FOCUS]\n\
+             Now working strictly on: [{}] '{}'{ctx}.\n\
+             Do NOT close multiple leaves at once or skip ahead. Execute/verify this leaf thoroughly, then mark it `done` with a concrete `note` (>= {MIN_EVIDENCE_NOTE_CHARS} chars) to unlock the next step.\n\
+             Full plan remains visible above so user clarifications can edit steps (`action=\"update\"`), prepend urgent detours (`action=\"add_subtasks\", prepend=true`), or add tasks (`action=\"add_tasks\"`).",
+            active.id, active.title
+        )
+    }
+
     /// Extra guidance appended to the tool result so the model self-corrects or resumes parents.
     pub fn notes(&self, min_plan_steps: usize) -> String {
         let mut out = String::new();
+        let focus = self.format_focus_card();
+        if !focus.is_empty() {
+            out.push('\n');
+            out.push_str(&focus);
+        }
         if self.dropped > 0 {
+            let lvl = if self.max_steps == usize::MAX {
+                "unlimited".to_string()
+            } else {
+                self.max_steps.to_string()
+            };
+            let total = if self.max_total_steps == usize::MAX {
+                "unlimited".to_string()
+            } else {
+                self.max_total_steps.to_string()
+            };
             out.push_str(&format!(
-                "\n[checklist] {} step(s) dropped: per-level ceiling is {} and total tree ceiling is {}. Merge micro-actions instead of exceeding tree capacity.",
-                self.dropped, self.max_steps, self.max_total_steps
+                "\n[checklist] {} step(s) dropped: per-level ceiling is {lvl} and total tree ceiling is {total}. Merge micro-actions instead of exceeding tree capacity.",
+                self.dropped
             ));
         }
         if self.memory_step_added {
@@ -495,6 +562,81 @@ fn parse_status_str(raw: &str) -> Result<StepStatus, String> {
     }
 }
 
+/// Normalize an optional verification/evidence note attached to a step.
+pub fn sanitize_note(raw: &str) -> Option<String> {
+    let mut t = raw.trim().to_string();
+    for quote in ['`', '"', '\''] {
+        if t.len() >= 2 && t.starts_with(quote) && t.ends_with(quote) {
+            t = t[1..t.len() - 1].trim().to_string();
+        }
+    }
+    let collapsed = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let count = collapsed.chars().count();
+    if count > MAX_NOTE_CHARS {
+        let mut out: String = collapsed.chars().take(MAX_NOTE_CHARS).collect();
+        out.push('…');
+        Some(out)
+    } else {
+        Some(collapsed)
+    }
+}
+
+/// True when a verification `note` contains concrete evidence instead of vague filler.
+pub fn is_valid_evidence_note(note: Option<&str>) -> bool {
+    let Some(clean) = note.and_then(sanitize_note) else {
+        return false;
+    };
+    if clean.chars().count() < MIN_EVIDENCE_NOTE_CHARS {
+        return false;
+    }
+    let normalized = clean
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    const VAGUE_WORDS: &[&str] = &[
+        "ok",
+        "listo",
+        "done",
+        "hecho",
+        "completado",
+        "completed",
+        "terminado",
+        "finished",
+        "si",
+        "yes",
+        "ya",
+        "verificado",
+        "checked",
+        "passed",
+        "todo",
+        "bien",
+        "sin",
+        "problemas",
+        "error",
+        "errores",
+        "nada",
+        "y",
+        "and",
+    ];
+    let words: Vec<&str> = normalized.split_whitespace().collect();
+    if words.len() < 2 {
+        return false;
+    }
+    words.iter().any(|w| !VAGUE_WORDS.contains(w))
+}
+
+fn is_valid_skip_note(note: Option<&str>) -> bool {
+    note.and_then(sanitize_note)
+        .is_some_and(|n| n.chars().count() >= MIN_SKIP_NOTE_CHARS)
+}
+
 fn parse_step_item_json(item: &Value, depth: usize) -> Result<StepItem, String> {
     if depth >= MAX_TREE_DEPTH {
         return Err(format!(
@@ -514,18 +656,18 @@ fn parse_step_item_json(item: &Value, depth: usize) -> Result<StepItem, String> 
         None => StepStatus::Pending,
     };
     let id = obj.get("id").and_then(|v| v.as_str()).and_then(sanitize_id);
+    let note = obj
+        .get("note")
+        .or_else(|| obj.get("evidence"))
+        .or_else(|| obj.get("verification"))
+        .and_then(|v| v.as_str())
+        .and_then(sanitize_note);
     let raw_subs = obj
         .get("subtasks")
         .or_else(|| obj.get("children"))
         .and_then(|v| v.as_array());
     let mut subtasks = Vec::new();
     if let Some(arr) = raw_subs {
-        if arr.len() > HARD_MAX_STEPS {
-            return Err(format!(
-                "maximum {HARD_MAX_STEPS} subtasks allowed at one level, got {}",
-                arr.len()
-            ));
-        }
         subtasks.reserve(arr.len());
         for sub in arr {
             subtasks.push(parse_step_item_json(sub, depth + 1)?);
@@ -535,17 +677,12 @@ fn parse_step_item_json(item: &Value, depth: usize) -> Result<StepItem, String> 
         id,
         title,
         status,
+        note,
         subtasks,
     })
 }
 
 fn parse_step_array_json(arr: &[Value], depth: usize) -> Result<Vec<StepItem>, String> {
-    if arr.len() > HARD_MAX_STEPS {
-        return Err(format!(
-            "maximum {HARD_MAX_STEPS} steps allowed at one level, got {}",
-            arr.len()
-        ));
-    }
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
         out.push(parse_step_item_json(item, depth)?);
@@ -672,6 +809,12 @@ impl StepCommand {
                         Some(s) => Some(parse_status_str(s)?),
                         None => None,
                     };
+                    let note = obj
+                        .get("note")
+                        .or_else(|| obj.get("evidence"))
+                        .or_else(|| obj.get("verification"))
+                        .and_then(|v| v.as_str())
+                        .and_then(sanitize_note);
                     let subtasks = match obj.get("subtasks").and_then(|v| v.as_array()) {
                         Some(arr) => Some(parse_step_array_json(arr, 1)?),
                         None => None,
@@ -688,6 +831,7 @@ impl StepCommand {
                         target,
                         title,
                         status,
+                        note,
                         subtasks,
                         add_subtasks,
                         prepend_subtasks,
@@ -798,6 +942,7 @@ fn normalize_branch(
             &label_num,
         )?;
         let id = item.id.as_deref().and_then(sanitize_id);
+        let note = item.note.as_deref().and_then(sanitize_note);
 
         if policy.auto_memory_step && is_memory_step(&title) && norm_subs.is_empty() {
             if depth == 0 || memory_step.is_none() {
@@ -805,6 +950,7 @@ fn normalize_branch(
                     id,
                     title,
                     status: item.status,
+                    note,
                     subtasks: Vec::new(),
                 });
             }
@@ -821,6 +967,7 @@ fn normalize_branch(
             id,
             title,
             status: item.status,
+            note,
             subtasks: norm_subs,
         });
     }
@@ -1027,6 +1174,7 @@ pub fn normalize_steps(
                     id: Some("mem".to_string()),
                     title: MEMORY_STEP_TITLE.to_string(),
                     status: StepStatus::Pending,
+                    note: None,
                     subtasks: Vec::new(),
                 }
             }
@@ -1355,8 +1503,288 @@ fn remove_target_recursive(steps: &mut Vec<StepItem>, target: &str) -> bool {
     false
 }
 
+#[derive(Debug, Clone)]
+struct LeafSnapshot {
+    id: String,
+    title: String,
+    status: StepStatus,
+    note: Option<String>,
+}
+
+fn collect_ordered_non_memory_leaves(steps: &[StepItem]) -> Vec<LeafSnapshot> {
+    fn walk(items: &[StepItem], out: &mut Vec<LeafSnapshot>) {
+        for item in items {
+            if is_memory_step(&item.title) {
+                continue;
+            }
+            if item.subtasks.is_empty() {
+                out.push(LeafSnapshot {
+                    id: item.id.clone().unwrap_or_default(),
+                    title: item.title.clone(),
+                    status: item.status,
+                    note: item.note.clone(),
+                });
+            } else {
+                walk(&item.subtasks, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(steps, &mut out);
+    out
+}
+
+fn prior_status_map(before: &[StepItem]) -> (HashMap<String, StepStatus>, HashMap<String, StepStatus>) {
+    let mut by_id = HashMap::new();
+    let mut by_title = HashMap::new();
+    for leaf in collect_ordered_non_memory_leaves(before) {
+        if !leaf.id.is_empty() {
+            by_id.insert(leaf.id.to_ascii_lowercase(), leaf.status);
+        }
+        by_title.insert(leaf.title.trim().to_lowercase(), leaf.status);
+    }
+    (by_id, by_title)
+}
+
+fn previous_leaf_status(
+    leaf: &LeafSnapshot,
+    by_id: &HashMap<String, StepStatus>,
+    by_title: &HashMap<String, StepStatus>,
+) -> Option<StepStatus> {
+    if !leaf.id.is_empty()
+        && let Some(&st) = by_id.get(&leaf.id.to_ascii_lowercase())
+    {
+        return Some(st);
+    }
+    by_title.get(&leaf.title.trim().to_lowercase()).copied()
+}
+
+/// Return `(id, title)` for every non-memory leaf that transitioned into `Done` between
+/// `before` and `after`.
+pub fn newly_done_non_memory_leaves(
+    before: &[StepItem],
+    after: &[StepItem],
+) -> Vec<(String, String)> {
+    let (by_id, by_title) = prior_status_map(before);
+    let mut out = Vec::new();
+    for leaf in collect_ordered_non_memory_leaves(after) {
+        if leaf.status == StepStatus::Done
+            && previous_leaf_status(&leaf, &by_id, &by_title) != Some(StepStatus::Done)
+        {
+            out.push((leaf.id, leaf.title));
+        }
+    }
+    out
+}
+
+/// Return the ID of the currently active (`InProgress`) non-memory leaf node, if any.
+pub fn active_non_memory_leaf_id(steps: &[StepItem]) -> Option<String> {
+    collect_ordered_non_memory_leaves(steps)
+        .into_iter()
+        .find(|l| l.status == StepStatus::InProgress && !l.id.is_empty())
+        .map(|l| l.id)
+}
+
+fn collect_ordered_open_units(steps: &[StepItem]) -> Vec<(String, String, StepStatus, bool)> {
+    fn walk(items: &[StepItem], out: &mut Vec<(String, String, StepStatus, bool)>) {
+        for item in items {
+            if is_memory_step(&item.title) {
+                continue;
+            }
+            if item.subtasks.is_empty() {
+                out.push((
+                    item.id.clone().unwrap_or_default(),
+                    item.title.clone(),
+                    item.status,
+                    true,
+                ));
+            } else {
+                let before_len = out.len();
+                walk(&item.subtasks, out);
+                let has_open_child = out[before_len..]
+                    .iter()
+                    .any(|(_, _, st, _)| matches!(st, StepStatus::Pending | StepStatus::InProgress));
+                if !has_open_child && matches!(item.status, StepStatus::Pending | StepStatus::InProgress) {
+                    out.push((
+                        item.id.clone().unwrap_or_default(),
+                        item.title.clone(),
+                        item.status,
+                        false,
+                    ));
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(steps, &mut out);
+    out
+}
+
+fn validate_sequential_invariants(before: &[StepItem], after: &[StepItem]) -> Result<(), String> {
+    let (by_id, by_title) = prior_status_map(before);
+    let leaves = collect_ordered_non_memory_leaves(after);
+
+    let newly_done: Vec<&LeafSnapshot> = leaves
+        .iter()
+        .filter(|l| {
+            l.status == StepStatus::Done
+                && previous_leaf_status(l, &by_id, &by_title) != Some(StepStatus::Done)
+        })
+        .collect();
+    if newly_done.len() > 1 {
+        let preview: Vec<String> = newly_done
+            .iter()
+            .take(4)
+            .map(|l| format!("[{}] '{}'", l.id, l.title))
+            .collect();
+        return Err(format!(
+            "[sequential guard] Cannot mark {} leaf steps `done` in a single call ({}). Execute, verify, and close one leaf at a time with a concrete `note`.",
+            newly_done.len(),
+            preview.join(", ")
+        ));
+    }
+
+    for leaf in &newly_done {
+        if !is_valid_evidence_note(leaf.note.as_deref()) {
+            return Err(format!(
+                "[sequential guard] Closing leaf [{}] '{}' requires a concrete verification `note` (at least {MIN_EVIDENCE_NOTE_CHARS} chars, 2+ words, not vague text like 'ok'/'listo'/'done') summarizing what changed or what output verified it.",
+                leaf.id, leaf.title
+            ));
+        }
+    }
+
+    for leaf in &leaves {
+        if leaf.status == StepStatus::Skipped
+            && previous_leaf_status(leaf, &by_id, &by_title) != Some(StepStatus::Skipped)
+            && !is_valid_skip_note(leaf.note.as_deref())
+        {
+            return Err(format!(
+                "[sequential guard] Marking leaf [{}] '{}' as `skipped` requires a brief `note` (at least {MIN_SKIP_NOTE_CHARS} chars) explaining why it was skipped.",
+                leaf.id, leaf.title
+            ));
+        }
+    }
+
+    // Check strict DFS ordering against both leaves and resumable open parents.
+    let units = collect_ordered_open_units(after);
+    for (idx, (id, title, status, is_leaf)) in units.iter().enumerate() {
+        let prev = if *is_leaf {
+            let snap = LeafSnapshot {
+                id: id.clone(),
+                title: title.clone(),
+                status: *status,
+                note: None,
+            };
+            previous_leaf_status(&snap, &by_id, &by_title)
+        } else {
+            None
+        };
+        let is_newly_done = *is_leaf && *status == StepStatus::Done && prev != Some(StepStatus::Done);
+        let is_newly_active = *is_leaf
+            && *status == StepStatus::InProgress
+            && prev != Some(StepStatus::InProgress);
+        if is_newly_done || is_newly_active {
+            if let Some((ear_id, ear_title, ear_st, _)) = units[..idx]
+                .iter()
+                .find(|(_, _, st, _)| matches!(st, StepStatus::Pending | StepStatus::InProgress))
+            {
+                let verb = if is_newly_done {
+                    "close"
+                } else {
+                    "activate"
+                };
+                return Err(format!(
+                    "[sequential guard] Cannot {verb} [{id}] '{title}' while earlier step [{ear_id}] '{ear_title}' is still `{}`. Finish steps strictly in order (use `action=\"add_subtasks\", prepend=true` for urgent detours).",
+                    ear_st.as_str()
+                ));
+            }
+        }
+    }
+
+    let active_leaves: Vec<&LeafSnapshot> = leaves
+        .iter()
+        .filter(|l| l.status == StepStatus::InProgress)
+        .collect();
+    if active_leaves.len() > 1 {
+        let preview: Vec<String> = active_leaves
+            .iter()
+            .take(4)
+            .map(|l| format!("[{}] '{}'", l.id, l.title))
+            .collect();
+        return Err(format!(
+            "[sequential guard] Only one non-memory leaf step can be `in_progress` at a time; found {}: {}. Focus deeply on a single active leaf.",
+            active_leaves.len(),
+            preview.join(", ")
+        ));
+    }
+
+    Ok(())
+}
+
+fn set_status_by_id(steps: &mut [StepItem], target_id: &str, new_status: StepStatus) -> bool {
+    for item in steps {
+        if item.id.as_deref() == Some(target_id) {
+            item.status = new_status;
+            return true;
+        }
+        if !item.subtasks.is_empty() && set_status_by_id(&mut item.subtasks, target_id, new_status) {
+            return true;
+        }
+    }
+    false
+}
+
+fn demote_all_non_memory_leaves_in_progress(steps: &mut [StepItem]) {
+    for item in steps {
+        if is_memory_step(&item.title) {
+            continue;
+        }
+        if item.subtasks.is_empty() {
+            if item.status == StepStatus::InProgress {
+                item.status = StepStatus::Pending;
+            }
+        } else {
+            demote_all_non_memory_leaves_in_progress(&mut item.subtasks);
+        }
+    }
+}
+
+fn auto_advance_sequential_focus(steps: &mut [StepItem]) {
+    let units = collect_ordered_open_units(steps);
+    let already_active_leaf = units
+        .iter()
+        .any(|(_, _, st, is_leaf)| *is_leaf && *st == StepStatus::InProgress);
+    if already_active_leaf {
+        return;
+    }
+    if let Some((next_id, _, next_st, _)) = units
+        .iter()
+        .find(|(_, _, st, _)| matches!(st, StepStatus::Pending | StepStatus::InProgress))
+        && *next_st == StepStatus::Pending
+        && !next_id.is_empty()
+    {
+        let target = next_id.clone();
+        set_status_by_id(steps, &target, StepStatus::InProgress);
+    }
+}
+
+fn finish_mutation(
+    existing: &[StepItem],
+    mut norm: NormalizedSteps,
+    policy: &StepPolicy,
+) -> Result<NormalizedSteps, String> {
+    if policy.strict_sequential {
+        validate_sequential_invariants(existing, &norm.steps)?;
+        auto_advance_sequential_focus(&mut norm.steps);
+        validate_and_sync_tree_statuses(&mut norm.steps)?;
+    }
+    collect_resumable_parents(existing, &norm.steps, &mut norm.resumable_parents);
+    Ok(norm)
+}
+
 /// Apply a [`StepCommand`] against the session's existing checklist, enforcing tree
-/// integrity, non-destructive overwrites, outcome validation, and memory-step trailing.
+/// integrity, non-destructive overwrites, sequential execution, outcome validation,
+/// and memory-step trailing.
 pub fn apply_step_command(
     mut existing: Vec<StepItem>,
     command: StepCommand,
@@ -1369,7 +1797,8 @@ pub fn apply_step_command(
     match command {
         StepCommand::Set { steps } => {
             ensure_no_lost_active_roots(&existing, &steps)?;
-            normalize_steps(steps, policy)
+            let norm = normalize_steps(steps, policy)?;
+            finish_mutation(&existing, norm, policy)
         }
         StepCommand::Replace { steps, reason } => {
             if reason.trim().is_empty() {
@@ -1378,7 +1807,8 @@ pub fn apply_step_command(
                         .to_string(),
                 );
             }
-            normalize_steps(steps, policy)
+            let norm = normalize_steps(steps, policy)?;
+            finish_mutation(&existing, norm, policy)
         }
         StepCommand::AddSubtasks {
             parent_id,
@@ -1412,6 +1842,11 @@ pub fn apply_step_command(
             if adds_open && matches!(parent.status, StepStatus::Done | StepStatus::Skipped) {
                 parent.status = StepStatus::InProgress;
             }
+            let prepended_sentinel = if prepend {
+                steps.first().map(|s| sanitize_title(&s.title).to_lowercase())
+            } else {
+                None
+            };
             if prepend {
                 let mut combined = steps;
                 combined.append(&mut parent.subtasks);
@@ -1419,9 +1854,19 @@ pub fn apply_step_command(
             } else {
                 parent.subtasks.extend(steps);
             }
-            let mut norm = normalize_steps(working, policy)?;
-            collect_resumable_parents(&existing, &norm.steps, &mut norm.resumable_parents);
-            Ok(norm)
+            if policy.strict_sequential
+                && let Some(sentinel) = prepended_sentinel
+            {
+                let first_open_title = collect_ordered_open_units(&working)
+                    .into_iter()
+                    .find(|(_, _, st, _)| matches!(st, StepStatus::Pending | StepStatus::InProgress))
+                    .map(|(_, t, _, _)| sanitize_title(&t).to_lowercase());
+                if first_open_title.as_deref() == Some(sentinel.as_str()) {
+                    demote_all_non_memory_leaves_in_progress(&mut working);
+                }
+            }
+            let norm = normalize_steps(working, policy)?;
+            finish_mutation(&existing, norm, policy)
         }
         StepCommand::AddTasks { steps, after_id } => {
             if steps.is_empty() {
@@ -1458,9 +1903,8 @@ pub fn apply_step_command(
             if let Some(mem) = saved_mem {
                 working.push(mem);
             }
-            let mut norm = normalize_steps(working, policy)?;
-            collect_resumable_parents(&existing, &norm.steps, &mut norm.resumable_parents);
-            Ok(norm)
+            let norm = normalize_steps(working, policy)?;
+            finish_mutation(&existing, norm, policy)
         }
         StepCommand::UpdateNodes { updates } => {
             if existing.is_empty() {
@@ -1481,6 +1925,9 @@ pub fn apply_step_command(
                 if let Some(status) = patch.status {
                     node.status = status;
                 }
+                if let Some(note) = patch.note {
+                    node.note = Some(note);
+                }
                 if let Some(new_subs) = patch.subtasks {
                     node.subtasks = new_subs;
                 }
@@ -1494,9 +1941,8 @@ pub fn apply_step_command(
                     }
                 }
             }
-            let mut norm = normalize_steps(working, policy)?;
-            collect_resumable_parents(&existing, &norm.steps, &mut norm.resumable_parents);
-            Ok(norm)
+            let norm = normalize_steps(working, policy)?;
+            finish_mutation(&existing, norm, policy)
         }
         StepCommand::RemoveNodes { ids } => {
             if existing.is_empty() {
@@ -1532,9 +1978,8 @@ pub fn apply_step_command(
                     resumable_parents: Vec::new(),
                 });
             }
-            let mut norm = normalize_steps(working, policy)?;
-            collect_resumable_parents(&existing, &norm.steps, &mut norm.resumable_parents);
-            Ok(norm)
+            let norm = normalize_steps(working, policy)?;
+            finish_mutation(&existing, norm, policy)
         }
     }
 }
@@ -1668,6 +2113,7 @@ pub fn extract_open_subtrees(steps: &[StepItem]) -> Vec<StepItem> {
                 id: item.id.clone(),
                 title: item.title.clone(),
                 status: item.status,
+                note: item.note.clone(),
                 subtasks: open_children,
             })
         } else {
@@ -2035,12 +2481,31 @@ mod tests {
     }
 
     #[test]
-    fn hard_cap_wins_over_absurd_config() {
+    fn zero_config_means_unlimited_steps() {
         let policy = StepPolicy {
-            max_steps: 10_000,
+            max_steps: 0,
+            max_total_steps: 0,
             ..StepPolicy::default()
         };
-        assert_eq!(policy.effective_max(), HARD_MAX_STEPS);
+        assert_eq!(policy.effective_max(), usize::MAX);
+        assert_eq!(policy.effective_total_max(), usize::MAX);
+        let raw: Vec<StepItem> = (0..300)
+            .map(|i| step(&format!("Paso atómico número {i}"), StepStatus::Pending))
+            .collect();
+        let out = normalize_steps(raw, &policy).unwrap();
+        assert_eq!(out.dropped, 0);
+        assert_eq!(out.steps.len(), 301); // 300 + memory step
+    }
+
+    #[test]
+    fn explicit_large_step_limit_is_not_clamped() {
+        let policy = StepPolicy {
+            max_steps: 10_000,
+            max_total_steps: 50_000,
+            ..StepPolicy::default()
+        };
+        assert_eq!(policy.effective_max(), 10_000);
+        assert_eq!(policy.effective_total_max(), 50_000);
     }
 
     #[test]
@@ -2122,11 +2587,13 @@ mod tests {
     #[test]
     fn guards_against_destructive_set_overwrite_and_nests_detours() {
         let policy = StepPolicy::default();
+        let mut api_done = step("Crear API del proyecto", StepStatus::Done);
+        api_done.note = Some("API base compilada y endpoint health verificado".into());
         let initial = apply_step_command(
             Vec::new(),
             StepCommand::Set {
                 steps: vec![
-                    step("Crear API del proyecto", StepStatus::Done),
+                    api_done,
                     step("Implementar autenticación", StepStatus::InProgress),
                     step("Desplegar interfaz web", StepStatus::Pending),
                 ],
@@ -2168,15 +2635,16 @@ mod tests {
         assert_eq!(nested.steps[1].subtasks.len(), 2);
         assert_eq!(nested.steps[2].title, "Desplegar interfaz web");
 
-        // Complete subtasks while leaving parent t2 open -> triggers resume cue.
-        let resumed = apply_step_command(
-            nested.steps,
+        // Bulk-closing both leaves in one call is rejected.
+        let bulk_err = apply_step_command(
+            nested.steps.clone(),
             StepCommand::UpdateNodes {
                 updates: vec![
                     NodePatch {
                         target: "t2.1".into(),
                         title: None,
                         status: Some(StepStatus::Done),
+                        note: Some("Página revisada y DOM extraído sin errores".into()),
                         subtasks: None,
                         add_subtasks: Vec::new(),
                         prepend_subtasks: false,
@@ -2185,6 +2653,7 @@ mod tests {
                         target: "t2.2".into(),
                         title: None,
                         status: Some(StepStatus::Done),
+                        note: Some("Duda puntual validada contra documentación oficial".into()),
                         subtasks: None,
                         add_subtasks: Vec::new(),
                         prepend_subtasks: false,
@@ -2193,33 +2662,103 @@ mod tests {
             },
             &policy,
         )
+        .unwrap_err();
+        assert!(bulk_err.contains("Cannot mark 2 leaf steps"), "got: {bulk_err}");
+
+        // Closing without concrete verification evidence is rejected.
+        let note_err = apply_step_command(
+            nested.steps.clone(),
+            StepCommand::UpdateNodes {
+                updates: vec![NodePatch {
+                    target: "t2.1".into(),
+                    title: None,
+                    status: Some(StepStatus::Done),
+                    note: Some("listo".into()),
+                    subtasks: None,
+                    add_subtasks: Vec::new(),
+                    prepend_subtasks: false,
+                }],
+            },
+            &policy,
+        )
+        .unwrap_err();
+        assert!(note_err.contains("concrete verification `note`"), "got: {note_err}");
+
+        // Out-of-order jump to t2.2 or t3 is rejected.
+        let order_err = apply_step_command(
+            nested.steps.clone(),
+            StepCommand::UpdateNodes {
+                updates: vec![NodePatch {
+                    target: "t3".into(),
+                    title: None,
+                    status: Some(StepStatus::InProgress),
+                    note: None,
+                    subtasks: None,
+                    add_subtasks: Vec::new(),
+                    prepend_subtasks: false,
+                }],
+            },
+            &policy,
+        )
+        .unwrap_err();
+        assert!(order_err.contains("earlier step [t2.1]"), "got: {order_err}");
+
+        // Close t2.1 alone -> auto-advances t2.2 to in_progress.
+        let step1 = apply_step_command(
+            nested.steps,
+            StepCommand::UpdateNodes {
+                updates: vec![NodePatch {
+                    target: "t2.1".into(),
+                    title: None,
+                    status: Some(StepStatus::Done),
+                    note: Some("Página revisada y respuesta HTTP 200 confirmada".into()),
+                    subtasks: None,
+                    add_subtasks: Vec::new(),
+                    prepend_subtasks: false,
+                }],
+            },
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(step1.steps[1].subtasks[0].status, StepStatus::Done);
+        assert_eq!(step1.steps[1].subtasks[1].status, StepStatus::InProgress);
+        assert!(step1.notes(2).contains("[ACTIVE STEP FOCUS]"));
+
+        // Close t2.2 -> leaves parent t2 resumable (does NOT jump straight to t3).
+        let resumed = apply_step_command(
+            step1.steps,
+            StepCommand::UpdateNodes {
+                updates: vec![NodePatch {
+                    target: "t2.2".into(),
+                    title: None,
+                    status: Some(StepStatus::Done),
+                    note: Some("Resumen puntual entregado con rutas verificadas".into()),
+                    subtasks: None,
+                    add_subtasks: Vec::new(),
+                    prepend_subtasks: false,
+                }],
+            },
+            &policy,
+        )
         .unwrap();
         assert_eq!(resumed.resumable_parents.len(), 1);
         assert_eq!(resumed.resumable_parents[0].0, "t2");
+        assert_eq!(resumed.steps[2].status, StepStatus::Pending);
         assert!(resumed.notes(2).contains("[checklist resume]"));
 
-        // Batch-complete leaf, close parent, and advance main root in one call.
+        // Closing parent t2 auto-advances main task t3 to in_progress.
         let closed = apply_step_command(
             resumed.steps,
             StepCommand::UpdateNodes {
-                updates: vec![
-                    NodePatch {
-                        target: "t2".into(),
-                        title: None,
-                        status: Some(StepStatus::Done),
-                        subtasks: None,
-                        add_subtasks: Vec::new(),
-                        prepend_subtasks: false,
-                    },
-                    NodePatch {
-                        target: "t3".into(),
-                        title: None,
-                        status: Some(StepStatus::InProgress),
-                        subtasks: None,
-                        add_subtasks: Vec::new(),
-                        prepend_subtasks: false,
-                    },
-                ],
+                updates: vec![NodePatch {
+                    target: "t2".into(),
+                    title: None,
+                    status: Some(StepStatus::Done),
+                    note: None,
+                    subtasks: None,
+                    add_subtasks: Vec::new(),
+                    prepend_subtasks: false,
+                }],
             },
             &policy,
         )
@@ -2260,5 +2799,90 @@ mod tests {
         assert!(joined.contains("2. ◐ t2 · Construir aplicación [1/2]"), "got: {joined}");
         assert!(joined.contains("└─ ◐ t2.2 · Corregir error de red"), "got: {joined}");
         assert!(joined.contains("3. ○ t3 · Publicar versión final"), "got: {joined}");
+    }
+
+    #[test]
+    fn prepend_detour_switches_focus_and_future_clarification_edits_stay_allowed() {
+        let policy = StepPolicy::default();
+        let initial = apply_step_command(
+            Vec::new(),
+            StepCommand::Set {
+                steps: vec![
+                    step_with(
+                        "Construir backend",
+                        StepStatus::InProgress,
+                        vec![step("Implementar servicio principal", StepStatus::InProgress)],
+                    ),
+                    step("Preparar despliegue final", StepStatus::Pending),
+                ],
+            },
+            &policy,
+        )
+        .unwrap()
+        .steps;
+
+        // Clarifying future task t2 (title + pending subtask) succeeds without losing focus on t1.1.
+        let clarified = apply_step_command(
+            initial,
+            StepCommand::UpdateNodes {
+                updates: vec![NodePatch {
+                    target: "t2".into(),
+                    title: Some("Preparar despliegue con rollback".into()),
+                    status: None,
+                    note: None,
+                    subtasks: None,
+                    add_subtasks: vec![step("Validar migración reversible", StepStatus::Pending)],
+                    prepend_subtasks: false,
+                }],
+            },
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(active_non_memory_leaf_id(&clarified.steps).as_deref(), Some("t1.1"));
+        assert_eq!(clarified.steps[1].title, "Preparar despliegue con rollback");
+        assert_eq!(clarified.steps[1].subtasks.len(), 1);
+
+        // Prepending urgent detour on active t1 switches focus to the new detour leaf.
+        let detoured = apply_step_command(
+            clarified.steps,
+            StepCommand::AddSubtasks {
+                parent_id: Some("t1".into()),
+                steps: vec![step("Atender regresión urgente en API", StepStatus::Pending)],
+                prepend: true,
+            },
+            &policy,
+        )
+        .unwrap();
+        let first_sub = &detoured.steps[0].subtasks[0];
+        let old_sub = &detoured.steps[0].subtasks[1];
+        assert_eq!(first_sub.title, "Atender regresión urgente en API");
+        assert_eq!(first_sub.status, StepStatus::InProgress);
+        assert_eq!(old_sub.status, StepStatus::Pending);
+        let first_sub_id = first_sub.id.clone().unwrap();
+
+        // Evidence note validation rejects vague text and single-word strings.
+        assert!(!is_valid_evidence_note(Some("listo")));
+        assert!(!is_valid_evidence_note(Some("todo bien ok")));
+        assert!(!is_valid_evidence_note(Some("aaaaaaaaaaaaaaa")));
+        assert!(is_valid_evidence_note(Some("Compilado y 24 pruebas en verde")));
+
+        // Skipped leaf requires a brief reason (>= 8 chars).
+        let skip_err = apply_step_command(
+            detoured.steps,
+            StepCommand::UpdateNodes {
+                updates: vec![NodePatch {
+                    target: first_sub_id,
+                    title: None,
+                    status: Some(StepStatus::Skipped),
+                    note: Some("no".into()),
+                    subtasks: None,
+                    add_subtasks: Vec::new(),
+                    prepend_subtasks: false,
+                }],
+            },
+            &policy,
+        )
+        .unwrap_err();
+        assert!(skip_err.contains("requires a brief `note`"), "got: {skip_err}");
     }
 }

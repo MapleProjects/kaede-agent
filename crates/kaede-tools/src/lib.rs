@@ -15,13 +15,17 @@ pub mod native;
 pub mod proc_tools;
 pub mod registry;
 pub mod system_tools;
+pub mod ui_tools;
 pub mod web;
+pub mod web_browser;
 pub mod workflow_tool;
 
 pub use codebase::{call_http as codebase_call_http, is_codebase_tool};
 pub use codebase_tools::{CodebaseTools, NATIVE_CODEBASE_TOOLS, is_native_codebase_tool};
 pub use detach::{Isolation, isolation, program_command, shell_command, terminate_tree};
 pub use system_tools::{SYSTEM_TOOLS, is_system_tool};
+pub use ui_tools::{UI_TOOLS, is_ui_tool};
+pub use web_browser::{WEB_TOOLS, is_web_tool};
 pub use mcp::{McpManager, McpServerStatus};
 pub use native::{
     EditOp, JobFinishedEvent, JobManager, clip_for_model, next_cron_epoch, sanitize_tool_output,

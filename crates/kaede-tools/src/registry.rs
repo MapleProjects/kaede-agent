@@ -612,6 +612,18 @@ impl ToolRegistry {
             defs.push(tool_def(name, desc, params));
         }
 
+        // Control nativo de la interfaz (ratón, teclado, pantalla, ventanas).
+        // Solo tiene sentido cuando hay sesión gráfica; si no la hay, las tools
+        // se anuncian igual y responden con un error claro al invocarlas.
+        for (name, desc, params) in crate::ui_tools::tool_definitions() {
+            defs.push(tool_def(name, desc, params));
+        }
+
+        // Navegador real por CDP: antes era el MCP kaede-web, ahora nativo.
+        for (name, desc, params) in crate::web_browser::tool_definitions() {
+            defs.push(tool_def(name, desc, params));
+        }
+
         // json_query: sustituye el patron `python3 -c "import json; ..."`.
         let (jq_name, jq_desc, jq_params) = crate::json_query::tool_definition();
         defs.push(tool_def(jq_name, jq_desc, jq_params));
@@ -687,6 +699,10 @@ impl ToolRegistry {
                         "status": {
                             "type": "string",
                             "enum": ["pending", "in_progress", "done", "skipped", "failed"]
+                        },
+                        "note": {
+                            "type": "string",
+                            "description": "Concrete verification evidence required when marking a non-memory leaf done (>= 12 chars, 2+ words; never 'ok'/'listo') or skipped (>= 8 chars)."
                         }
                     },
                     "required": ["title", "status"]
@@ -699,6 +715,10 @@ impl ToolRegistry {
                         "status": {
                             "type": "string",
                             "enum": ["pending", "in_progress", "done", "skipped", "failed"]
+                        },
+                        "note": {
+                            "type": "string",
+                            "description": "Concrete verification evidence required when marking a non-memory leaf done (>= 12 chars) or skipped (>= 8 chars)."
                         },
                         "subtasks": {
                             "type": "array",
@@ -716,6 +736,10 @@ impl ToolRegistry {
                             "type": "string",
                             "enum": ["pending", "in_progress", "done", "skipped", "failed"]
                         },
+                        "note": {
+                            "type": "string",
+                            "description": "Concrete verification evidence required when marking a non-memory leaf done (>= 12 chars) or skipped (>= 8 chars)."
+                        },
                         "subtasks": {
                             "type": "array",
                             "items": sub_schema
@@ -726,10 +750,11 @@ impl ToolRegistry {
                 defs.push(tool_def(
                     "update_steps",
                     "Manage the hierarchical task + subtask checklist tree shown live in TUI and chat channels. \
-                     Use nested `subtasks` so main tasks can organize up to dozens/hundreds of steps without clutter. \
-                     CRITICAL: NEVER overwrite or wipe out unfinished main tasks when handling mid-run corrections, errors, or unrelated detours (e.g., checking a site during app work). \
-                     Use action='add_subtasks' (under parent_id or active task) or action='add_tasks' to branch without losing main work, \
-                     and use action='update' with `updates` to transition statuses or add subtasks incrementally on large trees. \
+                     There is no artificial step limit; split large projects into main tasks and arbitrary nested `subtasks` (depth up to 64). \
+                     STRICT SEQUENTIAL EXECUTION: only ONE non-memory leaf step can be `in_progress` at a time. NEVER bulk-close multiple leaves `done` in one call, and NEVER jump ahead past earlier open steps. \
+                     Every leaf marked `done` requires real tool work executed while active plus a concrete verification `note` (>= 12 chars, 2+ words; never 'ok'/'listo'/'done'). \
+                     The runtime auto-advances the next sequential leaf (or highlights a resumable parent when its subtasks finish). \
+                     FULL PLAN AWARENESS: you always see the full plan so user clarifications can edit existing steps (`action='update'`), prepend urgent detours (`action='add_subtasks', prepend=true`), or add new tasks (`action='add_tasks'`) without overwriting unfinished main work. \
                      Each title must be a natural-language OUTCOME, never a shell command, flag, or tool name. \
                      A parent task cannot be marked done while non-memory subtasks remain pending/in_progress.",
                     json!({
@@ -738,7 +763,7 @@ impl ToolRegistry {
                             "action": {
                                 "type": "string",
                                 "enum": ["set", "add_subtasks", "add_tasks", "update", "remove", "replace"],
-                                "description": "Default 'set' sets initial plan or full tree (refused if unfinished root tasks would be lost). 'add_subtasks' nests subtasks under parent_id (or active in_progress task). 'add_tasks' appends/inserts new root tasks. 'update' applies targeted status/title/subtask patches by node id or path. 'remove' deletes nodes by id. 'replace' wipes active plan only when explicitly abandoned (requires reason)."
+                                "description": "Default 'set' sets initial plan or full tree (refused if unfinished root tasks would be lost). 'add_subtasks' nests subtasks under parent_id (or active in_progress task). 'add_tasks' appends/inserts new root tasks. 'update' applies targeted status/note/title/subtask patches by node id or path. 'remove' deletes nodes by id. 'replace' wipes active plan only when explicitly abandoned (requires reason)."
                             },
                             "steps": {
                                 "type": "array",
@@ -751,7 +776,7 @@ impl ToolRegistry {
                             },
                             "prepend": {
                                 "type": "boolean",
-                                "description": "For 'add_subtasks' or 'update.add_subtasks': insert at front instead of end."
+                                "description": "For 'add_subtasks' or 'update.add_subtasks': insert at front instead of end (use for urgent detours so they become active first)."
                             },
                             "after_id": {
                                 "type": "string",
@@ -767,6 +792,10 @@ impl ToolRegistry {
                                         "status": {
                                             "type": "string",
                                             "enum": ["pending", "in_progress", "done", "skipped", "failed"]
+                                        },
+                                        "note": {
+                                            "type": "string",
+                                            "description": "Concrete verification evidence required when closing a non-memory leaf done (>= 12 chars, 2+ words) or skipped (>= 8 chars)."
                                         },
                                         "title": { "type": "string" },
                                         "subtasks": { "type": "array", "items": sub_schema },
@@ -1831,6 +1860,19 @@ impl ToolRegistry {
                 // Tools de sistema nativas.
                 if crate::system_tools::is_system_tool(other) {
                     let text = crate::system_tools::call(other, &args, &ctx.cwd).await?;
+                    return Ok(ToolOutput::ok(text));
+                }
+                // Control nativo de la interfaz del escritorio.
+                if crate::ui_tools::is_ui_tool(other) {
+                    if ctx.read_only {
+                        bail!("'{other}' no está permitido en un subagente de solo lectura");
+                    }
+                    let text = crate::ui_tools::call(other, &args).await?;
+                    return Ok(ToolOutput::ok(text));
+                }
+                // Navegador real por CDP (nativo, antes MCP kaede-web).
+                if crate::web_browser::is_web_tool(other) {
+                    let text = crate::web_browser::call(other, &args).await?;
                     return Ok(ToolOutput::ok(text));
                 }
                 // Grafo de codigo NATIVO: se ejecuta en este proceso, sin MCP

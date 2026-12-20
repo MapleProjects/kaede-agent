@@ -280,6 +280,10 @@ pub struct DaemonApp {
     subagent_defs: Mutex<HashMap<String, SubagentDef>>,
     subagent_records: Mutex<HashMap<String, SubagentRecord>>,
     pending_questions: Mutex<HashMap<String, (PendingQuestion, oneshot::Sender<String>)>>,
+    /// Modelo activo global del agente. Un `/model` lo cambia para todas las
+    /// sesiones y surte efecto en el siguiente request LLM, incluso a mitad de
+    /// turno. Se persiste en `config.toml` (`[provider].model`).
+    active_model: std::sync::RwLock<String>,
 }
 
 impl DaemonApp {
@@ -370,6 +374,7 @@ impl DaemonApp {
 
         let app = Arc::new(Self {
             subagent_sem: Arc::new(Semaphore::new(cfg.daemon.max_concurrent_subagents.max(1))),
+            active_model: std::sync::RwLock::new(cfg.provider.model.clone()),
             cfg,
             paths,
             store,
@@ -571,6 +576,35 @@ impl DaemonApp {
         });
     }
 
+    /// Modelo activo global del agente (fuente de verdad para todos los turnos).
+    pub fn active_model(&self) -> String {
+        self.active_model
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| self.cfg.provider.model.clone())
+    }
+
+    /// Cambia el modelo activo global en caliente: aplica al siguiente request
+    /// LLM de cualquier sesion (incluido el turno en curso), actualiza la
+    /// columna `model` de todas las sesiones y persiste `[provider].model` en
+    /// `config.toml` para que sobreviva reinicios.
+    pub fn set_active_model(&self, model: &str) -> anyhow::Result<()> {
+        let model = model.trim();
+        if model.is_empty() {
+            anyhow::bail!("model id cannot be empty");
+        }
+        if let Ok(mut guard) = self.active_model.write() {
+            *guard = model.to_string();
+        }
+        self.store.update_all_sessions_model(model)?;
+        let path = self.paths.config_file.clone();
+        let mut disk = AgentConfig::load(&self.paths).unwrap_or_else(|_| self.cfg.clone());
+        disk.provider.model = model.to_string();
+        disk.save(&path)?;
+        tracing::info!(model = %model, path = %path.display(), "active model switched (global, hot)");
+        Ok(())
+    }
+
     pub fn ensure_session(&self, session_id: &str, cwd: Option<&str>) -> anyhow::Result<SessionSummary> {
         let fallback_cwd = cwd
             .map(str::to_string)
@@ -580,8 +614,9 @@ impl DaemonApp {
                     .map(|p| p.display().to_string())
             })
             .unwrap_or_else(|| ".".to_string());
+        let model = self.active_model();
         self.store
-            .ensure_session(session_id, session_id, &fallback_cwd, &self.cfg.provider.model)
+            .ensure_session(session_id, session_id, &fallback_cwd, &model)
     }
 
     /// Resolve a clean or pinned session for Telegram/WhatsApp peers without defaulting to stale `"main"`.
@@ -634,7 +669,7 @@ impl DaemonApp {
                 prefix,
                 None,
                 &fallback_cwd,
-                &self.cfg.provider.model,
+                &self.active_model(),
             )?;
             self.emit(ServerEvent::SessionUpdated { session: s.clone() });
             s.id
@@ -902,7 +937,7 @@ impl DaemonApp {
                         prefix,
                         None,
                         &fallback_cwd,
-                        &self.cfg.provider.model,
+                        &self.active_model(),
                     )?
                 };
                 self.emit(ServerEvent::SessionUpdated { session: s.clone() });
@@ -952,12 +987,13 @@ impl DaemonApp {
                 Ok(format!("Working directory set to {cwd}"))
             }
             ControlCommand::SetModel { model } => {
-                let _ = self.ensure_session(session_id, None)?;
-                self.store.update_session_model(session_id, &model)?;
-                if let Some(s) = self.store.get_session(session_id)? {
+                // El modelo es global: un solo cambio afecta a todas las sesiones
+                // y al turno en curso (se lee en cada request LLM).
+                self.set_active_model(&model)?;
+                for s in self.store.list_sessions().unwrap_or_default() {
                     self.emit(ServerEvent::SessionUpdated { session: s });
                 }
-                Ok(format!("Model set to {model}"))
+                Ok(format!("Active model set to {model} (global)"))
             }
             ControlCommand::SetMode { mode } => {
                 let _ = self.ensure_session(session_id, None)?;
@@ -1299,6 +1335,24 @@ impl DaemonApp {
                 tracing::warn!("config.toml changed but failed to parse; keeping current MCP set");
                 continue;
             };
+            // Modelo global: si alguien edita `[provider].model` en config.toml
+            // (o lo persiste el propio daemon), se aplica en caliente.
+            let disk_model = disk.provider.model.trim().to_string();
+            if !disk_model.is_empty() && disk_model != self.active_model() {
+                if let Ok(mut guard) = self.active_model.write() {
+                    *guard = disk_model.clone();
+                }
+                let _ = self.store.update_all_sessions_model(&disk_model);
+                tracing::info!(model = %disk_model, "active model hot-reloaded from config.toml");
+                self.emit(ServerEvent::Notice {
+                    session_id: String::new(),
+                    level: "info".to_string(),
+                    message: format!("Modelo activo cambiado a {disk_model} (global)"),
+                });
+                for s in self.store.list_sessions().unwrap_or_default() {
+                    self.emit(ServerEvent::SessionUpdated { session: s });
+                }
+            }
             match self.mcp.sync_with_config(&disk.mcp.servers).await {
                 Ok(changes) if !changes.is_empty() => {
                     let summary = changes.join(", ");
@@ -1317,7 +1371,7 @@ impl DaemonApp {
 
     /// Answer an out-of-band `/btw` question using a read-only snapshot without mutating history.
     pub async fn run_btw(&self, session_id: &str, question: &str) -> anyhow::Result<String> {
-        let session = self.ensure_session(session_id, None)?;
+        let _session = self.ensure_session(session_id, None)?;
         let history = self.store.get_messages(session_id, Some(24))?;
         let sys = format!(
             "{}\n\n[Side Question (/btw): answer concisely using existing conversation context without editing files or calling tools.]",
@@ -1334,7 +1388,7 @@ impl DaemonApp {
         });
         let res = self
             .llm
-            .complete_text(&session.model, api_msgs, 0.2, 2048)
+            .complete_text(&self.active_model(), api_msgs, 0.2, 2048)
             .await?;
         let answer = res.content.trim().to_string();
         self.emit(ServerEvent::BtwReply {
@@ -1735,6 +1789,11 @@ impl DaemonApp {
         let mut used_tools = false;
         let mut wrote_memory_this_turn = false;
         let mut checklist_touched_this_turn = false;
+        let mut active_leaf_id = kaede_core::steps::active_non_memory_leaf_id(&session.steps);
+        let mut work_tools_on_active_leaf = 0usize;
+        let mut work_tools_before_plan = 0usize;
+        let mut progress_epoch = 0usize;
+        let mut last_audit_progress_epoch = 0usize;
         let mut step = 0usize;
         let mut active_channel = channel;
         const MAX_MEDIA_PER_TURN: usize = 16;
@@ -1783,10 +1842,12 @@ impl DaemonApp {
                 .map(|s| PathBuf::from(s.cwd))
                 .unwrap_or_else(|| cwd_path.clone());
             let has_images = history.iter().any(|m| !m.images.is_empty());
+            // Modelo global activo, releido en cada paso del turno: un `/model`
+            // a mitad de turno aplica al siguiente request LLM sin reiniciar.
             let model_name = if has_images && !self.cfg.provider.vision_model.trim().is_empty() {
                 self.cfg.provider.vision_model.clone()
             } else {
-                session.model.clone()
+                self.active_model()
             };
 
             let mut req = self
@@ -1823,9 +1884,7 @@ impl DaemonApp {
                             wait_secs,
                             reason,
                         } => {
-                            let msg = format!(
-                                "Reintentando proveedor ({attempt}/{max_attempts}) en {wait_secs}s: {reason}"
-                            );
+                            let msg = format_retry_notice(attempt, max_attempts, wait_secs, &reason);
                             ctrl_fwd.set_notice("Reconexión", msg.clone());
                             let _ = events_tx.send(ServerEvent::Notice {
                                 session_id: sid_clone.clone(),
@@ -2030,6 +2089,11 @@ impl DaemonApp {
                             }
                             let _ = self.persist_steps(session_id, &patched);
                         }
+                    }
+
+                    if progress_epoch > last_audit_progress_epoch {
+                        completion_audit_nudges = 0;
+                        last_audit_progress_epoch = progress_epoch;
                     }
 
                     if completion_audit_nudges < MAX_COMPLETION_AUDIT_NUDGES
@@ -2242,6 +2306,7 @@ impl DaemonApp {
             ctrl.set_phase(RunPhase::ExecutingTools);
             let mut batch_hints: Vec<String> = Vec::new();
             let mut mutated_memory_in_batch = false;
+            let mut completed_leaf_in_batch = false;
             for tc in &completion.tool_calls {
                 if abort.load(Ordering::SeqCst) || ctrl.has_pending_steer() {
                     let reason = if abort.load(Ordering::SeqCst) {
@@ -2295,7 +2360,54 @@ impl DaemonApp {
                         | "manage_subagents"
                         | "bash"
                 );
-                let mut out = if tc.name == "send_media" && collected_media.len() >= MAX_MEDIA_PER_TURN {
+                let pre_update_snapshot = if tc.name == "update_steps" {
+                    self.store
+                        .get_session(session_id)
+                        .ok()
+                        .flatten()
+                        .map(|s| s.steps)
+                } else {
+                    None
+                };
+                let mut pending_closed_leaf = false;
+                let sequential_block = if tc.name == "update_steps"
+                    && is_human_turn
+                    && self.cfg.tools.strict_sequential
+                    && let Some(ref before_steps) = pre_update_snapshot
+                    && let Ok(parsed_args) = serde_json::from_str::<Value>(&tc.arguments)
+                    && let Ok(cmd) = kaede_core::steps::StepCommand::from_json(&parsed_args)
+                {
+                    let policy = self.cfg.tools.step_policy();
+                    let effective_work = if before_steps.is_empty() {
+                        work_tools_before_plan
+                    } else {
+                        work_tools_on_active_leaf
+                    };
+                    match check_leaf_work_gate(
+                        before_steps,
+                        &cmd,
+                        &policy,
+                        effective_work,
+                        completed_leaf_in_batch,
+                    ) {
+                        Ok(closes_leaf) => {
+                            pending_closed_leaf = closes_leaf;
+                            None
+                        }
+                        Err(msg) => Some(msg),
+                    }
+                } else {
+                    None
+                };
+                let mut out = if let Some(msg) = sequential_block {
+                    kaede_tools::ToolOutput {
+                        text: msg,
+                        ok: false,
+                        media: Vec::new(),
+                        images: Vec::new(),
+                        diff: None,
+                    }
+                } else if tc.name == "send_media" && collected_media.len() >= MAX_MEDIA_PER_TURN {
                     kaede_tools::ToolOutput {
                         text: format!(
                             "Media delivery limit ({MAX_MEDIA_PER_TURN} per turn) reached. send_media only delivers files to the user; use view_image if you need to inspect an image yourself."
@@ -2332,6 +2444,15 @@ impl DaemonApp {
                 };
 
                 if out.ok {
+                    let is_work_tool = !matches!(tc.name.as_str(), "update_steps" | "rename_session");
+                    if is_work_tool {
+                        if active_leaf_id.is_some() {
+                            work_tools_on_active_leaf += 1;
+                            progress_epoch += 1;
+                        } else {
+                            work_tools_before_plan += 1;
+                        }
+                    }
                     match tc.name.as_str() {
                         "memory_write" | "memory_update" => {
                             wrote_memory_this_turn = true;
@@ -2361,14 +2482,34 @@ impl DaemonApp {
                         }
                         "update_steps" => {
                             checklist_touched_this_turn = true;
+                            let after_steps = self
+                                .store
+                                .get_session(session_id)
+                                .ok()
+                                .flatten()
+                                .map(|s| s.steps)
+                                .unwrap_or_default();
+                            let before_empty = pre_update_snapshot
+                                .as_ref()
+                                .is_some_and(|s| s.is_empty());
+                            let after_active =
+                                kaede_core::steps::active_non_memory_leaf_id(&after_steps);
+                            if pending_closed_leaf {
+                                completed_leaf_in_batch = true;
+                                work_tools_on_active_leaf = 0;
+                                work_tools_before_plan = 0;
+                                progress_epoch += 1;
+                                active_leaf_id = after_active;
+                            } else if before_empty && after_active.is_some() {
+                                work_tools_on_active_leaf = work_tools_before_plan;
+                                work_tools_before_plan = 0;
+                                active_leaf_id = after_active;
+                            } else if after_active != active_leaf_id {
+                                work_tools_on_active_leaf = 0;
+                                active_leaf_id = after_active;
+                            }
                             if is_human_turn && self.cfg.memory.enabled && !monitor.consulted_memory {
-                                let step_count = self
-                                    .store
-                                    .get_session(session_id)
-                                    .ok()
-                                    .flatten()
-                                    .map(|s| kaede_core::steps::tree_stats(&s.steps).total)
-                                    .unwrap_or(0);
+                                let step_count = kaede_core::steps::tree_stats(&after_steps).total;
                                 if step_count >= 3 {
                                     out.text.push_str(
                                         "\n[runtime] Memory/workflows have not been queried in this turn. \
@@ -3083,7 +3224,7 @@ impl DaemonApp {
         let summary_res = self
             .llm
             .complete_text(
-                &self.cfg.provider.model,
+                &self.active_model(),
                 vec![ChatMessage {
                     role: "user".into(),
                     content: Some(MessageContent::Text(prompt)),
@@ -3113,7 +3254,7 @@ impl DaemonApp {
             return Ok(());
         }
         let learn_model = if self.cfg.memory.learn_model.trim().is_empty() {
-            self.cfg.provider.model.clone()
+            self.active_model()
         } else {
             self.cfg.memory.learn_model.clone()
         };
@@ -3292,7 +3433,7 @@ impl DaemonApp {
             .await;
         let model = model_override
             .map(str::to_string)
-            .unwrap_or_else(|| self.cfg.provider.model.clone());
+            .unwrap_or_else(|| self.active_model());
 
         let mut final_output = String::from("Subagent reached max iterations without final answer.");
         for _ in 0..120 {
@@ -4531,6 +4672,44 @@ pub async fn run_daemon(cfg: AgentConfig, paths: KaedePaths) -> anyhow::Result<(
     ws::serve(app).await
 }
 
+fn format_retry_notice(attempt: u32, max_attempts: u32, wait_secs: u64, reason: &str) -> String {
+    if max_attempts == 0 {
+        format!("Reintentando proveedor (intento #{attempt}) en {wait_secs}s: {reason}")
+    } else {
+        format!("Reintentando proveedor ({attempt}/{max_attempts}) en {wait_secs}s: {reason}")
+    }
+}
+
+fn check_leaf_work_gate(
+    before_steps: &[StepItem],
+    cmd: &StepCommand,
+    policy: &kaede_core::steps::StepPolicy,
+    work_tools_on_active_leaf: usize,
+    completed_leaf_in_batch: bool,
+) -> Result<bool, String> {
+    let Ok(preview) = kaede_core::steps::apply_step_command(before_steps.to_vec(), cmd.clone(), policy)
+    else {
+        return Ok(false);
+    };
+    let newly_done = kaede_core::steps::newly_done_non_memory_leaves(before_steps, &preview.steps);
+    if newly_done.is_empty() {
+        return Ok(false);
+    }
+    if completed_leaf_in_batch {
+        return Err(
+            "[sequential guard] Only one leaf step can be closed per turn batch. Execute and verify the next active leaf first before closing it."
+                .to_string(),
+        );
+    }
+    if work_tools_on_active_leaf == 0 {
+        let (id, title) = &newly_done[0];
+        return Err(format!(
+            "[sequential guard] Cannot close leaf [{id}] '{title}' without executing at least one work/verification tool while it is active. Inspect, implement, or verify this step thoroughly before marking it done."
+        ));
+    }
+    Ok(true)
+}
+
 fn format_active_plan_guard(steps: &[StepItem], is_steer: bool) -> Option<String> {
     if !kaede_core::steps::has_open_non_memory_nodes(steps) {
         return None;
@@ -4546,17 +4725,19 @@ fn format_active_plan_guard(steps: &[StepItem], is_steer: bool) -> Option<String
             max_chars: Some(1500),
         },
     );
+    let focus_line = kaede_core::steps::active_node_info(steps)
+        .map(|a| format!("\nActive focus: [{}] '{}'", a.id, a.title))
+        .unwrap_or_default();
     let reason = if is_steer {
         "Mid-turn redirection arrived while the active main checklist tree still has unfinished work."
     } else {
         "This session still has unfinished main checklist tasks from an ongoing plan."
     };
     Some(format!(
-        "<kaede_active_plan_guard>\n{reason}\n{}\n\
+        "<kaede_active_plan_guard>\n{reason}{focus_line}\n{}\n\
          Rule: Do NOT overwrite or discard these main tasks via a flat `update_steps(steps=[...])` replacement. \
-         If this user request is a correction, sub-problem, or incidental detour (even an unrelated topic like checking a website), \
-         nest it via `update_steps(action=\"add_subtasks\", parent_id=\"...\", steps=[...])` under the active task (or `action=\"add_tasks\"` if independent), \
-         complete the new subtask branch first, and then resume and complete the remaining parent/main tasks.\n\
+         Because you see the full plan, clarify/edit future steps with `action=\"update\"`, nest urgent detours via `action=\"add_subtasks\"` (`prepend=true` to handle them first), or append independent work via `action=\"add_tasks\"`. \
+         Work strictly one leaf at a time with a concrete verification `note` on closure, then resume and finish the parent/main tasks.\n\
          </kaede_active_plan_guard>",
         tree.lines.join("\n")
     ))
@@ -4660,6 +4841,97 @@ mod tests {
         assert_eq!(shown, expected);
         // Un valor no parseable se devuelve intacto en vez de inventar una hora.
         assert_eq!(local_timestamp("no-es-fecha"), "no-es-fecha");
+    }
+
+    #[tokio::test]
+    async fn set_model_is_global_and_applies_to_next_llm_request() {
+        use kaede_core::config::AgentConfig;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Mock LLM que registra el campo `model` de cada request.
+        let seen_models: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen_models);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen = Arc::clone(&seen_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    let read_len = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_raw = String::from_utf8_lossy(&buf[..read_len]).to_string();
+                    if let Some(pos) = req_raw.find("\"model\":\"") {
+                        let rest = &req_raw[pos + 9..];
+                        if let Some(end) = rest.find('"') {
+                            seen.lock().unwrap().push(rest[..end].to_string());
+                        }
+                    }
+                    let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(headers.as_bytes()).await;
+                    let frame = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    let _ = sock.write_all(frame.as_bytes()).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("kaede-model-test-{}", Uuid::new_v4()));
+        let mut cfg = AgentConfig::default();
+        cfg.memory.enabled = false;
+        cfg.provider.base_url = format!("http://{addr}");
+        cfg.provider.api_key = "test-key".to_string();
+        cfg.provider.model = "model-a".to_string();
+        cfg.channels.telegram.enabled = false;
+        cfg.channels.whatsapp.enabled = false;
+        let paths = test_paths(&root);
+        let app = DaemonApp::initialize(cfg, paths.clone()).await.unwrap();
+
+        // Dos sesiones preexistentes con el modelo viejo.
+        app.store
+            .ensure_session("s-one", "One", "/tmp", "model-a")
+            .unwrap();
+        app.store
+            .ensure_session("s-two", "Two", "/tmp", "model-a")
+            .unwrap();
+
+        // Primer turno con model-a.
+        app.run_turn("s-one", "hola", Vec::new(), ChannelKind::Cli, None)
+            .await
+            .unwrap();
+
+        // Cambio global en caliente.
+        app.handle_command(
+            "s-one",
+            kaede_core::protocol::ControlCommand::SetModel {
+                model: "model-b".to_string(),
+            },
+            ChannelKind::Cli,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(app.active_model(), "model-b");
+        // Todas las sesiones, no solo la activa.
+        assert_eq!(app.store.get_session("s-one").unwrap().unwrap().model, "model-b");
+        assert_eq!(app.store.get_session("s-two").unwrap().unwrap().model, "model-b");
+        // Persistido en config.toml.
+        let disk = AgentConfig::load(&paths).unwrap();
+        assert_eq!(disk.provider.model, "model-b");
+
+        // El siguiente turno de OTRA sesion usa ya el modelo nuevo.
+        app.run_turn("s-two", "hola", Vec::new(), ChannelKind::Cli, None)
+            .await
+            .unwrap();
+
+        let models = seen_models.lock().unwrap().clone();
+        assert_eq!(models.first().map(String::as_str), Some("model-a"));
+        assert_eq!(models.last().map(String::as_str), Some("model-b"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
@@ -5170,12 +5442,14 @@ mod tests {
         let sid = "guard-sess";
         let _ = app.store.ensure_session(sid, "Guard test", "/tmp", "test-model").unwrap();
 
+        let mut arch_done = StepItem::new("Diseñar arquitectura de la app", StepStatus::Done);
+        arch_done.note = Some("Esquema modular y contratos RPC confirmados".into());
         let first = app
             .update_steps(
                 sid,
                 StepCommand::Set {
                     steps: vec![
-                        StepItem::new("Diseñar arquitectura de la app", StepStatus::Done),
+                        arch_done,
                         StepItem::new("Implementar módulo de pagos", StepStatus::InProgress),
                         StepItem::new("Ejecutar pruebas end-to-end", StepStatus::Pending),
                     ],
@@ -5289,5 +5563,53 @@ mod tests {
         assert_eq!(msgs.len(), 5, "preflight must not be repeated after tool output");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn retry_notice_handles_infinite_and_bounded_modes() {
+        let inf = format_retry_notice(4, 0, 15, "dns error");
+        assert!(inf.contains("intento #4"), "got: {inf}");
+        assert!(!inf.contains("/0"), "got: {inf}");
+
+        let bounded = format_retry_notice(2, 6, 5, "timeout");
+        assert!(bounded.contains("(2/6)"), "got: {bounded}");
+    }
+
+    #[test]
+    fn sequential_work_gate_blocks_rubber_stamping_and_double_batch_close() {
+        let policy = kaede_core::steps::StepPolicy::default();
+        let initial = kaede_core::steps::apply_step_command(
+            Vec::new(),
+            StepCommand::Set {
+                steps: vec![
+                    StepItem::new("Implementar validación principal", StepStatus::InProgress),
+                    StepItem::new("Verificar comportamiento final", StepStatus::Pending),
+                ],
+            },
+            &policy,
+        )
+        .unwrap()
+        .steps;
+
+        let close_t1 = StepCommand::UpdateNodes {
+            updates: vec![kaede_core::steps::NodePatch {
+                target: "t1".into(),
+                title: None,
+                status: Some(StepStatus::Done),
+                note: Some("Validación agregada y compilada sin errores".into()),
+                subtasks: None,
+                add_subtasks: Vec::new(),
+                prepend_subtasks: false,
+            }],
+        };
+
+        let zero_work = check_leaf_work_gate(&initial, &close_t1, &policy, 0, false).unwrap_err();
+        assert!(zero_work.contains("at least one work/verification tool"), "got: {zero_work}");
+
+        let double_batch =
+            check_leaf_work_gate(&initial, &close_t1, &policy, 2, true).unwrap_err();
+        assert!(double_batch.contains("per turn batch"), "got: {double_batch}");
+
+        assert!(check_leaf_work_gate(&initial, &close_t1, &policy, 1, false).unwrap());
     }
 }

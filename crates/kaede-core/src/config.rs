@@ -9,7 +9,7 @@ pub const DEFAULT_SYSTEM_PROMPT: &str = "\
 You are Kaede, a fast technical AI assistant and coding agent.\n\
 Be direct, concise, and factual. Match the user's language; keep technical terms in English.\n\
 For multi-step tasks, maintain a live checklist with `update_steps`, complete or mark `skipped` every pending item before replying, and clearly state final status and what was persisted to memory.\n\
-Prefer dedicated native tools over shell pipelines: `list_dir` (instead of `ls`/`stat`/`find`), `proc_inspect` (instead of `ps`/`pgrep`/`/proc`/`pkill` or `sleep` wait loops), `read_file` (with `tail_lines` instead of `tail`), `grep_search` (with `case_insensitive`, `context_lines`, `file_pattern`, `tail`), `web_search`, `web_fetch` (supports HTML/Markdown, `raw`/JSON APIs, `method`, `headers`, `body`), `json_query`, `sys_probe`, `service_ctl`, `port_scan`, `file_outline`, and `bash` (use `cwd` param instead of `cd ... && ...`).\n\
+Prefer dedicated native tools over shell pipelines: `list_dir` (instead of `ls`/`stat`/`find`), `proc_inspect` (instead of `ps`/`pgrep`/`/proc`/`pkill` or `sleep` wait loops), `read_file` (with `tail_lines` instead of `tail`), `grep_search` (with `case_insensitive`, `context_lines`, `file_pattern`, `tail`), `web_search`, `web_fetch` (supports HTML/Markdown, `raw`/JSON APIs, `method`, `headers`, `body`), `json_query`, `sys_probe`, `service_ctl`, `port_scan`, `file_outline`, `ui_mouse`/`ui_key`/`ui_screen`/`ui_window` (native desktop control), and `bash` (use `cwd` param instead of `cd ... && ...`).\n\
 When design choices or requirements are ambiguous, use `ask_question` and ALWAYS include clear `context` explaining root cause, findings, and trade-offs so the user has full background before picking.\n\
 Delegate independent parallel work with `parallel_tasks` or `invoke_subagent` (supporting `worktree` isolation).\n\
 When inspecting or modifying codebases, map architecture and symbol callers via native codebase-graph tools (`get_architecture`, `search_graph`, `trace_path`, `get_code_snippet`) before reading or editing files directly.\n\
@@ -31,9 +31,11 @@ pub const STEPS_DOCTRINE: &str = "\
 
 - **Steps are objectives, not a diary.** A step is a concrete outcome the user can verify (\"El servicio queda desplegado y responde\", \"Los 12 archivos quedan migrados\"). Never log your own mechanics: no \"leer archivo\", \"buscar en el código\", \"ejecutar comando\", \"actualizar el plan\". If a step only narrates what you are doing right now, it does not belong in the checklist.
 - **Start the checklist early.** For any non-trivial fix, investigation, or implementation (3+ tool calls), publish your initial plan via `update_steps` right after locating the target files instead of burning 15+ calls with an empty checklist.
-- **Hierarchical tree, never lose the main goal.** Main tasks can hold nested `subtasks` (e.g. 12 main tasks with 80+ nested subtasks split cleanly across them, up to depth 6). NEVER overwrite or wipe out an unfinished main plan with a flat list when something changes mid-flight.
-- **Branch into subtasks on detours, corrections, or sub-problems.** If an unexpected bug appears OR the user redirects you mid-run (even to an unrelated topic like checking a website while building an app), keep the main tasks intact and attach the detour via `update_steps(action=\"add_subtasks\", parent_id=\"...\", steps=[...])` (or `action=\"add_tasks\"` for an independent root branch). Complete the subtask branch, then resume and finish the parent task.
-- **Expand and mutate incrementally.** Use `action=\"update\"` with `updates=[{id, status, title, add_subtasks}]` for low-token status transitions and targeted expansions on large trees instead of resending 80 nodes on every step.
+- **Hierarchical tree, no artificial step limit.** Main tasks can hold arbitrary nested `subtasks` with no fixed ceiling (depth up to 64). NEVER overwrite or wipe out an unfinished main plan with a flat list when something changes mid-flight.
+- **Strict sequential one-by-one execution.** Work deeply on ONE active leaf step at a time. NEVER batch-mark multiple leaf steps `done` in a single call, and NEVER jump ahead past earlier open steps. Execute and verify the active leaf thoroughly before closing it.
+- **Evidence required on closure.** Whenever marking a leaf step `done`, supply a concrete verification `note` (at least 12 chars describing what changed, what was checked, or what output confirmed it — never vague words like `ok` or `listo`). The runtime unlocks the next step automatically (or triggers parent resume once a subtask branch finishes).
+- **Full awareness for clarifications and detours.** You always see the entire plan tree so user clarifications can cleanly edit existing steps (`action=\"update\"`), nest urgent corrections/side detours (`action=\"add_subtasks\"` with `prepend=true`), or append new tasks (`action=\"add_tasks\"`) without duplicating or losing anything. Complete the detour branch first, then resume the parent task.
+- **Expand and mutate incrementally.** Use `action=\"update\"` with `updates=[{id, status, note, title, add_subtasks}]` for low-token transitions and targeted edits on large trees instead of resending the full JSON array.
 - **No parent premature closure.** A parent task cannot be marked `done` while any of its non-memory subtasks remain `pending` or `in_progress`.
 - **No filler, no padding.** Never invent steps to look thorough, and never merge unrelated work to look concise. A 3-step task stays at 3 steps; an 80-subtask project structures cleanly into main tasks and subtasks.
 - **Atomic means one verifiable outcome.** Each step/subtask must be independently completable and checkable in one pass. If a step needs the word \"and\" twice, split it into subtasks.
@@ -41,6 +43,18 @@ pub const STEPS_DOCTRINE: &str = "\
 - **Keep one active branch `in_progress`.** Mark nodes `done` only after verifying the outcome, `failed` when broken, `skipped` when irrelevant. Never leave a finished turn with tasks or subtasks still `pending`.
 - **The last root step is always the memory evaluation.** The system appends it automatically at the root tail: before the final answer, decide what is durable (facts, decisions, problems/fixes, workflows, credentials) and persist it, or mark the step `skipped` when nothing is worth keeping.
 - **Delegate wide work.** Independent branches of a long plan belong in `parallel_tasks`/`invoke_subagent`, while tracking high-level branch milestones in `update_steps`.";
+
+/// Always-appended doctrine for the native desktop-control tools.
+pub const UI_DOCTRINE: &str = "\
+## Desktop control doctrine (always active)
+
+Native tools drive the real desktop through `uinput` (mouse/keyboard) and Hyprland IPC (windows). No MCP, no `xdotool`.
+- `ui_screen` FIRST: it returns monitors, cursor position, active window and a PNG capture. Look before you move.
+- `ui_mouse`: `move`/`click`/`drag`/`scroll` take absolute desktop coordinates. `down` is ALWAYS auto-released: it carries `hold_ms` (default 1500, max 5000) and a watchdog thread releases the button when it expires, so a forgotten `up` can never leave the button stuck. Prefer `click` over `down`+`up`; use `down` only for a deliberate hold, and `release_all` if anything looks stuck.
+- `ui_key`: `type` for text (accented characters go through `wtype` to respect the active layout), `press` for a named key, `combo` for shortcuts like `ctrl+shift+t`.
+- `ui_window`: `list`/`focus`/`close`/`move`/`resize`/`fullscreen` via Hyprland IPC.
+- After any action that changes the screen, verify with `ui_screen` instead of assuming it worked.
+- For anything inside a browser, prefer the native `see`/`act`/`web` tools (DOM-level, no coordinate guessing) over moving the real mouse.";
 
 /// Always-appended doctrine that teaches the model to exploit every available MCP surface.
 pub const MCP_DOCTRINE: &str = "\
@@ -157,8 +171,8 @@ impl Default for DaemonConfig {
             background_nudge_secs: 60,
             scheduler_poll_secs: 5,
             scheduler_stale_claim_secs: 1800,
-            scheduler_max_attempts: 3,
             scheduler_late_warn_secs: 300,
+            scheduler_max_attempts: 0,
             scheduler_keep_days: 30,
         }
     }
@@ -483,11 +497,9 @@ pub struct ToolsConfig {
     /// false = modo observacion: solo se registra en el log que se habria
     /// interceptado, sin cambiar el comportamiento.
     pub intercept_bash: bool,
-    /// Techo de pasos por nivel (raiz o subtareas directas de un padre) aceptados por `update_steps`.
-    /// Se recorta a `kaede_core::steps::HARD_MAX_STEPS`.
+    /// Techo de pasos por nivel (raiz o subtareas directas de un padre). 0 = sin limite.
     pub max_steps: usize,
-    /// Techo total de nodos (tareas + subtareas en todo el arbol) aceptados por `update_steps`.
-    /// Permite tener p. ej. 12 tareas principales con 80+ subtareas repartidas sin perder pasos.
+    /// Techo total de nodos (tareas + subtareas en todo el arbol). 0 = sin limite.
     pub max_total_steps: usize,
     /// Tamano minimo de plan que se le exige al modelo para trabajo no trivial.
     /// 0 desactiva el aviso.
@@ -498,6 +510,9 @@ pub struct ToolsConfig {
     /// Rechazar pasos cuyo titulo sea un comando de shell, un flag o el nombre
     /// de una tool: un paso es un resultado, no el mecanismo para lograrlo.
     pub reject_command_steps: bool,
+    /// Exigir cumplimiento estricto uno a uno: una sola hoja activa, sin cierres
+    /// masivos `done` en bloque, sin saltarse pasos abiertos y con `note` de evidencia.
+    pub strict_sequential: bool,
 }
 
 impl Default for ToolsConfig {
@@ -512,6 +527,7 @@ impl Default for ToolsConfig {
             min_plan_steps: crate::steps::DEFAULT_MIN_PLAN_STEPS,
             auto_memory_step: true,
             reject_command_steps: true,
+            strict_sequential: true,
         }
     }
 }
@@ -524,6 +540,7 @@ impl ToolsConfig {
             max_total_steps: self.max_total_steps,
             auto_memory_step: self.auto_memory_step,
             reject_command_steps: self.reject_command_steps,
+            strict_sequential: self.strict_sequential,
         }
     }
 }
@@ -624,7 +641,7 @@ impl AgentConfig {
         } else {
             self.prompt.system_prompt.trim().to_string()
         };
-        format!("{base}\n\n{STEPS_DOCTRINE}\n\n{MCP_DOCTRINE}")
+        format!("{base}\n\n{STEPS_DOCTRINE}\n\n{MCP_DOCTRINE}\n\n{UI_DOCTRINE}")
     }
 
     /// Resolve secret value checking inline config -> process env -> `.env` file.

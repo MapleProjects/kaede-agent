@@ -234,6 +234,8 @@ pub struct StepItem {
     pub title: String,
     #[serde(default)]
     pub status: StepStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subtasks: Vec<StepItem>,
 }
@@ -245,6 +247,7 @@ impl StepItem {
             id: None,
             title: title.into(),
             status,
+            note: None,
             subtasks: Vec::new(),
         }
     }
@@ -259,6 +262,7 @@ impl StepItem {
             id: None,
             title: title.into(),
             status,
+            note: None,
             subtasks,
         }
     }
