@@ -509,7 +509,7 @@ impl CredentialVault {
                 .then_with(|| a.1.category.cmp(&b.1.category))
                 .then_with(|| a.1.service.cmp(&b.1.service))
         });
-        scored.truncate(limit.clamp(1, 100));
+        scored.truncate(limit.max(1));
         Ok(scored.into_iter().map(|(_, c)| c).collect())
     }
 
@@ -587,7 +587,7 @@ impl CredentialVault {
             b.0.total_cmp(&a.0)
                 .then_with(|| a.1.service.cmp(&b.1.service))
         });
-        scored.truncate(limit.clamp(1, 20));
+        scored.truncate(limit.max(1));
         Ok(scored.into_iter().map(|(_, c)| c).collect())
     }
 

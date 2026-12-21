@@ -114,10 +114,15 @@ pub fn entity_bonus(query_entities: &[String], hit_entities: &[String]) -> f32 {
 }
 
 /// Dynamic entity alias registry populated from backend facet values and updated live on write.
+///
+/// Entities are tracked per `kind` so a recall scoped to some kinds only matches entities that
+/// actually exist in those kinds (a workflow-only entity must not boost a memory recall).
 #[derive(Debug, Default)]
 pub struct EntityRegistry {
     known: HashSet<String>,
+    by_kind: std::collections::HashMap<String, HashSet<String>>,
     compiled: Option<Regex>,
+    compiled_by_kind: std::collections::HashMap<String, Regex>,
 }
 
 impl EntityRegistry {
@@ -135,18 +140,31 @@ impl EntityRegistry {
 
     pub fn clear(&mut self) {
         self.known.clear();
+        self.by_kind.clear();
         self.compiled = None;
+        self.compiled_by_kind.clear();
     }
 
     pub fn add(&mut self, values: &[String]) -> usize {
+        self.add_for_kind(None, values)
+    }
+
+    /// Register entities, optionally tagged with the kind of the node they came from.
+    pub fn add_for_kind(&mut self, kind: Option<&str>, values: &[String]) -> usize {
         let mut added = 0;
         for raw in values {
             let token = normalize_entity(raw);
             if token.chars().count() < 2 || is_noise(&token) {
                 continue;
             }
-            if self.known.insert(token) {
+            if self.known.insert(token.clone()) {
                 added += 1;
+            }
+            if let Some(k) = kind {
+                let bucket = self.by_kind.entry(k.to_string()).or_default();
+                if bucket.insert(token) {
+                    self.compiled_by_kind.remove(k);
+                }
             }
         }
         if added > 0 {
@@ -155,31 +173,28 @@ impl EntityRegistry {
         added
     }
 
-    fn ensure_compiled(&mut self) {
-        if self.compiled.is_some() || self.known.is_empty() {
-            return;
+    fn compile(terms: &HashSet<String>) -> Option<Regex> {
+        if terms.is_empty() {
+            return None;
         }
-        let mut terms: Vec<&str> = self.known.iter().map(String::as_str).collect();
-        terms.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        let joined = terms
+        let mut list: Vec<&str> = terms.iter().map(String::as_str).collect();
+        list.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        let joined = list
             .into_iter()
             .map(regex::escape)
             .collect::<Vec<_>>()
             .join("|");
-        if let Ok(re) = Regex::new(&format!(r"(?i)(?:^|[^\w])({})(?:$|[^\w])", joined)) {
-            self.compiled = Some(re);
-        }
+        Regex::new(&format!(r"(?i)(?:^|[^\w])({})(?:$|[^\w])", joined)).ok()
     }
 
-    /// Match known collection entities inside a user query without mutating non-alphanumeric boundaries.
-    pub fn match_query(&mut self, query: &str) -> Vec<String> {
-        if query.trim().is_empty() || self.known.is_empty() {
-            return Vec::new();
+    fn ensure_compiled(&mut self) {
+        if self.compiled.is_some() || self.known.is_empty() {
+            return;
         }
-        self.ensure_compiled();
-        let Some(ref re) = self.compiled else {
-            return Vec::new();
-        };
+        self.compiled = Self::compile(&self.known);
+    }
+
+    fn scan(re: &Regex, query: &str) -> Vec<String> {
         let mut found = Vec::new();
         // Scan iteratively advancing past the matched group so overlapping boundary chars match cleanly.
         let mut offset = 0;
@@ -197,6 +212,45 @@ impl EntityRegistry {
             offset += inner.end();
         }
         found
+    }
+
+    /// Match known collection entities inside a user query without mutating non-alphanumeric boundaries.
+    pub fn match_query(&mut self, query: &str) -> Vec<String> {
+        if query.trim().is_empty() || self.known.is_empty() {
+            return Vec::new();
+        }
+        self.ensure_compiled();
+        let Some(ref re) = self.compiled else {
+            return Vec::new();
+        };
+        Self::scan(re, query)
+    }
+
+    /// Match entities restricted to the given kinds. `None`/empty falls back to the global set.
+    pub fn match_query_for_kinds(&mut self, query: &str, kinds: Option<&[String]>) -> Vec<String> {
+        let Some(kinds) = kinds.filter(|k| !k.is_empty()) else {
+            return self.match_query(query);
+        };
+        if query.trim().is_empty() {
+            return Vec::new();
+        }
+        let mut key_parts: Vec<&str> = kinds.iter().map(String::as_str).collect();
+        key_parts.sort_unstable();
+        let key = key_parts.join(",");
+        if !self.compiled_by_kind.contains_key(&key) {
+            let mut union: HashSet<String> = HashSet::new();
+            for k in &key_parts {
+                if let Some(bucket) = self.by_kind.get(*k) {
+                    union.extend(bucket.iter().cloned());
+                }
+            }
+            let Some(re) = Self::compile(&union) else {
+                return Vec::new();
+            };
+            self.compiled_by_kind.insert(key.clone(), re);
+        }
+        let re = self.compiled_by_kind.get(&key).expect("just inserted");
+        Self::scan(re, query)
     }
 }
 

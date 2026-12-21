@@ -3,13 +3,13 @@ use crate::engine::KaedeMemory;
 use crate::entities::{extract_identifiers, merge_entities};
 use crate::ids::{content_hash, point_id_for};
 use crate::types::{
-    BackendFilter, BackendPoint, RecallHit, RecallRequest, WorkflowMatch, WorkflowOptimizeRequest,
-    WorkflowSaveRequest, WorkflowSaveResult,
+    BackendFilter, BackendPoint, RecallHit, RecallRequest, Verify, WorkflowMatch,
+    WorkflowOptimizeRequest, WorkflowSaveRequest, WorkflowSaveResult,
 };
 use anyhow::bail;
 use chrono::Utc;
 use serde_json::{Map, Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 const MAX_WORKFLOW_STEPS: usize = 24;
 const MAX_WORKFLOW_OBS: usize = 16;
@@ -87,6 +87,37 @@ fn merge_unique(existing: Vec<String>, additions: Vec<String>, max_items: usize)
         merged.drain(0..keep_from);
     }
     merged
+}
+
+/// Build the text that gets embedded for a workflow: title + trigger + step titles.
+///
+/// The body (checks, observations, avoid rules) is deliberately excluded: the vector must
+/// represent *when* the workflow applies so semantic recall can pick the right candidate from
+/// thousands, and the body is only paid for when the workflow is actually used.
+pub fn workflow_descriptor(title: &str, trigger: &str, steps: &[String]) -> String {
+    let mut parts = Vec::new();
+    parts.push(title.trim().to_string());
+    if !trigger.trim().is_empty() {
+        parts.push(trigger.trim().to_string());
+    }
+    let step_titles: Vec<String> = steps
+        .iter()
+        .take(12)
+        .map(|s| {
+            let clean = s.trim();
+            let chars: Vec<char> = clean.chars().collect();
+            if chars.len() > 90 {
+                chars[..90].iter().collect::<String>().trim_end().to_string()
+            } else {
+                clean.to_string()
+            }
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !step_titles.is_empty() {
+        parts.push(step_titles.join(" · "));
+    }
+    parts.join("\n")
 }
 
 pub fn render_workflow_summary(title: &str, steps_count: usize, revision: u64) -> String {
@@ -217,15 +248,33 @@ pub(crate) fn workflow_match_from_payload(
         .get("workflow_runs")
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
+    let trigger = payload
+        .get("workflow_trigger")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let verified_rev = payload
+        .get("workflow_verified_rev")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let last_verified_at = payload
+        .get("workflow_last_verified_at")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
     WorkflowMatch {
         id: id.to_string(),
         kind,
         title,
         score,
+        trigger,
         steps_count,
         revision,
+        verified_rev,
+        last_verified_at,
         runs,
-        text: text_fallback.to_string(),
+        // Headers only: the body is fetched on demand via `workflow(action="get")`.
+        text: String::new(),
     }
 }
 
@@ -259,6 +308,32 @@ fn title_overlap(a: &str, b: &str) -> f32 {
 }
 
 impl KaedeMemory {
+    /// Fetch a single workflow with its full body (steps, observations, avoid rules).
+    /// This is the only path that returns the body: preflight/find surface headers only.
+    pub async fn get_workflow(&self, id: &str) -> anyhow::Result<Option<WorkflowMatch>> {
+        self.ensure_ready().await?;
+        let mut points = self
+            .backend
+            .retrieve(&self.cfg.collection, &[id.to_string()])
+            .await?;
+        let Some(point) = points.pop() else {
+            return Ok(None);
+        };
+        if Self::is_dead(&point.payload) {
+            return Ok(None);
+        }
+        let text = point
+            .payload
+            .get("text")
+            .or_else(|| point.payload.get("document"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let mut m = workflow_match_from_payload(&point.id, 1.0, &point.payload, &text);
+        m.text = text;
+        Ok(Some(m))
+    }
+
     /// Search saved `workflow` and legacy `procedure` memories matching `query`.
     pub async fn find_workflows(
         &self,
@@ -268,7 +343,7 @@ impl KaedeMemory {
         let req = RecallRequest {
             query: Some(query.trim().to_string()),
             kinds: Some(vec!["workflow".to_string(), "procedure".to_string()]),
-            limit: limit.clamp(1, 10),
+            limit: limit.max(1),
             max_chars: 6000,
             ..Default::default()
         };
@@ -279,7 +354,7 @@ impl KaedeMemory {
     /// List active `workflow` (and legacy `procedure`) nodes sorted by most recently updated/used.
     pub async fn list_workflows(&self, limit: usize) -> anyhow::Result<Vec<WorkflowMatch>> {
         self.ensure_ready().await?;
-        let cap = limit.clamp(1, 50);
+        let cap = limit.max(1);
         let filter = BackendFilter {
             kinds: vec!["workflow".to_string(), "procedure".to_string()],
             status: Some("active".to_string()),
@@ -390,10 +465,10 @@ impl KaedeMemory {
 
         let extracted = extract_identifiers(&format!("{title} {trigger} {body}"));
         let entities = merge_entities(&req.entities, &extracted);
-        let mut tags = normalize_items(req.tags, 16, 48, false);
-        if !tags.iter().any(|t| t.eq_ignore_ascii_case("workflow")) {
-            tags.push("workflow".to_string());
-        }
+        // NOTE: the generic "workflow" tag is intentionally NOT injected here. `kind` already
+        // identifies the node, and a tag shared by every workflow made `tag_overlap` match any
+        // prompt containing the word "workflow" (false positives on unrelated tasks).
+        let tags = normalize_items(req.tags, 16, 48, false);
 
         let mut payload = Map::new();
         payload.insert("kind".into(), json!("workflow"));
@@ -435,10 +510,13 @@ impl KaedeMemory {
             payload.insert("project".into(), json!(proj.trim()));
         }
 
-        let embed_head: String = body.chars().take(1200).collect();
+        // The vector represents WHEN the workflow applies, not what its body says: title +
+        // trigger + step titles. The body (steps with checks, observations, avoid) stays in the
+        // payload and is only served on demand, so 1000 workflows cost ~3 short headers per recall.
+        let descriptor = workflow_descriptor(&title, &trigger, &steps);
         let vector = self
             .embedder
-            .embed_one(&format!("{summary}\n{trigger}\n{embed_head}"), EmbedKind::Document)
+            .embed_one(&descriptor, EmbedKind::Document)
             .await?;
 
         let related = self
@@ -448,7 +526,7 @@ impl KaedeMemory {
         self.backend
             .upsert(&self.cfg.collection, &point_id, vector, payload)
             .await?;
-        self.registry.lock().await.add(&entities);
+        self.registry.lock().await.add_for_kind(Some("workflow"), &entities);
         self.invalidate_caches().await;
 
         Ok(WorkflowSaveResult {
@@ -580,10 +658,7 @@ impl KaedeMemory {
             merge_entities(&existing, &extracted)
         };
         if let Some(ref new_tags) = req.tags {
-            let mut tags = normalize_items(new_tags.clone(), 16, 48, false);
-            if !tags.iter().any(|t| t.eq_ignore_ascii_case("workflow")) {
-                tags.push("workflow".to_string());
-            }
+            let tags = normalize_items(new_tags.clone(), 16, 48, false);
             payload.insert("tags".into(), json!(tags));
         }
 
@@ -606,16 +681,19 @@ impl KaedeMemory {
             payload.insert("workflow_last_change".into(), json!(change));
         }
 
-        let embed_head: String = body.chars().take(1200).collect();
+        // The vector represents WHEN the workflow applies, not what its body says: title +
+        // trigger + step titles. The body (steps with checks, observations, avoid) stays in the
+        // payload and is only served on demand, so 1000 workflows cost ~3 short headers per recall.
+        let descriptor = workflow_descriptor(&title, &trigger, &steps);
         let vector = self
             .embedder
-            .embed_one(&format!("{summary}\n{trigger}\n{embed_head}"), EmbedKind::Document)
+            .embed_one(&descriptor, EmbedKind::Document)
             .await?;
 
         self.backend
             .upsert(&self.cfg.collection, &req.id, vector, payload)
             .await?;
-        self.registry.lock().await.add(&entities);
+        self.registry.lock().await.add_for_kind(Some("workflow"), &entities);
         self.invalidate_caches().await;
 
         Ok(Some(WorkflowSaveResult {
@@ -630,7 +708,106 @@ impl KaedeMemory {
         }))
     }
 
-    /// Increment execution counter on a workflow or procedure when executed cleanly.
+    /// Store per-step deterministic checks for a workflow (aligned with `workflow_steps`).
+    /// Kept separate from the save/optimize request structs so existing callers stay unchanged.
+    pub async fn set_workflow_verifies(
+        &self,
+        id: &str,
+        verifies: &[Option<Verify>],
+    ) -> anyhow::Result<bool> {
+        self.ensure_ready().await?;
+        let mut points = self
+            .backend
+            .retrieve(&self.cfg.collection, &[id.to_string()])
+            .await?;
+        if points.pop().is_none() {
+            return Ok(false);
+        }
+        let mut patch = Map::new();
+        patch.insert("workflow_verifies".into(), json!(verifies));
+        self.backend
+            .set_payload(&self.cfg.collection, id, patch)
+            .await?;
+        self.invalidate_caches().await;
+        Ok(true)
+    }
+
+    /// Read the per-step deterministic checks of a workflow (empty when none were declared).
+    pub async fn get_workflow_verifies(&self, id: &str) -> anyhow::Result<Vec<Option<Verify>>> {
+        self.ensure_ready().await?;
+        let mut points = self
+            .backend
+            .retrieve(&self.cfg.collection, &[id.to_string()])
+            .await?;
+        let Some(point) = points.pop() else {
+            return Ok(Vec::new());
+        };
+        let raw = point
+            .payload
+            .get("workflow_verifies")
+            .cloned()
+            .unwrap_or(Value::Null);
+        Ok(serde_json::from_value(raw).unwrap_or_default())
+    }
+
+    /// Confirm that a workflow served 100% exactly as written.
+    ///
+    /// This is the ONLY thing a clean run does: it stamps `workflow_verified_rev = revision` and
+    /// `workflow_last_verified_at`. It never edits steps, observations, avoid rules or trigger.
+    /// Idempotent: confirming twice is a no-op.
+    pub async fn confirm_workflow(&self, id: &str) -> anyhow::Result<Option<u64>> {
+        self.ensure_ready().await?;
+        let mut points = self
+            .backend
+            .retrieve(&self.cfg.collection, &[id.to_string()])
+            .await?;
+        let Some(point) = points.pop() else {
+            return Ok(None);
+        };
+        let revision = point
+            .payload
+            .get("workflow_revision")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1);
+        let mut patch = Map::new();
+        patch.insert("workflow_verified_rev".into(), json!(revision));
+        patch.insert(
+            "workflow_last_verified_at".into(),
+            json!(Utc::now().to_rfc3339()),
+        );
+        self.backend
+            .set_payload(&self.cfg.collection, id, patch)
+            .await?;
+        self.invalidate_caches().await;
+        Ok(Some(revision))
+    }
+
+    /// Mark a workflow as deprecated so it stops being offered by preflight/find.
+    pub async fn deprecate_workflow(&self, id: &str, reason: &str) -> anyhow::Result<bool> {
+        self.ensure_ready().await?;
+        let mut points = self
+            .backend
+            .retrieve(&self.cfg.collection, &[id.to_string()])
+            .await?;
+        if points.pop().is_none() {
+            return Ok(false);
+        }
+        let mut patch = Map::new();
+        patch.insert("status".into(), json!("deprecated"));
+        patch.insert("deprecated".into(), json!(true));
+        patch.insert("updated_at".into(), json!(Utc::now().to_rfc3339()));
+        if !reason.trim().is_empty() {
+            patch.insert("workflow_last_change".into(), json!(reason.trim()));
+        }
+        self.backend
+            .set_payload(&self.cfg.collection, id, patch)
+            .await?;
+        self.invalidate_caches().await;
+        Ok(true)
+    }
+
+    /// Legacy execution counter. Kept for API compatibility only: nothing increments it anymore
+    /// (usage is confirmed explicitly with `confirm_workflow`).
     pub async fn record_workflow_run(&self, id: &str) -> anyhow::Result<bool> {
         self.ensure_ready().await?;
         let mut points = self
@@ -757,12 +934,20 @@ mod tests {
         assert_eq!(saved.revision, 1);
 
         // Short 2-word Spanish prompt must surface the workflow via preflight.
-        let pf = mem.preflight("user", "búscame trabajo").await;
+        let pf = mem.preflight("user", "búscame trabajo", None).await;
         assert!(pf.is_some(), "short actionable prompt must match workflow");
         let pf = pf.unwrap();
         assert!(!pf.matched_workflows.is_empty());
         assert_eq!(pf.matched_workflows[0].id, saved.id);
-        assert!(pf.block.contains("Consultar portales de empleo"));
+        // Headers only: the recall surfaces title/trigger/steps/rev, never the body.
+        assert!(pf.block.contains("Barrido de ofertas laborales"));
+        assert!(!pf.block.contains("Consultar portales de empleo"));
+        assert_eq!(pf.matched_workflows[0].steps_count, 4);
+        assert_eq!(pf.matched_workflows[0].revision, 1);
+        assert!(!pf.matched_workflows[0].trigger.is_empty());
+        // The body is fetched on demand.
+        let full = mem.get_workflow(&saved.id).await.unwrap().unwrap();
+        assert!(full.text.contains("Consultar portales de empleo"));
 
         // Optimize workflow: minimize from 4 -> 3 steps and add an observation + avoid note.
         let opt = mem
@@ -893,7 +1078,7 @@ mod tests {
             .unwrap();
 
         let pf = mem
-            .preflight("user", "búscame trabajo")
+            .preflight("user", "búscame trabajo", None)
             .await
             .expect("must match workflow on short prompt");
         assert_eq!(pf.matched_workflows[0].id, wf.id);

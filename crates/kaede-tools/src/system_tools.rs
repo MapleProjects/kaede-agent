@@ -76,7 +76,7 @@ pub fn tool_definitions() -> Vec<(&'static str, &'static str, Value)> {
                 "properties": {
                     "path": { "type": "string", "description": "Ruta del fichero (soporta `~/`)." },
                     "filter": { "type": "string", "description": "Filtro opcional (subcadena) sobre nombre o firma del símbolo." },
-                    "limit": { "type": "integer", "description": "Máximo de símbolos a mostrar (default 150, max 400)." }
+                    "limit": { "type": "integer", "description": "Máximo de símbolos a mostrar (default 150, sin tope superior)." }
                 },
                 "required": ["path"]
             }),
@@ -347,7 +347,7 @@ fn file_outline(args: &Value, cwd: &Path) -> Result<String> {
         .get("limit")
         .and_then(|v| v.as_u64())
         .unwrap_or(150)
-        .clamp(1, 400) as usize;
+        .max(1) as usize;
 
     let mut out = format!(
         "{} — {} líneas\n\n",

@@ -6,14 +6,16 @@ pub mod embeddings;
 pub mod engine;
 pub mod entities;
 pub mod ids;
+pub mod rules;
 pub mod types;
 pub mod vault;
 pub mod workflow;
 
 pub use engine::{KaedeMemory, PreflightOutput};
+pub use rules::{RULES_LIMIT, Rule, render_rules_block};
 pub use types::{
-    DeleteRequest, MemoryKind, MemoryStats, RecallHit, RecallRequest, UpdateRequest,
-    WorkflowMatch, WorkflowOptimizeRequest, WorkflowSaveRequest, WorkflowSaveResult,
+    DeleteRequest, MemoryKind, MemoryStats, RecallHit, RecallRequest, UpdateRequest, Verify,
+    WorkflowMatch, WorkflowOptimizeRequest, WorkflowSaveRequest, WorkflowSaveResult, WorkflowStep,
     WriteCandidate, WriteRequest, WriteResult,
 };
 pub use vault::{

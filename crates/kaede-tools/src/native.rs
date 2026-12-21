@@ -766,20 +766,10 @@ fn spawn_pipe_reader<R: AsyncRead + Unpin + Send + 'static>(
                 continue;
             }
             let mut guard = out.lock().await;
-            if guard.len() < MAX_TOOL_OUTPUT_BYTES {
-                guard.push_str(&text);
-            }
+            guard.push_str(&text);
         }
     })
 }
-
-/// Tope duro de salida cruda que se acumula por comando. Se recorta despues al
-/// presupuesto del modelo en `format_completed_output`.
-const MAX_TOOL_OUTPUT_BYTES: usize = 256_000;
-
-/// Presupuesto de caracteres que ve el modelo. Por encima de esto el resultado
-/// se recorta por el medio (cabeza + cola) en vez de volcar megabytes al contexto.
-const MODEL_OUTPUT_BUDGET_CHARS: usize = 24_000;
 
 /// Convierte bytes crudos de un pipe en texto apto para el contexto del modelo.
 ///
@@ -833,24 +823,11 @@ fn strip_ansi_and_control(input: &str) -> String {
     out
 }
 
-/// Recorta la salida al presupuesto del modelo conservando cabeza y cola.
-/// La cola importa porque los errores suelen salir al final.
+/// Sin tope: la salida completa del comando llega al modelo. El contexto de
+/// deepseek-v4.1 es de 1M tokens, así que recortar por presupuesto solo perdía
+/// información. Se conserva la función para no romper la API pública.
 pub fn clip_for_model(text: &str) -> String {
-    let total = text.chars().count();
-    if total <= MODEL_OUTPUT_BUDGET_CHARS {
-        return text.to_string();
-    }
-    let head_budget = MODEL_OUTPUT_BUDGET_CHARS * 2 / 5;
-    let tail_budget = MODEL_OUTPUT_BUDGET_CHARS - head_budget;
-    let head: String = text.chars().take(head_budget).collect();
-    let tail: String = text
-        .chars()
-        .skip(total - tail_budget)
-        .collect::<String>();
-    format!(
-        "{head}\n\n[... {omitted} caracteres omitidos de {total} totales. Acota la salida (head/tail/grep/wc) para ver el resto ...]\n\n{tail}",
-        omitted = total - head_budget - tail_budget
-    )
+    text.to_string()
 }
 
 /// Mata un proceso y sus hijos.
@@ -1013,9 +990,10 @@ pub fn read_file_range(
         (lines.len().saturating_sub(n) + 1, lines.len())
     } else {
         let s = start_line.unwrap_or(1).max(1);
-        let e = end_line
-            .unwrap_or_else(|| (s + 399).min(lines.len()))
-            .min(lines.len());
+        // Sin tope por defecto: si no se pasa `end_line`, se lee hasta el final del
+        // archivo. El contexto del modelo es de 1M tokens, así que recortar a 400
+        // líneas solo obligaba a pedir el resto en una segunda llamada.
+        let e = end_line.unwrap_or(lines.len()).min(lines.len());
         (s, e)
     };
 
@@ -1479,7 +1457,7 @@ pub fn find_files_with_options(root: &Path, opts: &FindFilesOptions) -> anyhow::
         .transpose()
         .context("invalid search pattern")?;
 
-    let limit = opts.limit.clamp(1, 500);
+    let limit = opts.limit.max(1);
     let mut results = Vec::new();
     let mut builder = WalkBuilder::new(root);
     builder
@@ -1492,7 +1470,7 @@ pub fn find_files_with_options(root: &Path, opts: &FindFilesOptions) -> anyhow::
             !crate::codebase_engine::is_ignored_dir(&name)
         });
     if let Some(depth) = opts.max_depth {
-        builder.max_depth(Some(depth.clamp(1, 20)));
+        builder.max_depth(Some(depth.max(1)));
     }
 
     let mut truncated = false;
@@ -1603,6 +1581,44 @@ pub fn grep_search_with_options(root: &Path, opts: &GrepOptions) -> anyhow::Resu
     if !root.exists() {
         bail!("grep path does not exist: {}", root.display());
     }
+    let out = grep_search_once(root, opts)?;
+    // Literal search that finds nothing on a pattern which clearly looks like a regex
+    // (`a|b`, `fn .*foo`, `\bword\b`, `[abc]`) is almost always a forgotten `regex: true`.
+    // Retry once as regex instead of making the caller burn a second call.
+    if out == "No matches found." && !opts.is_regex && looks_like_regex(&opts.pattern) {
+        let mut retry = opts.clone();
+        retry.is_regex = true;
+        if let Ok(as_regex) = grep_search_once(root, &retry)
+            && as_regex != "No matches found."
+        {
+            return Ok(format!(
+                "[auto-regex: literal pattern '{}' had no matches; retried as regex]\n{as_regex}",
+                opts.pattern
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// Heuristic: does this literal pattern contain regex syntax that a user almost certainly
+/// meant as a regex? Conservative on purpose so plain text with dots/parens is not retried.
+fn looks_like_regex(pattern: &str) -> bool {
+    if pattern.contains('|') || pattern.contains(".*") || pattern.contains(".+") {
+        return true;
+    }
+    if pattern.contains("\\b") || pattern.contains("\\d") || pattern.contains("\\w") || pattern.contains("\\s") {
+        return true;
+    }
+    if pattern.contains('[') && pattern.contains(']') {
+        return true;
+    }
+    if pattern.starts_with('^') || pattern.ends_with('$') {
+        return true;
+    }
+    false
+}
+
+fn grep_search_once(root: &Path, opts: &GrepOptions) -> anyhow::Result<String> {
     let regex_src = if opts.is_regex {
         opts.pattern.clone()
     } else {
@@ -1613,7 +1629,7 @@ pub fn grep_search_with_options(root: &Path, opts: &GrepOptions) -> anyhow::Resu
         .build()
         .context("invalid regex")?;
 
-    let limit = opts.limit.clamp(1, 500);
+    let limit = opts.limit.max(1);
     let ctx = opts.context_lines.min(10);
     let mut hits: VecDeque<String> = VecDeque::with_capacity(limit + 1);
     let mut total_matches = 0usize;
@@ -2038,12 +2054,13 @@ mod tests {
 
     #[test]
     fn clip_for_model_keeps_head_and_tail_under_budget() {
+        // Sin tope: la salida completa llega al modelo, sin recorte por el medio.
         let big = "A".repeat(10_000) + &"B".repeat(10_000) + &"C".repeat(10_000);
         let clipped = clip_for_model(&big);
-        assert!(clipped.chars().count() < big.chars().count());
+        assert_eq!(clipped.chars().count(), big.chars().count());
         assert!(clipped.starts_with("AAAA"));
         assert!(clipped.ends_with("CCCC"));
-        assert!(clipped.contains("caracteres omitidos"));
+        assert!(!clipped.contains("caracteres omitidos"));
     }
 
     #[test]
@@ -2139,6 +2156,14 @@ mod tests {
         let bin_err = read_file_range(&bin, None, None, None).unwrap_err().to_string();
         assert!(bin_err.contains("ELF"), "{bin_err}");
 
+        // Sin end_line se lee el archivo completo: no hay tope de 400 líneas.
+        let big = dir.join("big.txt");
+        let body: String = (1..=900).map(|i| format!("linea {i}\n")).collect();
+        write_file_content(&big, &body, false).unwrap();
+        let full = read_file_range(&big, None, None, None).unwrap();
+        assert!(full.contains("Showing lines 1-900 of 900"), "{full}");
+        assert!(full.contains("900: linea 900"), "{full}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2174,6 +2199,42 @@ mod tests {
         assert!(res.contains("4- mid"), "{res}");
         assert!(res.contains("6- last"), "{res}");
         assert!(res.contains("Showing last 1 of 2"), "{res}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grep_search_retries_regex_like_literal_as_regex() {
+        let dir = std::env::temp_dir().join(format!("kaede-grep-regex-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rs_file = dir.join("sample.rs");
+        write_file_content(&rs_file, "fn alpha() {}\nfn beta() {}\n", false).unwrap();
+
+        // Literal search for a regex-shaped pattern finds nothing, so it must auto-retry as regex.
+        let res = grep_search_with_options(
+            &dir,
+            &GrepOptions {
+                pattern: "fn (alpha|beta)".to_string(),
+                is_regex: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(res.contains("auto-regex"), "{res}");
+        assert!(res.contains("fn alpha()"), "{res}");
+        assert!(res.contains("fn beta()"), "{res}");
+
+        // A plain literal with no regex syntax must NOT be retried.
+        let plain = grep_search_with_options(
+            &dir,
+            &GrepOptions {
+                pattern: "gamma".to_string(),
+                is_regex: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(plain, "No matches found.");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

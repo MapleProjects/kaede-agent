@@ -75,11 +75,12 @@ pub fn tool_definitions() -> Vec<(&'static str, &'static str, Value)> {
         (
             "search_graph",
             "Busca símbolos en el grafo por nombre o firma (BM25). Devuelve nombre, tipo, \
-             fichero:líneas y qualified_name. Mucho más barato que grep para localizar código.",
+             fichero:líneas y qualified_name. Mucho más barato que grep para localizar código. \
+             Con varios términos exige que todos aparezcan (AND) y solo cae a OR si nada coincide.",
             json!({
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Términos de búsqueda." },
+                    "query": { "type": "string", "description": "Términos de búsqueda (todos deben aparecer; si no, se relaja a cualquiera)." },
                     "project": { "type": "string" },
                     "label": { "type": "string", "description": "Filtra por tipo: Function, Method, Struct, Class, Enum, Trait, Module, File, Constant." },
                     "limit": { "type": "integer", "description": "Máximo de resultados (default 20)." }

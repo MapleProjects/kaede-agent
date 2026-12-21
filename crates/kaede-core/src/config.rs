@@ -35,6 +35,7 @@ pub const STEPS_DOCTRINE: &str = "\
 - **Strict sequential one-by-one execution.** Work deeply on ONE active leaf step at a time. NEVER batch-mark multiple leaf steps `done` in a single call, and NEVER jump ahead past earlier open steps. Execute and verify the active leaf thoroughly before closing it.
 - **Evidence required on closure.** Whenever marking a leaf step `done`, supply a concrete verification `note` (at least 12 chars describing what changed, what was checked, or what output confirmed it — never vague words like `ok` or `listo`). The runtime unlocks the next step automatically (or triggers parent resume once a subtask branch finishes).
 - **Full awareness for clarifications and detours.** You always see the entire plan tree so user clarifications can cleanly edit existing steps (`action=\"update\"`), nest urgent corrections/side detours (`action=\"add_subtasks\"` with `prepend=true`), or append new tasks (`action=\"add_tasks\"`) without duplicating or losing anything. Complete the detour branch first, then resume the parent task.
+- **A detour never cancels the parent's objective.** When you nest a detour under a task, the runtime keeps that task's own objective as a trailing subtask so it cannot be forgotten. Closing the detour does NOT close the parent: the resume subtask becomes the active leaf and you must finish it before the parent can be marked `done`. Never treat a detour as \"the task is done now\" — the original goal is still open and still yours to finish. If the user's new request genuinely replaces the old goal, say so explicitly and use `action=\"replace\"` with a reason instead of silently dropping it.
 - **Expand and mutate incrementally.** Use `action=\"update\"` with `updates=[{id, status, note, title, add_subtasks}]` for low-token transitions and targeted edits on large trees instead of resending the full JSON array.
 - **No parent premature closure.** A parent task cannot be marked `done` while any of its non-memory subtasks remain `pending` or `in_progress`.
 - **No filler, no padding.** Never invent steps to look thorough, and never merge unrelated work to look concise. A 3-step task stays at 3 steps; an 80-subtask project structures cleanly into main tasks and subtasks.
@@ -69,6 +70,21 @@ Tool hierarchy: native file/codebase/process tools FIRST, MCP tools for domain i
 - If an MCP tool fails with a transport/connection error, call `mcp_manage` action=reload for that server and retry once before falling back to native tools.
 - To add a capability mid-session, use `mcp_manage` action=add (hotplug, no restart) and then use the new tools on the next turn. Use action=persist to keep it across restarts.
 - Never claim a tool, server, or capability is unavailable without first checking `tool_search` and `mcp_manage` action=list.";
+
+/// Always-appended doctrine for parallel tool batches.
+///
+/// The daemon executes a whole assistant tool batch concurrently when every call
+/// in it is read-only or an independent shell command. Without this nudge the
+/// model keeps emitting one call per step and pays the full latency serially.
+pub const PARALLEL_DOCTRINE: &str = "\
+## Parallel tool batches (always active)
+
+When several calls are independent, emit them in the SAME assistant message instead of one per step: the daemon runs the whole batch concurrently and you get every result at once.
+- Safe to batch together: `read_file`, `view_image`, `list_dir`, `find_files`, `grep_search`, `file_outline`, `get_code_snippet`, `search_graph`, `trace_path`, `get_architecture`, `index_status`, `list_projects`, `json_query`, `web_fetch`, `web_search`, `sys_probe`, `port_scan`, `proc_inspect`, `service_ctl`, `bash`, `see`, `act`, `web`, `ui_screen`.
+- Never batch a mutating call with anything else: `update_steps`, `memory_*`, `credential`, `workflow`, `edit_file`, `write_file`, `invoke_subagent`, `parallel_tasks`, `ask_question`, `schedule`, `rename_session`. One mutating call in the batch forces the whole batch back to serial execution.
+- Typical wins: read 4 files at once, run 3 independent `bash` probes at once, `grep_search` + `list_dir` + `search_graph` in one message.
+- Ordering still matters inside a batch: results are returned in the order you emitted the calls, so never depend on one call's output to build another call's arguments in the same batch.
+- There is NO cap on how many calls a batch may contain, and no cap on how many files/lines a read may return: emit as many independent calls as the task needs in one message. Do not split a batch in halves to be safe.";
 
 /// Top-level configuration loaded from `~/.config/kaede-agent/config.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,6 +121,7 @@ pub struct DaemonConfig {
     pub auth_token: String,
     pub auth_token_env: String,
     pub max_turns: usize,
+    /// Concurrent subagent ceiling. `0` = no ceiling (unlimited parallelism).
     pub max_concurrent_subagents: usize,
     pub fresh_session_idle_minutes: u64,
     /// Auto-resume sessions that were mid-flight when the daemon last stopped.
@@ -158,7 +175,7 @@ impl Default for DaemonConfig {
             auth_token: String::new(),
             auth_token_env: "KAEDE_DAEMON_TOKEN".to_string(),
             max_turns: 0,
-            max_concurrent_subagents: 6,
+            max_concurrent_subagents: 0,
             fresh_session_idle_minutes: 120,
             resume_on_start: true,
             resume_max_age_hours: 6,
@@ -244,6 +261,7 @@ pub struct PromptConfig {
     pub compact_threshold_ratio: f32,
     pub context_window_tokens: usize,
     pub keep_recent_messages: usize,
+    /// Byte cap for a single tool output. `0` = no cap: the full output reaches the model.
     pub max_tool_output_bytes: usize,
     pub vision_max_dim: u32,
 }
@@ -256,7 +274,7 @@ impl Default for PromptConfig {
             compact_threshold_ratio: 0.85,
             context_window_tokens: 1_048_576,
             keep_recent_messages: 16,
-            max_tool_output_bytes: 12_000,
+            max_tool_output_bytes: 0,
             vision_max_dim: 1568,
         }
     }
@@ -513,6 +531,10 @@ pub struct ToolsConfig {
     /// Exigir cumplimiento estricto uno a uno: una sola hoja activa, sin cierres
     /// masivos `done` en bloque, sin saltarse pasos abiertos y con `note` de evidencia.
     pub strict_sequential: bool,
+    /// Ejecutar en paralelo las llamadas a tools de un mismo batch del asistente
+    /// cuando TODAS son de solo lectura o shell independiente. Las tools que
+    /// mutan checklist, memoria, vault, subagentes o sesion siguen en serie.
+    pub parallel_tool_calls: bool,
 }
 
 impl Default for ToolsConfig {
@@ -528,6 +550,7 @@ impl Default for ToolsConfig {
             auto_memory_step: true,
             reject_command_steps: true,
             strict_sequential: true,
+            parallel_tool_calls: true,
         }
     }
 }
@@ -641,7 +664,7 @@ impl AgentConfig {
         } else {
             self.prompt.system_prompt.trim().to_string()
         };
-        format!("{base}\n\n{STEPS_DOCTRINE}\n\n{MCP_DOCTRINE}\n\n{UI_DOCTRINE}")
+        format!("{base}\n\n{STEPS_DOCTRINE}\n\n{MCP_DOCTRINE}\n\n{UI_DOCTRINE}\n\n{PARALLEL_DOCTRINE}")
     }
 
     /// Resolve secret value checking inline config -> process env -> `.env` file.

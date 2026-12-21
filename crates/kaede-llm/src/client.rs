@@ -429,6 +429,9 @@ pub fn build_payload(
     if !tools.is_empty() {
         body["tools"] = json!(tools);
         body["tool_choice"] = json!("auto");
+        // Explicitly allow the model to emit several tool calls in one assistant turn.
+        // Without this flag some OpenAI-compatible providers serialize to a single call.
+        body["parallel_tool_calls"] = json!(true);
     }
     body
 }
@@ -578,6 +581,7 @@ fn apply_sse_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::ToolFunctionSpec;
 
     #[test]
     fn degenerate_reasoning_loop_is_detected() {
@@ -604,6 +608,24 @@ mod tests {
     #[test]
     fn short_reasoning_is_never_flagged() {
         assert!(!reasoning_is_degenerate("Let me write.\nLet me write.\n"));
+    }
+
+    #[test]
+    fn build_payload_declares_parallel_tool_calls() {
+        let tools = vec![ToolDefinition {
+            kind: "function".into(),
+            function: ToolFunctionSpec {
+                name: "read_file".into(),
+                description: "read".into(),
+                parameters: json!({"type":"object"}),
+            },
+        }];
+        let body = build_payload("m", &[], &tools, 0.2, 1000);
+        assert_eq!(body["parallel_tool_calls"], json!(true));
+        assert_eq!(body["tool_choice"], json!("auto"));
+        // Sin tools no se declara nada de tool calling.
+        let bare = build_payload("m", &[], &[], 0.2, 1000);
+        assert!(bare.get("parallel_tool_calls").is_none());
     }
 
     #[test]

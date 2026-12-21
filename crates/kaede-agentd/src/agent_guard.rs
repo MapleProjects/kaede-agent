@@ -2,10 +2,34 @@
 
 use kaede_memory::PreflightOutput;
 use serde_json::Value;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 const WINDOW_CAP: usize = 10;
 const HINT_COOLDOWN_TOOLS: usize = 4;
+
+/// How many times the exact same call (tool + arguments) may repeat before the
+/// loop detector cuts the task. A hint is not enough: the agent read the hint
+/// and kept calling the same `bash` grep 1400 times, because `bash` is exempt
+/// from the duplicate-call dedup and nothing else stopped it.
+const LOOP_SAME_SIGNATURE: usize = 5;
+
+/// Same ceiling for the coarser action bucket (e.g. `bash:grep`), so a loop
+/// that varies the arguments slightly is caught too.
+const LOOP_SAME_BUCKET: usize = 12;
+
+/// A hard loop break: the agent repeated the same call (or the same action
+/// bucket) far past the point where a hint would help. The daemon stops the
+/// task and forces the agent to answer what it will do differently before it
+/// may call tools again.
+#[derive(Debug, Clone)]
+pub struct LoopBreak {
+    /// The repeated call signature or action bucket.
+    pub signature: String,
+    /// How many times it was seen before the break fired.
+    pub repeats: usize,
+    /// `identical call` or `same action`.
+    pub kind: &'static str,
+}
 
 #[derive(Debug, Clone)]
 struct ToolAttempt {
@@ -25,17 +49,86 @@ pub struct TurnProgressMonitor {
     pub consulted_memory: bool,
     pub wrote_memory: bool,
     pub wrote_workflow: bool,
+    /// True once the agent looked for a workflow this turn (`find`/`get`/`apply`/`none`).
+    pub workflow_consulted: bool,
+    /// True once a workflow was materialized into the checklist this turn.
+    pub workflow_applied: bool,
     pub failures_summary: Vec<String>,
     pub action_trace: Vec<String>,
+    /// Per-signature and per-bucket repeat counters for the loop detector.
+    sig_counts: HashMap<String, usize>,
+    bucket_counts: HashMap<String, usize>,
+    /// Set by `observe_tool` when a loop threshold is crossed; drained by the
+    /// daemon with `take_loop_break`.
+    pending_loop: Option<LoopBreak>,
+    /// How many times the loop detector has cut this turn.
+    pub loop_breaks: usize,
 }
 
 impl TurnProgressMonitor {
     pub fn new(preflight: Option<&PreflightOutput>) -> Self {
+        // Surfacing candidates in preflight is NOT a consultation: the agent still has to
+        // decide explicitly (`apply` the matching workflow or `none`). Counting the preflight
+        // as consulted silently disabled the planning gate and the runtime nudge, which is
+        // exactly why saved workflows were ignored unless the user asked for them.
         Self {
             consulted_memory: preflight.is_some(),
+            workflow_consulted: false,
             tools_since_hint: HINT_COOLDOWN_TOOLS,
             ..Default::default()
         }
+    }
+
+    /// Count this call towards the loop detector and return a break when the
+    /// same call or the same action bucket has been repeated too often. The
+    /// counters for that key are reset so the gate does not fire on every
+    /// subsequent call.
+    fn note_for_loop(&mut self, tool_name: &str, raw_args: &str, bucket: &str) -> Option<LoopBreak> {
+        let sig = format!("{tool_name}:{}", raw_args.trim());
+        let sig_n = {
+            let e = self.sig_counts.entry(sig.clone()).or_insert(0);
+            *e += 1;
+            *e
+        };
+        let bucket_n = {
+            let e = self.bucket_counts.entry(bucket.to_string()).or_insert(0);
+            *e += 1;
+            *e
+        };
+        if sig_n >= LOOP_SAME_SIGNATURE {
+            self.sig_counts.insert(sig.clone(), 0);
+            self.bucket_counts.insert(bucket.to_string(), 0);
+            self.loop_breaks += 1;
+            return Some(LoopBreak {
+                signature: sig,
+                repeats: sig_n,
+                kind: "identical call",
+            });
+        }
+        if bucket_n >= LOOP_SAME_BUCKET {
+            self.sig_counts.insert(sig, 0);
+            self.bucket_counts.insert(bucket.to_string(), 0);
+            self.loop_breaks += 1;
+            return Some(LoopBreak {
+                signature: bucket.to_string(),
+                repeats: bucket_n,
+                kind: "same action",
+            });
+        }
+        None
+    }
+
+    /// Drain a loop break detected by the last `observe_tool` call.
+    pub fn take_loop_break(&mut self) -> Option<LoopBreak> {
+        self.pending_loop.take()
+    }
+
+    /// Forget the repeat counters once the agent justified its next step, so
+    /// the same call is allowed again from a clean slate.
+    pub fn reset_loop_counters(&mut self) {
+        self.sig_counts.clear();
+        self.bucket_counts.clear();
+        self.pending_loop = None;
     }
 
     /// Inspect a completed tool call and optionally emit a runtime progress/research escalation hint.
@@ -75,8 +168,24 @@ impl TurnProgressMonitor {
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
                     match action {
-                        "find" | "list" => self.consulted_memory = true,
-                        "save" | "optimize" | "record_run" => {
+                        "find" | "list" => {
+                            self.consulted_memory = true;
+                            self.workflow_consulted = true;
+                        }
+                        "get" => {
+                            self.consulted_memory = true;
+                            self.workflow_consulted = true;
+                        }
+                        "apply" => {
+                            self.consulted_memory = true;
+                            self.workflow_consulted = true;
+                            self.workflow_applied = true;
+                        }
+                        "none" => {
+                            self.consulted_memory = true;
+                            self.workflow_consulted = true;
+                        }
+                        "save" | "optimize" | "revise" | "confirm" | "deprecate" | "record_run" => {
                             self.wrote_workflow = true;
                             self.wrote_memory = true;
                         }
@@ -142,6 +251,10 @@ impl TurnProgressMonitor {
         let failed = !out_ok || bash_err_code.is_some();
         let external_error = failed && has_external_error_signal(out_text);
         let bucket = normalize_action_bucket(tool_name, &parsed);
+
+        if let Some(lb) = self.note_for_loop(tool_name, raw_args, &bucket) {
+            self.pending_loop = Some(lb);
+        }
 
         if self.action_trace.len() < 24 {
             let status = if failed { "FAIL" } else { "OK" };
@@ -221,6 +334,19 @@ impl TurnProgressMonitor {
 
         None
     }
+}
+
+/// The message the daemon injects when the loop detector cuts a task. It must
+/// name the repeated call and demand an explicit answer before tools resume.
+pub fn build_loop_break_message(lb: &LoopBreak) -> String {
+    format!(
+        "[System Loop Detector] Task cut: the {kind} '{sig}' was repeated {repeats} times with no progress. \
+         Tools are blocked until you answer: what will you do differently next, and why will it work? \
+         Reply with that plan (no tool calls) and the task will resume.",
+        kind = lb.kind,
+        sig = lb.signature,
+        repeats = lb.repeats
+    )
 }
 
 pub fn bash_nonzero_exit(out_text: &str) -> Option<i32> {
@@ -340,7 +466,18 @@ pub fn build_turn_memory_gate(
         return None;
     }
     if let Some(pf) = preflight {
-        let mut out = format!("<kaede_memory>\n{}\n</kaede_memory>", pf.block);
+        let mut out = String::new();
+        // Rules go FIRST: they are constraints the user said must always hold
+        // while their workflow is in play, so they must not depend on the
+        // prompt resembling them. There are no global rules — a rule only
+        // reaches this point when one of its workflows is active.
+        if !pf.rules.is_empty() {
+            out.push_str(&kaede_memory::render_rules_block(&pf.rules));
+            out.push('\n');
+        }
+        if !pf.block.is_empty() {
+            out.push_str(&format!("<kaede_memory>\n{}\n</kaede_memory>", pf.block));
+        }
         if is_human_turn {
             let active_wfs: Vec<_> = pf
                 .matched_workflows
@@ -363,7 +500,10 @@ pub fn build_turn_memory_gate(
                 out.push_str(&format!(
                     "\n<kaede_workflow_directive>\n\
                      Candidate workflow match(es) retrieved:\n{}\n\
-                     Verify FIRST whether a listed workflow actually matches this request. If unrelated, ignore it silently without mentioning or repeating that it is a false positive. \
+                     Decide explicitly BEFORE planning: if one of these workflows matches the request, call `workflow(action=\"apply\", id=\"...\")` so its steps become the checklist (do not retype them by hand). \
+                     If none matches, call `workflow(action=\"none\", reason=\"...\")`. \
+                     A plan with 3+ actionable nodes is rejected until one of those two calls happens. \
+                     If unrelated, ignore it silently without mentioning or repeating that it is a false positive. \
                      Only if genuinely relevant, follow its steps in `update_steps` while avoiding listed pitfalls, and optimize/minimize steps with `workflow(action=\"optimize\", id=\"...\")` if you find shorter/better paths before finishing.\n\
                      </kaede_workflow_directive>",
                     wf_lines.join("\n")
@@ -503,6 +643,50 @@ mod tests {
     }
 
     #[test]
+    fn loop_detector_cuts_identical_call_and_requires_plan() {
+        let mut mon = TurnProgressMonitor::new(None);
+        let args = r#"{"command":"grep -n foo bar.rs"}"#;
+        for _ in 0..LOOP_SAME_SIGNATURE - 1 {
+            // The soft hint may fire earlier; only the hard break matters here.
+            mon.observe_tool("bash", args, true, "exit_code: 0\nfoo");
+            assert!(mon.take_loop_break().is_none());
+        }
+        mon.observe_tool("bash", args, true, "exit_code: 0\nfoo");
+        let lb = mon
+            .take_loop_break()
+            .expect("5th identical call must cut the task");
+        assert_eq!(lb.kind, "identical call");
+        assert_eq!(lb.repeats, LOOP_SAME_SIGNATURE);
+        let msg = build_loop_break_message(&lb);
+        assert!(msg.contains("Task cut"), "{msg}");
+        assert!(msg.contains("what will you do differently"), "{msg}");
+
+        // After the agent answers, counters reset and the same call is allowed again.
+        mon.reset_loop_counters();
+        assert!(mon.take_loop_break().is_none());
+        mon.observe_tool("bash", args, true, "exit_code: 0\nfoo");
+        assert!(mon.take_loop_break().is_none());
+    }
+
+    #[test]
+    fn loop_detector_cuts_bucket_churn_with_varying_args() {
+        let mut mon = TurnProgressMonitor::new(None);
+        let mut fired = None;
+        for i in 0..LOOP_SAME_BUCKET {
+            // Same `bash:cargo build` bucket, different arguments each time.
+            let args = format!(r#"{{"command":"cargo build --release -j{i}"}}"#);
+            mon.observe_tool("bash", &args, true, "exit_code: 0\nok");
+            if let Some(lb) = mon.take_loop_break() {
+                fired = Some(lb);
+                break;
+            }
+        }
+        let lb = fired.expect("12 calls in the same bash:cargo build bucket must cut the task");
+        assert_eq!(lb.kind, "same action");
+        assert_eq!(lb.repeats, LOOP_SAME_BUCKET);
+    }
+
+    #[test]
     fn turn_memory_gate_handles_workflow_match_and_empty_actionable_prompt() {
         let pf = PreflightOutput {
             block: "1. [workflow 0.900] Workflow: Buscar empleo".into(),
@@ -514,13 +698,17 @@ mod tests {
                 kind: "workflow".into(),
                 title: "Buscar empleo".into(),
                 score: 0.9,
+                trigger: "búscame trabajo".into(),
                 steps_count: 3,
                 revision: 2,
+                verified_rev: 2,
+                last_verified_at: None,
                 runs: 4,
-                text: "...".into(),
+                text: String::new(),
             }],
             linked_credentials: vec![],
             vault_tree_hint: Some("trabajo (2), cloud (1)".into()),
+            rules: vec![],
         };
         let gate_wf = build_turn_memory_gate("búscame trabajo", Some(&pf), None, true, true).unwrap();
         assert!(gate_wf.contains("<kaede_workflow_directive>"));

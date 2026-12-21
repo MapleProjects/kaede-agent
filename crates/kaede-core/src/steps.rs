@@ -508,7 +508,19 @@ pub fn looks_like_command(title: &str) -> bool {
     }) {
         return true;
     }
-    if tokens.len() <= 3 && tokens.iter().any(|tok| TOOL_NAMES.contains(&normalize(tok).as_str())) {
+    // A short title that IS a tool name (`read_file`, `update_steps`) is a
+    // mechanism, not a task. Only unambiguous tool identifiers count here:
+    // names with an underscore. Single-word tool names (`web`, `see`, `act`,
+    // `bash`, `schedule`, `workflow`, `credential`) are ordinary words that
+    // appear in perfectly good titles — "Desplegar interfaz web" was rejected
+    // because of `web`. Those are still caught when they are the FIRST token
+    // (the rule above) or follow a launch verb (the rule below).
+    if tokens.len() <= 3
+        && tokens.iter().any(|tok| {
+            let norm = normalize(tok);
+            norm.contains('_') && TOOL_NAMES.contains(&norm.as_str())
+        })
+    {
         return true;
     }
 
@@ -1842,6 +1854,22 @@ pub fn apply_step_command(
             if adds_open && matches!(parent.status, StepStatus::Done | StepStatus::Skipped) {
                 parent.status = StepStatus::InProgress;
             }
+            // A detour must never orphan the parent's own objective.
+            //
+            // When a LEAF task gets subtasks, its title stops being a leaf and
+            // becomes a container: the work it described is no longer
+            // represented anywhere in the tree. Closing the detour then leaves
+            // the parent with no open descendants, so the runtime happily lets
+            // it be marked `done` even though its objective was never done —
+            // exactly how a whole planned task got dropped after an urgent
+            // detour. Preserve the parent's objective as a TRAILING subtask so
+            // it stays visible and has to be closed explicitly, after the
+            // detour that interrupted it.
+            let resume_objective = if parent.subtasks.is_empty() && !is_memory_step(&parent.title) {
+                Some(parent.title.clone())
+            } else {
+                None
+            };
             let prepended_sentinel = if prepend {
                 steps.first().map(|s| sanitize_title(&s.title).to_lowercase())
             } else {
@@ -1853,6 +1881,11 @@ pub fn apply_step_command(
                 parent.subtasks = combined;
             } else {
                 parent.subtasks.extend(steps);
+            }
+            if let Some(title) = resume_objective {
+                parent
+                    .subtasks
+                    .push(StepItem::new(title, StepStatus::Pending));
             }
             if policy.strict_sequential
                 && let Some(sentinel) = prepended_sentinel
@@ -1932,12 +1965,25 @@ pub fn apply_step_command(
                     node.subtasks = new_subs;
                 }
                 if !patch.add_subtasks.is_empty() {
+                    // Same rule as `add_subtasks`: nesting under a leaf must not
+                    // orphan the objective that leaf described. The resume
+                    // subtask goes LAST, after the work that interrupted it.
+                    let resume_objective =
+                        if node.subtasks.is_empty() && !is_memory_step(&node.title) {
+                            Some(node.title.clone())
+                        } else {
+                            None
+                        };
                     if patch.prepend_subtasks {
                         let mut combined = patch.add_subtasks;
                         combined.append(&mut node.subtasks);
                         node.subtasks = combined;
                     } else {
                         node.subtasks.extend(patch.add_subtasks);
+                    }
+                    if let Some(title) = resume_objective {
+                        node.subtasks
+                            .push(StepItem::new(title, StepStatus::Pending));
                     }
                 }
             }
@@ -2632,7 +2678,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(nested.steps.len(), 4); // t1, t2, t3, mem
-        assert_eq!(nested.steps[1].subtasks.len(), 2);
+        // Three subtasks: the two added, plus the resume subtask that keeps
+        // t2's own objective alive now that t2 stopped being a leaf.
+        assert_eq!(nested.steps[1].subtasks.len(), 3);
+        assert_eq!(
+            nested.steps[1].subtasks[2].title,
+            "Implementar autenticación",
+            "the parent's objective must survive as a trailing resume subtask"
+        );
         assert_eq!(nested.steps[2].title, "Desplegar interfaz web");
 
         // Bulk-closing both leaves in one call is rejected.
@@ -2724,7 +2777,9 @@ mod tests {
         assert_eq!(step1.steps[1].subtasks[1].status, StepStatus::InProgress);
         assert!(step1.notes(2).contains("[ACTIVE STEP FOCUS]"));
 
-        // Close t2.2 -> leaves parent t2 resumable (does NOT jump straight to t3).
+        // Close t2.2 -> the parent's own objective (t2.3, the resume subtask)
+        // is still open, so t2 is NOT resumable yet: the detour did not eat the
+        // work it interrupted.
         let resumed = apply_step_command(
             step1.steps,
             StepCommand::UpdateNodes {
@@ -2733,6 +2788,34 @@ mod tests {
                     title: None,
                     status: Some(StepStatus::Done),
                     note: Some("Resumen puntual entregado con rutas verificadas".into()),
+                    subtasks: None,
+                    add_subtasks: Vec::new(),
+                    prepend_subtasks: false,
+                }],
+            },
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(
+            resumed.steps[1].subtasks[2].status,
+            StepStatus::InProgress,
+            "the resume subtask must become the active leaf"
+        );
+        assert_eq!(
+            resumed.steps[1].subtasks[2].title,
+            "Implementar autenticación"
+        );
+        assert_eq!(resumed.steps[2].status, StepStatus::Pending);
+
+        // Closing the resume subtask leaves the parent resumable.
+        let resumed = apply_step_command(
+            resumed.steps,
+            StepCommand::UpdateNodes {
+                updates: vec![NodePatch {
+                    target: "t2.3".into(),
+                    title: None,
+                    status: Some(StepStatus::Done),
+                    note: Some("Autenticación implementada y probada en local".into()),
                     subtasks: None,
                     add_subtasks: Vec::new(),
                     prepend_subtasks: false,
@@ -2801,6 +2884,94 @@ mod tests {
         assert!(joined.contains("3. ○ t3 · Publicar versión final"), "got: {joined}");
     }
 
+    /// A detour nested under a leaf task must not orphan that task's own
+    /// objective. Before this, prepending a detour turned the leaf into a
+    /// container and its title stopped being represented anywhere, so closing
+    /// the detour left the parent with no open descendants and the runtime let
+    /// it be marked `done` without ever doing the work — exactly how a whole
+    /// planned task got dropped after an urgent detour.
+    #[test]
+    fn detour_under_a_leaf_preserves_the_parent_objective() {
+        let policy = StepPolicy::default();
+        let initial = apply_step_command(
+            Vec::new(),
+            StepCommand::Set {
+                steps: vec![
+                    step("Reorganizar el menú de ajustes", StepStatus::InProgress),
+                    step("Publicar en GitHub", StepStatus::Pending),
+                ],
+            },
+            &policy,
+        )
+        .unwrap()
+        .steps;
+
+        // Urgent detour prepended under the active leaf t1.
+        let detoured = apply_step_command(
+            initial,
+            StepCommand::AddSubtasks {
+                parent_id: Some("t1".into()),
+                steps: vec![step("Arreglar el volumen del teclado", StepStatus::Pending)],
+                prepend: true,
+            },
+            &policy,
+        )
+        .unwrap();
+
+        let subs = &detoured.steps[0].subtasks;
+        assert_eq!(subs.len(), 2, "detour + resume subtask");
+        assert_eq!(subs[0].title, "Arreglar el volumen del teclado");
+        assert_eq!(
+            subs[1].title, "Reorganizar el menú de ajustes",
+            "the parent's objective must survive as a trailing subtask"
+        );
+        assert_eq!(subs[1].status, StepStatus::Pending);
+
+        // Closing the detour must NOT let the parent be closed: its own
+        // objective is still open.
+        let after_detour = apply_step_command(
+            detoured.steps,
+            StepCommand::UpdateNodes {
+                updates: vec![NodePatch {
+                    target: "t1.1".into(),
+                    title: None,
+                    status: Some(StepStatus::Done),
+                    note: Some("Volumen arreglado y verificado con las teclas reales".into()),
+                    subtasks: None,
+                    add_subtasks: Vec::new(),
+                    prepend_subtasks: false,
+                }],
+            },
+            &policy,
+        )
+        .unwrap();
+        assert_eq!(
+            after_detour.steps[0].subtasks[1].status,
+            StepStatus::InProgress,
+            "the resume subtask must become the active leaf"
+        );
+        let close_err = apply_step_command(
+            after_detour.steps,
+            StepCommand::UpdateNodes {
+                updates: vec![NodePatch {
+                    target: "t1".into(),
+                    title: None,
+                    status: Some(StepStatus::Done),
+                    note: Some("Todo listo y publicado en el repositorio".into()),
+                    subtasks: None,
+                    add_subtasks: Vec::new(),
+                    prepend_subtasks: false,
+                }],
+            },
+            &policy,
+        )
+        .unwrap_err();
+        assert!(
+            close_err.contains("remain pending/in_progress"),
+            "closing the parent with its objective still open must be refused, got: {close_err}"
+        );
+    }
+
     #[test]
     fn prepend_detour_switches_focus_and_future_clarification_edits_stay_allowed() {
         let policy = StepPolicy::default();
@@ -2840,7 +3011,18 @@ mod tests {
         .unwrap();
         assert_eq!(active_non_memory_leaf_id(&clarified.steps).as_deref(), Some("t1.1"));
         assert_eq!(clarified.steps[1].title, "Preparar despliegue con rollback");
-        assert_eq!(clarified.steps[1].subtasks.len(), 1);
+        // Two subtasks: the one that was added, plus the resume subtask that
+        // preserves t2's own objective now that it stopped being a leaf.
+        assert_eq!(clarified.steps[1].subtasks.len(), 2);
+        assert_eq!(
+            clarified.steps[1].subtasks[0].title,
+            "Validar migración reversible"
+        );
+        assert_eq!(
+            clarified.steps[1].subtasks[1].title,
+            "Preparar despliegue con rollback",
+            "the parent's objective must survive as a resume subtask"
+        );
 
         // Prepending urgent detour on active t1 switches focus to the new detour leaf.
         let detoured = apply_step_command(

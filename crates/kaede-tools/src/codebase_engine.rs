@@ -285,7 +285,27 @@ impl CodebaseEngine {
         if fts_query.is_empty() {
             return Ok(Vec::new());
         }
-        let limit = limit.clamp(1, 200) as i64;
+        // AND-first: a multi-term query ("workflow preflight directive") should prefer symbols
+        // that contain ALL terms. Only when nothing matches do we relax to OR, so a single
+        // common word cannot flood the result list with unrelated symbols.
+        let and_query = build_fts_query_and(query);
+        if !and_query.is_empty() && and_query != fts_query {
+            let strict = self.search_with_fts(project, &and_query, label, limit)?;
+            if !strict.is_empty() {
+                return Ok(strict);
+            }
+        }
+        self.search_with_fts(project, &fts_query, label, limit)
+    }
+
+    fn search_with_fts(
+        &self,
+        project: &str,
+        fts_query: &str,
+        label: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>> {
+        let limit = limit.max(1) as i64;
 
         let sql = if label.is_some() {
             "SELECT n.name, n.qualified_name, n.label, n.file_path, n.start_line, n.end_line,
@@ -546,6 +566,17 @@ fn build_fts_query(raw: &str) -> String {
     tokens.join(" OR ")
 }
 
+/// Same tokens joined with AND: used first so multi-term queries prefer symbols that
+/// contain every term, falling back to OR only when nothing matches.
+fn build_fts_query_and(raw: &str) -> String {
+    let tokens: Vec<String> = raw
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("\"{}\"", t.replace('"', "")))
+        .collect();
+    tokens.join(" AND ")
+}
+
 fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339()
 }
@@ -776,6 +807,31 @@ mod tests {
         // Filtro por label.
         let structs = e.search("demo", "settings", Some("Struct"), 10).unwrap();
         assert!(structs.iter().all(|h| h.label == "Struct"));
+    }
+
+    #[test]
+    fn search_prefers_all_terms_and_falls_back_to_any_term() {
+        let mut e = CodebaseEngine::open_memory().unwrap();
+        e.upsert_project("p", Path::new("/tmp/p")).unwrap();
+        e.insert_symbols(
+            "p",
+            &[
+                sym("Function", "workflow_gate", "p::workflow_gate", "gate.rs", 1),
+                sym("Function", "workflow_save", "p::workflow_save", "save.rs", 1),
+                sym("Function", "gate_open", "p::gate_open", "gate.rs", 20),
+            ],
+        )
+        .unwrap();
+
+        // Both terms present -> AND wins, only the symbol containing both is returned.
+        let both = e.search("p", "workflow gate", None, 10).unwrap();
+        assert_eq!(both.len(), 1, "{both:?}");
+        assert_eq!(both[0].name, "workflow_gate");
+
+        // No symbol has both terms -> falls back to OR and still finds candidates.
+        let fallback = e.search("p", "workflow nonexistentterm", None, 10).unwrap();
+        assert!(!fallback.is_empty(), "OR fallback must still return workflow symbols");
+        assert!(fallback.iter().all(|h| h.name.starts_with("workflow")));
     }
 
     #[test]

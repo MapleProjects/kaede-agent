@@ -187,6 +187,16 @@ pub trait AgentCallbacks: Send + Sync {
     async fn rename_session(&self, session_id: &str, title: &str) -> anyhow::Result<String>;
 
     async fn notify_background_tasks(&self, session_id: &str);
+
+    /// Materialize a workflow's steps into the session checklist and bind the session to it.
+    /// Returns the rendered checklist summary.
+    async fn apply_workflow(&self, session_id: &str, workflow_id: &str) -> anyhow::Result<String>;
+
+    /// Whether the current turn already consulted workflows (find/get/apply/none or preflight).
+    async fn workflow_consulted(&self, session_id: &str) -> bool;
+
+    /// Record that the agent declared no workflow applies this turn.
+    async fn mark_workflow_none(&self, session_id: &str, reason: &str) -> anyhow::Result<String>;
 }
 
 /// Combined native, Memory OS, and MCP tool registry with deterministic schema ordering.
@@ -373,13 +383,13 @@ impl ToolRegistry {
             ),
             tool_def(
                 "read_file",
-                "Read bounded line ranges (or trailing tail_lines) from a text file, or load a local image file cleanly for visual inspection.",
+                "Read a text file (full file by default, or a line range / trailing tail_lines), or load a local image file cleanly for visual inspection. No line cap: omit end_line to get the whole file.",
                 json!({
                     "type": "object",
                     "properties": {
                         "path": { "type": "string" },
                         "start_line": { "type": "integer" },
-                        "end_line": { "type": "integer" },
+                        "end_line": { "type": "integer", "description": "Omit to read through the end of the file (no cap)." },
                         "tail_lines": { "type": "integer", "description": "Read the last N lines of a file when start_line/end_line are omitted." }
                     },
                     "required": ["path"]
@@ -426,7 +436,7 @@ impl ToolRegistry {
                     "type": "object",
                     "properties": {
                         "query": { "type": "string", "description": "Concise search query." },
-                        "limit": { "type": "integer", "description": "Max results (default 6, max 12)." }
+                        "limit": { "type": "integer", "description": "Max results (default 6, no upper cap)." }
                     },
                     "required": ["query"]
                 }),
@@ -589,6 +599,10 @@ impl ToolRegistry {
                 ),
                 {
                     let (name, desc, schema) = crate::workflow_tool::tool_definition();
+                    tool_def(name, desc, schema)
+                },
+                {
+                    let (name, desc, schema) = crate::rule_tool::tool_definition();
                     tool_def(name, desc, schema)
                 },
                 {
@@ -1076,7 +1090,7 @@ impl ToolRegistry {
                     &root,
                     &FindFilesOptions {
                         pattern,
-                        limit: limit.clamp(1, 500),
+                        limit: limit.max(1),
                         max_depth,
                         kind,
                     },
@@ -1112,7 +1126,7 @@ impl ToolRegistry {
                         pattern: pattern.to_string(),
                         is_regex,
                         case_insensitive,
-                        limit: limit.clamp(1, 500),
+                        limit: limit.max(1),
                         context_lines,
                         file_pattern,
                         tail,
@@ -1269,7 +1283,43 @@ impl ToolRegistry {
                     web_search(query, limit, &self.cfg.tools.web_search_url).await?,
                 ))
             }
-            "workflow" => crate::workflow_tool::call(&self.memory, &args).await,
+            "workflow" => {
+                let action = args
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                match action {
+                    "apply" => {
+                        let cb = self
+                            .callbacks
+                            .as_ref()
+                            .context("workflow action='apply' requires daemon callbacks")?;
+                        let id = req_str(&args, "id")?;
+                        Ok(ToolOutput::ok(cb.apply_workflow(&ctx.session_id, id).await?))
+                    }
+                    "none" => {
+                        let cb = self
+                            .callbacks
+                            .as_ref()
+                            .context("workflow action='none' requires daemon callbacks")?;
+                        let reason = args
+                            .get("reason")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if reason.is_empty() {
+                            bail!("workflow action='none' requires a non-empty 'reason'");
+                        }
+                        Ok(ToolOutput::ok(
+                            cb.mark_workflow_none(&ctx.session_id, &reason).await?,
+                        ))
+                    }
+                    _ => crate::workflow_tool::call(&self.memory, &args).await,
+                }
+            }
+            "rule" => crate::rule_tool::call(&self.memory, &args).await,
             "credential" => crate::credential_tool::call(&self.memory, &args).await,
             "web_fetch" => {
                 let url = req_str(&args, "url")?;
@@ -1470,7 +1520,7 @@ impl ToolRegistry {
                 }
                 let query = req_str(&args, "query")?;
                 let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
-                let hits = self.mcp.search_deferred(query, limit.clamp(1, 20)).await;
+                let hits = self.mcp.search_deferred(query, limit.max(1)).await;
                 if hits.is_empty() {
                     return Ok(ToolOutput::ok("No deferred MCP tools matched.".to_string()));
                 }
@@ -1908,8 +1958,9 @@ impl ToolRegistry {
     }
 
     fn cap_output(&self, text: &str) -> String {
-        let cap = self.cfg.prompt.max_tool_output_bytes.max(1024);
-        if text.len() <= cap {
+        // `max_tool_output_bytes = 0` means NO cap: the full tool output goes to the model.
+        let cap = self.cfg.prompt.max_tool_output_bytes;
+        if cap == 0 || text.len() <= cap {
             return text.to_string();
         }
         let _ = std::fs::create_dir_all(&self.blobs_dir);

@@ -394,7 +394,7 @@ pub async fn web_search(
     if q.is_empty() {
         bail!("web_search query cannot be empty");
     }
-    let cap = limit.clamp(1, 12);
+    let cap = limit.max(1);
     let client = Client::builder()
         .timeout(Duration::from_secs(18))
         .redirect(reqwest::redirect::Policy::limited(5))

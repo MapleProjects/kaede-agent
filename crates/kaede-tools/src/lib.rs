@@ -18,6 +18,7 @@ pub mod system_tools;
 pub mod ui_tools;
 pub mod web;
 pub mod web_browser;
+pub mod rule_tool;
 pub mod workflow_tool;
 
 pub use codebase::{call_http as codebase_call_http, is_codebase_tool};

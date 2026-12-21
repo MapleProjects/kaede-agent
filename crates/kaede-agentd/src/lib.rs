@@ -6,5 +6,6 @@ pub mod channels;
 pub mod daemon;
 pub mod embed_server;
 pub mod ws;
+pub mod verify;
 
 pub use daemon::{DaemonApp, run_daemon};

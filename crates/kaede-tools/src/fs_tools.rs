@@ -23,7 +23,7 @@ pub fn tool_definition() -> (&'static str, &'static str, Value) {
                 "pattern": { "type": "string", "description": "Optional filename/path glob or substring filter (e.g. '*.rs')." },
                 "max_depth": { "type": "integer", "description": "Traversal depth 1-6 (default 1 = immediate children)." },
                 "hidden": { "type": "boolean", "description": "Include dotfiles (default true)." },
-                "limit": { "type": "integer", "description": "Maximum entries to return (default 200, max 1000)." }
+                "limit": { "type": "integer", "description": "Maximum entries to return (default 200, no upper cap)." }
             }
         }),
     )
@@ -43,13 +43,13 @@ pub fn call(args: &Value, cwd: &Path) -> Result<String> {
         .get("max_depth")
         .and_then(|v| v.as_u64())
         .unwrap_or(1)
-        .clamp(1, 6) as usize;
+        .max(1) as usize;
     let hidden = args.get("hidden").and_then(|v| v.as_bool()).unwrap_or(true);
     let limit = args
         .get("limit")
         .and_then(|v| v.as_u64())
         .unwrap_or(200)
-        .clamp(1, 1000) as usize;
+        .max(1) as usize;
     let pattern = args
         .get("pattern")
         .and_then(|v| v.as_str())

@@ -18,6 +18,15 @@ pub enum MemoryKind {
     Trace,
     Doc,
     Edge,
+    /// A RULE: a constraint the user said must always hold ("always install
+    /// kaede-agent after building", "never push without tests").
+    ///
+    /// A rule is its OWN entity, not a flag copied into every workflow: three
+    /// workflows that share the same rule link to ONE rule node, so the rule is
+    /// written once and cannot drift between copies. A rule with no workflow
+    /// link is always active; a rule linked to workflows activates together
+    /// with them.
+    Rule,
 }
 
 impl MemoryKind {
@@ -34,6 +43,7 @@ impl MemoryKind {
             Self::Trace => "trace",
             Self::Doc => "doc",
             Self::Edge => "edge",
+            Self::Rule => "rule",
         }
     }
 
@@ -49,6 +59,7 @@ impl MemoryKind {
             "trace" => Self::Trace,
             "doc" => Self::Doc,
             "edge" => Self::Edge,
+            "rule" => Self::Rule,
             _ => Self::Fact,
         }
     }
@@ -225,16 +236,69 @@ pub struct BackendFilter {
     pub extra: HashMap<String, serde_json::Value>,
 }
 
+/// Deterministic postcondition the daemon can check without an LLM.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Verify {
+    /// The path exists (supports `~`).
+    FileExists { path: String },
+    /// The file contains the literal pattern.
+    FileContains { path: String, pattern: String },
+    /// The command exits 0 within 30s.
+    BashExit0 { cmd: String },
+    /// The URL answers 2xx within 10s.
+    HttpOk { url: String },
+}
+
+/// A workflow step: the outcome plus how it is verified.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkflowStep {
+    /// Outcome in natural language.
+    pub text: String,
+    /// Observable postcondition the agent confirms in the closing note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
+    /// Deterministic check executed by the daemon before accepting `done`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify: Option<Verify>,
+}
+
+impl WorkflowStep {
+    pub fn from_text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            check: None,
+            verify: None,
+        }
+    }
+}
+
 /// Matched workflow or procedure returned by preflight or `find_workflows`.
+///
+/// `text` is intentionally EMPTY for preflight/find results: only the header (title, trigger,
+/// step count, revision, verification state) is surfaced so a recall costs ~20 tokens per
+/// candidate. The full body is fetched on demand with `workflow(action="get", id=...)`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkflowMatch {
     pub id: String,
     pub kind: String,
     pub title: String,
     pub score: f32,
+    /// When this workflow applies (user intent phrases).
+    #[serde(default)]
+    pub trigger: String,
     pub steps_count: usize,
     pub revision: u64,
+    /// Last revision confirmed as 100% exact. `verified_rev == revision` means trusted.
+    #[serde(default)]
+    pub verified_rev: u64,
+    #[serde(default)]
+    pub last_verified_at: Option<String>,
+    /// Legacy usage counter (no longer auto-incremented).
+    #[serde(default)]
     pub runs: u64,
+    /// Full body. Empty in preflight/find; populated by `get`.
+    #[serde(default)]
     pub text: String,
 }
 

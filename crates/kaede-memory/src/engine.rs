@@ -64,7 +64,6 @@ const PREFLIGHT_BASE_ENTITY: f32 = 0.33;
 const WORKFLOW_PREFLIGHT_MIN_SCORE_NO_ENTITY: f32 = 0.44;
 /// Minimum semantic score when the query already shares an entity, tag, or title/trigger keyword.
 const WORKFLOW_PREFLIGHT_MIN_SCORE_WITH_MATCH: f32 = 0.34;
-const WORKFLOW_FULL_SCORE: f32 = 0.30;
 const CACHE_TTL_SECS: u64 = 900;
 const CACHE_MAX_ENTRIES: usize = 256;
 
@@ -253,6 +252,10 @@ pub struct PreflightOutput {
     pub matched_workflows: Vec<WorkflowMatch>,
     pub linked_credentials: Vec<CredentialSummary>,
     pub vault_tree_hint: Option<String>,
+    /// Rules that apply to this turn: the ones belonging to the workflows in
+    /// play. There are no global rules, so this is empty unless a workflow is
+    /// active.
+    pub rules: Vec<crate::rules::Rule>,
 }
 
 fn is_trivial_greeting_or_ack(text: &str) -> bool {
@@ -447,6 +450,9 @@ impl KaedeMemory {
             .ensure_collection(&self.cfg.collection, self.cfg.embed_dim)
             .await?;
         self.reload_registry().await?;
+        // Best-effort: per-kind entity buckets so kind-scoped recalls only match entities that
+        // exist in those kinds. Failure here must not block startup.
+        let _ = self.reload_registry_by_kind().await;
         *ready = true;
         Ok(())
     }
@@ -475,6 +481,56 @@ impl KaedeMemory {
         Ok(reg.len())
     }
 
+    /// Populate the per-kind entity buckets so kind-scoped recalls only match entities that exist
+    /// in those kinds. Runs once at startup (paginated scroll, payload only).
+    pub async fn reload_registry_by_kind(&self) -> anyhow::Result<usize> {
+        let mut offset: Option<Value> = None;
+        let mut buckets: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        loop {
+            let (points, next) = self
+                .backend
+                .scroll(&self.cfg.collection, None, 256, offset.clone(), false)
+                .await?;
+            if points.is_empty() {
+                break;
+            }
+            for p in points {
+                let kind = p
+                    .payload
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if kind.is_empty() {
+                    continue;
+                }
+                let ents: Vec<String> = p
+                    .payload
+                    .get("entities")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !ents.is_empty() {
+                    buckets.entry(kind).or_default().extend(ents);
+                }
+            }
+            match next {
+                Some(n) => offset = Some(n),
+                None => break,
+            }
+        }
+        let mut reg = self.registry.lock().await;
+        for (kind, ents) in buckets {
+            reg.add_for_kind(Some(&kind), &ents);
+        }
+        Ok(reg.len())
+    }
+
     pub async fn stats(&self) -> anyhow::Result<MemoryStats> {
         self.ensure_ready().await?;
         let total_points = self.backend.count_points(&self.cfg.collection).await?;
@@ -490,10 +546,32 @@ impl KaedeMemory {
     }
 
     /// Pre-turn deterministic preflight with O(1) density guard, workflow matching, and TTL cache.
+    ///
+    /// `project` scopes the standing rules: a rule belonging to another project
+    /// is never injected. `None` means the session is not inside a project, so
+    /// only global rules apply.
     pub async fn preflight(
         &self,
         last_role: &str,
         user_message: &str,
+        project: Option<&str>,
+    ) -> Option<PreflightOutput> {
+        self.preflight_with_workflows(last_role, user_message, project, &[])
+            .await
+    }
+
+    /// Preflight with the workflows currently in play.
+    ///
+    /// `active_workflows` are the workflow ids applied this turn (or still
+    /// bound to the checklist). Only the rules belonging to those workflows are
+    /// injected — there are no global rules, so with no active workflow the
+    /// rules block is empty and costs nothing.
+    pub async fn preflight_with_workflows(
+        &self,
+        last_role: &str,
+        user_message: &str,
+        project: Option<&str>,
+        active_workflows: &[String],
     ) -> Option<PreflightOutput> {
         if !self.cfg.enabled || !self.cfg.preflight_enabled {
             return None;
@@ -502,8 +580,31 @@ impl KaedeMemory {
             return None;
         }
         let text = user_message.trim();
+        // Standing rules are injected even for a trivial prompt: they are rules
+        // the user said must ALWAYS hold, so they cannot depend on the prompt
+        // resembling them. Everything else still short-circuits.
+        // Rules: only the ones belonging to the workflows in play. There are no
+        // global rules, so with no active workflow this is empty and costs
+        // nothing.
+        let rules = self
+            .active_rules(project, active_workflows, text, crate::rules::RULES_LIMIT)
+            .await
+            .unwrap_or_default();
         if text.chars().count() < 6 || is_trivial_greeting_or_ack(text) {
-            return None;
+            return if rules.is_empty() {
+                None
+            } else {
+                Some(PreflightOutput {
+                    block: String::new(),
+                    top_score: 0.0,
+                    top_base: 0.0,
+                    entities: Vec::new(),
+                    matched_workflows: Vec::new(),
+                    linked_credentials: Vec::new(),
+                    vault_tree_hint: None,
+                    rules,
+                })
+            };
         }
         let tokens_count = text.split_whitespace().count();
         let structural = extract_identifiers(text);
@@ -511,18 +612,28 @@ impl KaedeMemory {
         let short_actionable =
             text.chars().count() < 25 && tokens_count < 5 && structural.is_empty() && !has_path_or_digit;
 
+        let standing_key: String = rules
+            .iter()
+            .map(|r| r.id.clone())
+            .collect::<Vec<_>>()
+            .join(",");
         let cache_key = format!(
-            "{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}",
             self.cfg.preflight_limit,
             self.cfg.preflight_max_chars,
             if short_actionable { "wf" } else { "full" },
+            standing_key,
             text
         );
         if let Some(cached) = self.cache.lock().await.get(&cache_key) {
             return cached;
         }
 
-        let matched_entities = self.registry.lock().await.match_query(text);
+        let matched_entities = self
+            .registry
+            .lock()
+            .await
+            .match_query_for_kinds(text, Some(&["workflow".to_string(), "procedure".to_string()]));
         let wf_req = RecallRequest {
             query: Some(text.to_string()),
             kinds: Some(vec!["workflow".to_string(), "procedure".to_string()]),
@@ -616,8 +727,22 @@ impl KaedeMemory {
                     matched_workflows,
                     linked_credentials,
                     vault_tree_hint,
+                    rules,
                 })
             }
+        } else if !rules.is_empty() {
+            // No similarity match, but there are rules for the workflows in
+            // play: they still have to reach the model.
+            Some(PreflightOutput {
+                block: String::new(),
+                top_score: 0.0,
+                top_base: 0.0,
+                entities: matched_entities,
+                matched_workflows: Vec::new(),
+                linked_credentials: Vec::new(),
+                vault_tree_hint: self.vault_category_summary(),
+                rules,
+            })
         } else {
             None
         };
@@ -642,7 +767,7 @@ impl KaedeMemory {
         req: &RecallRequest,
     ) -> anyhow::Result<(Vec<RecallHit>, String)> {
         self.ensure_ready().await?;
-        let max_chars = req.max_chars.clamp(500, 8000);
+        let max_chars = req.max_chars.max(500);
         if let Some(ref ids) = req.ids
             && !ids.is_empty()
         {
@@ -668,9 +793,13 @@ impl KaedeMemory {
             return Ok((Vec::new(), String::new()));
         }
 
-        let query_entities = self.registry.lock().await.match_query(query);
+        let query_entities = self
+            .registry
+            .lock()
+            .await
+            .match_query_for_kinds(query, req.kinds.as_deref());
         let dense_vec = self.embedder.embed_one(query, EmbedKind::Query).await?;
-        let limit = req.limit.clamp(1, 20);
+        let limit = req.limit.max(1);
 
         let global_filter = BackendFilter {
             kinds: req.kinds.clone().unwrap_or_default(),
@@ -757,7 +886,10 @@ impl KaedeMemory {
         if walk_depth > 0 && !hits.is_empty() {
             let start_ids: Vec<String> = hits.iter().take(2).map(|h| h.id.clone()).collect();
             let existing: HashSet<String> = hits.iter().map(|h| h.id.clone()).collect();
-            for p in self.expand_graph(&start_ids, walk_depth).await? {
+            for p in self
+                .expand_graph(&start_ids, walk_depth, req.kinds.as_deref())
+                .await?
+            {
                 if !existing.contains(&p.id) {
                     hits.push(Self::to_hit(p, "graph"));
                 }
@@ -889,7 +1021,7 @@ impl KaedeMemory {
             }
         }
 
-        self.registry.lock().await.add(&entities);
+        self.registry.lock().await.add_for_kind(Some(&kind), &entities);
         self.invalidate_caches().await;
 
         Ok(WriteResult {
@@ -997,7 +1129,10 @@ impl KaedeMemory {
                 .iter()
                 .filter_map(|x| x.as_str().map(str::to_string))
                 .collect();
-            self.registry.lock().await.add(&list);
+            self.registry
+                .lock()
+                .await
+                .add_for_kind(Some(kind.as_str()), &list);
         }
         self.invalidate_caches().await;
         Ok(Some(kind))
@@ -1045,7 +1180,7 @@ impl KaedeMemory {
                     &self.cfg.collection,
                     &vector,
                     None,
-                    req.limit.clamp(1, 50),
+                    req.limit.max(1),
                     req.score_threshold,
                 )
                 .await?
@@ -1447,7 +1582,7 @@ impl KaedeMemory {
         self.link(old_id, "superseded_by", new_id).await
     }
 
-    async fn link(&self, from_id: &str, rel: &str, to_id: &str) -> anyhow::Result<()> {
+    pub(crate) async fn link(&self, from_id: &str, rel: &str, to_id: &str) -> anyhow::Result<()> {
         let pts = self
             .backend
             .retrieve(
@@ -1497,6 +1632,7 @@ impl KaedeMemory {
         &self,
         start_ids: &[String],
         depth: usize,
+        kinds: Option<&[String]>,
     ) -> anyhow::Result<Vec<BackendPoint>> {
         let mut visited: HashSet<String> = start_ids.iter().cloned().collect();
         let mut frontier: Vec<String> = start_ids.to_vec();
@@ -1510,6 +1646,16 @@ impl KaedeMemory {
             let alive: Vec<BackendPoint> = nodes
                 .into_iter()
                 .filter(|n| !Self::is_dead(&n.payload))
+                // Graph expansion must respect the recall's kind scope: a memory recall must not
+                // pull workflows (or vice versa) through edges.
+                .filter(|n| match kinds {
+                    Some(ks) if !ks.is_empty() => n
+                        .payload
+                        .get("kind")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|k| ks.iter().any(|want| want == k)),
+                    _ => true,
+                })
                 .collect();
             if level > 0 {
                 collected.extend(alive.iter().cloned());
@@ -1540,6 +1686,11 @@ impl KaedeMemory {
     async fn touch_hits(&self, hits: &[RecallHit]) -> anyhow::Result<()> {
         let now = Utc::now().to_rfc3339();
         for hit in hits.iter().take(5) {
+            // Workflows/procedures are not usage-tracked: `hits` used to be bumped for every
+            // surfaced candidate, which made it as meaningless as the old `workflow_runs` counter.
+            if hit.kind == "workflow" || hit.kind == "procedure" {
+                continue;
+            }
             let prev_hits = hit
                 .payload
                 .get("hits")
@@ -1676,8 +1827,10 @@ impl KaedeMemory {
                 hit.trigger(160),
                 hit.id
             );
-            let opens_body = (index == 0 && hit.score >= FULL_TEXT_MIN_SCORE)
-                || (hit.kind == "workflow" && hit.score >= WORKFLOW_FULL_SCORE)
+            // Workflows never open their body in a recall: only the header (title, trigger,
+            // steps, rev, verified) is surfaced. The body is fetched on demand via
+            // `workflow(action="get", id=...)`, so a recall costs ~20 tokens per candidate.
+            let opens_body = (index == 0 && hit.score >= FULL_TEXT_MIN_SCORE && hit.kind != "workflow")
                 || (index == 1
                     && (dual || (hit.kind == "procedure" && hit.score >= PROCEDURE_FULL_SCORE)));
             let mut full = String::new();
@@ -1791,17 +1944,43 @@ fn workflow_preflight_passes(query: &str, matched_entities: &[String], hit: &Rec
     if up.contains("[OBSOLETO]") || up.contains("DEPRECATED") {
         return false;
     }
+    if hit.payload.get("deprecated").and_then(|v| v.as_bool()) == Some(true)
+        || hit.payload.get("status").and_then(|v| v.as_str()) == Some("deprecated")
+    {
+        return false;
+    }
 
     let query_lower = query.to_lowercase();
+    let query_tokens: HashSet<String> = query_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 3)
+        .map(str::to_string)
+        .collect();
+
     let entity_overlap = matched_entities
         .iter()
         .any(|e| hit.entities.iter().any(|he| he == e));
+
+    // Tags that every node of a kind carries are useless as a relevance signal.
+    const GENERIC_TAGS: &[&str] = &["workflow", "procedure", "auto_learn", "memory"];
     let mut tag_overlap = false;
     if let Some(tags) = hit.payload.get("tags").and_then(|v| v.as_array()) {
         for tag in tags {
             if let Some(t) = tag.as_str() {
                 let norm = t.trim().to_lowercase();
-                if norm.chars().count() >= 3 && query_lower.contains(&norm) {
+                if norm.chars().count() < 3 || GENERIC_TAGS.contains(&norm.as_str()) {
+                    continue;
+                }
+                // Token match, not substring: "workflow" must not match "workflows", and a
+                // multi-word tag only counts when every one of its tokens is present.
+                let tag_tokens: Vec<String> = norm
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|w| w.chars().count() >= 3)
+                    .map(str::to_string)
+                    .collect();
+                if !tag_tokens.is_empty()
+                    && tag_tokens.iter().all(|w| query_tokens.contains(w))
+                {
                     tag_overlap = true;
                     break;
                 }
@@ -1809,17 +1988,21 @@ fn workflow_preflight_passes(query: &str, matched_entities: &[String], hit: &Rec
         }
     }
 
-    // Meaningful non-stopword keyword overlap (>= 4 chars) against summary/entities.
+    // Meaningful non-stopword keyword overlap (>= 4 chars) against summary/entities, by token.
     const STOP: &[&str] = &[
         "para", "como", "esta", "este", "esto", "falta", "cuando", "sobre", "tiene", "hacer",
         "puede", "donde", "recuerda", "ejemplo", "funciona", "integrado", "workflow", "flujo",
         "pasos", "error", "problema", "that", "with", "this", "from", "have", "does", "work",
     ];
-    let hay = format!("{} {}", hit.summary.to_lowercase(), hit.entities.join(" "));
-    let keyword_overlap = query_lower
+    let hay_tokens: HashSet<String> = format!("{} {}", hit.summary.to_lowercase(), hit.entities.join(" "))
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.chars().count() >= 4 && !STOP.contains(w))
-        .any(|w| hay.contains(w));
+        .filter(|w| w.chars().count() >= 4)
+        .map(str::to_string)
+        .collect();
+    let keyword_overlap = query_tokens
+        .iter()
+        .filter(|w| w.chars().count() >= 4 && !STOP.contains(&w.as_str()))
+        .any(|w| hay_tokens.contains(w));
 
     let threshold = if entity_overlap || tag_overlap || keyword_overlap {
         WORKFLOW_PREFLIGHT_MIN_SCORE_WITH_MATCH
@@ -1894,12 +2077,12 @@ mod tests {
 
         // Non-user role must short-circuit O(1) in preflight.
         assert!(
-            mem.preflight("tool", "why did rpi NAT rules vanish after reboot")
+            mem.preflight("tool", "why did rpi NAT rules vanish after reboot", None)
                 .await
                 .is_none()
         );
         // Short confirmation must be skipped.
-        assert!(mem.preflight("user", "ok do it").await.is_none());
+        assert!(mem.preflight("user", "ok do it", None).await.is_none());
 
         // Update in place and verify recall sees edited text.
         mem.update_node(UpdateRequest {
@@ -2293,5 +2476,38 @@ mod tests {
         ));
         wf.score = 0.48;
         assert!(workflow_preflight_passes("consulta genérica", &[], &wf));
+    }
+
+    #[test]
+    fn workflow_preflight_ignores_generic_workflow_tag_and_substring_matches() {
+        // Regression: every workflow used to carry the tag "workflow", and tag_overlap used
+        // `query.contains(tag)`, so any prompt mentioning "workflow" matched every workflow.
+        let wf = RecallHit {
+            id: "wf-mockups".into(),
+            kind: "workflow".into(),
+            score: 0.42,
+            base: 0.42,
+            text: "Pasos para mockups HTML".into(),
+            summary: "Workflow: Throwaway HTML mockups (6 steps, rev 3)".into(),
+            entities: vec!["html".into()],
+            payload: json!({ "tags": ["workflow", "design"] })
+                .as_object()
+                .cloned()
+                .unwrap(),
+            via: "vec".into(),
+        };
+        // 0.42 is below the no-overlap threshold (0.44) and the generic tag must not lower it.
+        assert!(!workflow_preflight_passes(
+            "no me convence la arquitectura de los workflows, como funciona tu agent?",
+            &[],
+            &wf
+        ));
+        // A real tag token still counts.
+        assert!(workflow_preflight_passes("quiero un mockup de design", &[], &wf));
+        // Deprecated nodes never surface.
+        let mut dead = wf.clone();
+        dead.score = 0.9;
+        dead.payload.insert("deprecated".into(), json!(true));
+        assert!(!workflow_preflight_passes("mockup design", &[], &dead));
     }
 }

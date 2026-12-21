@@ -34,6 +34,125 @@ fn tg_progress_key(session_id: &str, chat_id: i64) -> String {
     format!("tg_progress:{session_id}:{chat_id}")
 }
 
+/// Single unified progress/panel message per chat (progress + session buttons).
+fn tg_panel_key(chat_id: i64) -> String {
+    format!("tg_panel:{chat_id}")
+}
+
+/// Last Bot API message id observed in `chat_id` (any sender). The panel is
+/// re-posted whenever it falls behind this id so the live card never stays
+/// buried above newer messages.
+fn tg_last_msg_key(chat_id: i64) -> String {
+    format!("tg_last_msg:{chat_id}")
+}
+
+fn tg_last_msg_id(store: &kaede_core::store::StateStore, chat_id: i64) -> Option<i64> {
+    store
+        .get_kv(&tg_last_msg_key(chat_id))
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|&id| id > 0)
+}
+
+fn note_tg_last_msg(store: &kaede_core::store::StateStore, chat_id: i64, message_id: i64) {
+    if message_id <= 0 {
+        return;
+    }
+    let prev = tg_last_msg_id(store, chat_id).unwrap_or(0);
+    if message_id > prev {
+        let _ = store.set_kv(&tg_last_msg_key(chat_id), &message_id.to_string());
+    }
+}
+
+/// True when the panel message `panel_mid` is no longer the newest message of
+/// the chat, i.e. something was posted after it.
+fn tg_panel_is_buried(
+    store: &kaede_core::store::StateStore,
+    chat_id: i64,
+    panel_mid: i64,
+) -> bool {
+    tg_last_msg_id(store, chat_id).is_some_and(|last| last > panel_mid)
+}
+
+/// Pending background result awaiting the user's tap on «Ver resultado».
+fn tg_result_key(chat_id: i64, session_id: &str) -> String {
+    format!("tg_result:{chat_id}:{session_id}")
+}
+
+/// Persist a finished background result so its button survives panel re-renders
+/// and daemon restarts until the user actually taps it.
+fn store_pending_result(
+    store: &kaede_core::store::StateStore,
+    chat_id: i64,
+    session_id: &str,
+    title: &str,
+    snippet: &str,
+) {
+    let payload = json!({
+        "session_id": session_id,
+        "title": title,
+        "snippet": snippet,
+        "created_at": chrono::Utc::now().to_rfc3339(),
+    });
+    let _ = store.set_kv(&tg_result_key(chat_id, session_id), &payload.to_string());
+}
+
+fn clear_pending_result(store: &kaede_core::store::StateStore, chat_id: i64, session_id: &str) {
+    let _ = store.delete_kv(&tg_result_key(chat_id, session_id));
+}
+
+/// Marker so an already-delivered result is never re-sent on every switch back.
+fn tg_result_seen_key(chat_id: i64, session_id: &str) -> String {
+    format!("tg_result_seen:{chat_id}:{session_id}")
+}
+
+fn result_already_seen(
+    store: &kaede_core::store::StateStore,
+    chat_id: i64,
+    session_id: &str,
+    stamp: &str,
+) -> bool {
+    store
+        .get_kv(&tg_result_seen_key(chat_id, session_id))
+        .ok()
+        .flatten()
+        .is_some_and(|v| v == stamp)
+}
+
+fn mark_result_seen(
+    store: &kaede_core::store::StateStore,
+    chat_id: i64,
+    session_id: &str,
+    stamp: &str,
+) {
+    let _ = store.set_kv(&tg_result_seen_key(chat_id, session_id), stamp);
+}
+
+fn has_pending_result(store: &kaede_core::store::StateStore, chat_id: i64, session_id: &str) -> bool {
+    store
+        .get_kv(&tg_result_key(chat_id, session_id))
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+fn pending_results(store: &kaede_core::store::StateStore, chat_id: i64) -> Vec<Value> {
+    let prefix = format!("tg_result:{chat_id}:");
+    let mut out: Vec<Value> = store
+        .list_kv_prefix(&prefix)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(_, v)| serde_json::from_str::<Value>(&v).ok())
+        .collect();
+    out.sort_by(|a, b| {
+        let ka = a.get("created_at").and_then(|v| v.as_str()).unwrap_or("");
+        let kb = b.get("created_at").and_then(|v| v.as_str()).unwrap_or("");
+        ka.cmp(kb)
+    });
+    out
+}
+
 fn tg_cooldown_key(chat_id: i64) -> String {
     format!("tg_cooldown:{chat_id}")
 }
@@ -77,7 +196,8 @@ async fn drain_tg_outbox(
             break;
         }
         match send_html(http, base, chat_id, &html).await {
-            Ok(_) => {
+            Ok(mid) => {
+                note_tg_last_msg(&app.store, chat_id, mid);
                 let _ = app.store.delete_kv(&key);
                 sent += 1;
                 if sent < MAX_PER_TICK {
@@ -326,7 +446,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
     let chat_sessions: Arc<Mutex<HashMap<i64, String>>> = Arc::new(Mutex::new(HashMap::new()));
     let question_uis: Arc<Mutex<HashMap<String, QuestionUi>>> = Arc::new(Mutex::new(HashMap::new()));
     let question_messages: TgQuestionMsgs = Arc::new(Mutex::new(HashMap::new()));
-    let use_native_draft = Arc::new(AtomicBool::new(app.cfg.channels.telegram.native_draft));
+    let _use_native_draft = Arc::new(AtomicBool::new(app.cfg.channels.telegram.native_draft));
     let next_draft_id = Arc::new(AtomicI64::new(next_seed_draft_id()));
     let (work_tx, mut work_rx) = mpsc::unbounded_channel::<TgWork>();
 
@@ -788,7 +908,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
         let out_questions = Arc::clone(&question_uis);
         let out_qmsgs = Arc::clone(&question_messages);
         let out_draft_seq = Arc::clone(&next_draft_id);
-        let out_use_native = Arc::clone(&use_native_draft);
+        let out_chats = Arc::clone(&chat_sessions);
         let edit_interval =
             Duration::from_millis(app.cfg.channels.telegram.stream_edit_ms.max(1500));
 
@@ -797,69 +917,68 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
-                        let due: Vec<DraftPushTarget> = {
-                            let mut guard = out_drafts.lock().await;
-                            let mut counts_by_chat: HashMap<i64, usize> = HashMap::new();
-                            for d in guard.values() {
-                                *counts_by_chat.entry(d.chat_id).or_default() += 1;
+                        // One unified panel message per chat: pick the chats whose focused
+                        // draft is due, then refresh that single message.
+                        let due_chats: Vec<i64> = {
+                            let guard = out_drafts.lock().await;
+                            let mut by_chat: HashMap<i64, Vec<(String, Instant, bool, bool, bool)>> =
+                                HashMap::new();
+                            for ((rid, _), d) in guard.iter() {
+                                by_chat.entry(d.chat_id).or_default().push((
+                                    rid.clone(),
+                                    d.last_edit,
+                                    d.dirty,
+                                    d.background,
+                                    d.has_pushed_once,
+                                ));
                             }
-                            let mut list = Vec::new();
-                            for ((rid, _), draft) in guard.iter_mut() {
-                                if tg_chat_cooldown_remaining(draft.chat_id).is_some() {
+                            let mut chats = Vec::new();
+                            for (chat_id, entries) in by_chat {
+                                if tg_chat_cooldown_remaining(chat_id).is_some() {
                                     continue;
                                 }
-                                let shared_chat = counts_by_chat.get(&draft.chat_id).copied().unwrap_or(1) > 1;
-                                // Throttle idle spinner updates strongly to prevent Telegram 429 edit storms.
-                                let base_cadence = if draft.background {
-                                    if draft.dirty {
+                                // Focused draft: foreground first, else the most recently edited.
+                                let focused = entries
+                                    .iter()
+                                    .filter(|e| !e.3)
+                                    .max_by_key(|e| e.1)
+                                    .or_else(|| entries.iter().max_by_key(|e| e.1));
+                                let Some(f) = focused else { continue };
+                                let (_, last_edit, dirty, background, pushed) = *f;
+                                let base_cadence = if background {
+                                    if dirty {
                                         Duration::from_millis(4500)
                                     } else {
                                         Duration::from_millis(9000)
                                     }
-                                } else if !draft.dirty {
-                                    if draft.has_pushed_once {
+                                } else if !dirty {
+                                    if pushed {
                                         Duration::from_millis(6000)
                                     } else {
                                         Duration::from_millis(1200)
                                     }
-                                } else if draft.buf.is_empty() {
-                                    Duration::from_millis(2400)
                                 } else {
                                     edit_interval.max(Duration::from_millis(2000))
                                 };
-                                let cadence = if shared_chat {
+                                let cadence = if entries.len() > 1 {
                                     base_cadence.max(Duration::from_millis(3600))
                                 } else {
                                     base_cadence
                                 };
-                                if draft.last_edit.elapsed() >= cadence {
-                                    draft.tick = draft.tick.wrapping_add(1);
-                                    draft.dirty = false;
-                                    draft.last_edit = Instant::now();
-                                    let reply_markup = draft
-                                        .background
-                                        .then(|| bg_switch_markup(&draft.session_id));
-                                    list.push(DraftPushTarget {
-                                        run_id: rid.clone(),
-                                        chat_id: draft.chat_id,
-                                        message_id: draft.message_id,
-                                        draft_id: draft.draft_id,
-                                        allow_native: draft.allow_native_draft && !draft.background,
-                                        preview: render_preview(draft),
-                                        reply_markup,
-                                    });
+                                if last_edit.elapsed() >= cadence {
+                                    chats.push(chat_id);
                                 }
                             }
-                            list
+                            chats
                         };
-                        for target in due {
-                            push_draft_preview(
+                        for chat_id in due_chats {
+                            push_chat_panel(
                                 &out_http,
                                 &out_base,
                                 &out_app,
                                 &out_drafts,
-                                &out_use_native,
-                                target,
+                                &out_chats,
+                                chat_id,
                             )
                             .await;
                         }
@@ -910,6 +1029,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                 if let Some(msg_id) = send_question_prompt(
                                     &out_http,
                                     &out_base,
+                                    &out_app,
                                     chat_id,
                                     &question,
                                     &out_questions,
@@ -941,7 +1061,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                 }
                             }
                             TgWork::FlushDraft { run_id, chat_id } => {
-                                let targets: Vec<DraftPushTarget> = {
+                                let chats: Vec<i64> = {
                                     let mut guard = out_drafts.lock().await;
                                     let mut list = Vec::new();
                                     for ((rid, cid), draft) in guard.iter_mut() {
@@ -963,29 +1083,18 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                         draft.tick = draft.tick.wrapping_add(1);
                                         draft.dirty = false;
                                         draft.last_edit = Instant::now();
-                                        let reply_markup = draft
-                                            .background
-                                            .then(|| bg_switch_markup(&draft.session_id));
-                                        list.push(DraftPushTarget {
-                                            run_id: rid.clone(),
-                                            chat_id: draft.chat_id,
-                                            message_id: draft.message_id,
-                                            draft_id: draft.draft_id,
-                                            allow_native: draft.allow_native_draft && !draft.background,
-                                            preview: render_preview(draft),
-                                            reply_markup,
-                                        });
+                                        list.push(draft.chat_id);
                                     }
                                     list
                                 };
-                                for target in targets {
-                                    push_draft_preview(
+                                for chat_id in chats {
+                                    push_chat_panel(
                                         &out_http,
                                         &out_base,
                                         &out_app,
                                         &out_drafts,
-                                        &out_use_native,
-                                        target,
+                                        &out_chats,
+                                        chat_id,
                                     )
                                     .await;
                                 }
@@ -1040,6 +1149,10 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                         &text,
                                     )
                                     .await;
+                                    // The step message just took the bottom slot of the chat:
+                                    // retire the card that was edited into it and re-post the
+                                    // live panel below the new message.
+                                    let _ = out_app.store.delete_kv(&tg_panel_key(chat_id));
                                     let next_target = {
                                         let mut guard = out_drafts.lock().await;
                                         guard
@@ -1049,25 +1162,17 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                                 d.tick = d.tick.wrapping_add(1);
                                                 d.dirty = false;
                                                 d.last_edit = Instant::now();
-                                                DraftPushTarget {
-                                                    run_id: run_id.clone(),
-                                                    chat_id: d.chat_id,
-                                                    message_id: d.message_id,
-                                                    draft_id: d.draft_id,
-                                                    allow_native: d.allow_native_draft,
-                                                    preview: render_preview(d),
-                                                    reply_markup: None,
-                                                }
+                                                d.chat_id
                                             })
                                     };
-                                    if let Some(target) = next_target {
-                                        push_draft_preview(
+                                    if next_target.is_some() {
+                                        push_chat_panel(
                                             &out_http,
                                             &out_base,
                                             &out_app,
                                             &out_drafts,
-                                            &out_use_native,
-                                            target,
+                                            &out_chats,
+                                            chat_id,
                                         )
                                         .await;
                                     }
@@ -1093,39 +1198,22 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                         .delete_kv(&tg_progress_key(&session_id, d.chat_id));
                                     if d.background {
                                         let err_preview = clip_inline_preview(&error, 240);
-                                        let html = format!(
-                                            "<b>Error en segundo plano</b>\n<b>{}</b> · <code>{}</code>\n<blockquote><code>{}</code></blockquote>",
-                                            escape_html_text(&clip_inline_preview(&d.title, 48)),
-                                            escape_html_text(&d.session_id),
-                                            escape_html_text(&err_preview)
+                                        // A failed background run also leaves a persistent
+                                        // «Ver resultado» button until the user taps it.
+                                        store_pending_result(
+                                            &out_app.store,
+                                            d.chat_id,
+                                            &session_id,
+                                            &d.title,
+                                            &format!("Error: {err_preview}"),
                                         );
-                                        let markup = Some(json!({
-                                            "inline_keyboard": [[{
-                                                "text": "↻ Revisar",
-                                                "callback_data": format!("resume:{}", d.session_id)
-                                            }]]
-                                        }));
-                                        if let Some(mid) = d.message_id
-                                            && edit_html_with_markup(
-                                                &out_http,
-                                                &out_base,
-                                                d.chat_id,
-                                                mid,
-                                                &html,
-                                                markup.clone(),
-                                            )
-                                            .await
-                                            .is_ok()
-                                        {
-                                            continue;
-                                        }
-                                        let _ = send_html_reliable(
+                                        push_chat_panel(
                                             &out_http,
                                             &out_base,
                                             &out_app,
+                                            &out_drafts,
+                                            &out_chats,
                                             d.chat_id,
-                                            &html,
-                                            markup,
                                         )
                                         .await;
                                     } else {
@@ -1205,34 +1293,22 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                         .delete_kv(&tg_progress_key(&session_id, d.chat_id));
                                     if d.background {
                                         let snippet = clip_inline_preview(&text, 240);
-                                        let html = format!(
-                                            "<b>Tarea completada en segundo plano</b>\n<b>{}</b> · <code>{}</code>\n<blockquote>{}</blockquote>",
-                                            escape_html_text(&clip_inline_preview(&d.title, 48)),
-                                            escape_html_text(&session_id),
-                                            escape_html_text(&snippet)
+                                        // Persist the result so its «Ver resultado» button survives
+                                        // every panel re-render and daemon restart until tapped.
+                                        store_pending_result(
+                                            &out_app.store,
+                                            d.chat_id,
+                                            &session_id,
+                                            &d.title,
+                                            &snippet,
                                         );
-                                        let markup = Some(bg_result_markup(&session_id));
-                                        if let Some(mid) = d.message_id
-                                            && edit_html_with_markup(
-                                                &out_http,
-                                                &out_base,
-                                                d.chat_id,
-                                                mid,
-                                                &html,
-                                                markup.clone(),
-                                            )
-                                            .await
-                                            .is_ok()
-                                        {
-                                            continue;
-                                        }
-                                        let _ = send_html_reliable(
+                                        push_chat_panel(
                                             &out_http,
                                             &out_base,
                                             &out_app,
+                                            &out_drafts,
+                                            &out_chats,
                                             d.chat_id,
-                                            &html,
-                                            markup,
                                         )
                                         .await;
                                     } else {
@@ -1259,6 +1335,9 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                                 );
                                             }
                                         }
+                                        // The panel message was consumed by the final answer;
+                                        // drop the stale id so the next run opens a fresh one.
+                                        let _ = out_app.store.delete_kv(&tg_panel_key(d.chat_id));
                                     }
                                 }
                                 if !delivered {
@@ -1368,6 +1447,9 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
             }
 
             let peer_key = chat_id.to_string();
+            if let Some(mid) = msg.get("message_id").and_then(|v| v.as_i64()) {
+                note_tg_last_msg(&app.store, chat_id, mid);
+            }
             let bound_session = app
                 .store
                 .get_channel_binding(ChannelKind::Telegram, &peer_key)
@@ -1575,7 +1657,7 @@ async fn attach_telegram_session(
     chat_id: i64,
     peer_key: &str,
     target_sid: &str,
-    edit_message_id: Option<i64>,
+    _edit_message_id: Option<i64>,
 ) -> anyhow::Result<()> {
     let current_sid = app
         .store
@@ -1603,20 +1685,6 @@ async fn attach_telegram_session(
         .await
         .insert(chat_id, target_sid.to_string());
     let _ = app.store.delete_kv(&tg_progress_key(target_sid, chat_id));
-
-    let msg = build_resume_summary_html(app, target_sid, true).await;
-    if !msg.is_empty() {
-        if let Some(mid) = edit_message_id
-            && mid > 0
-            && msg.chars().count() < CHUNK_CHARS
-        {
-            if edit_html(http, base, chat_id, mid, &msg).await.is_err() {
-                let _ = send_html_reliable(http, base, app, chat_id, &msg, None).await;
-            }
-        } else {
-            let _ = send_html_reliable(http, base, app, chat_id, &msg, None).await;
-        }
-    }
 
     // Re-promote or hydrate an active run for this session in real time without interrupting it.
     let mut flush_run_id: Option<String> = None;
@@ -1655,6 +1723,39 @@ async fn attach_telegram_session(
             drafts.lock().await.remove(&(rid, chat_id));
         }
     }
+
+    // If the session already finished while the user was away, push its result
+    // automatically instead of making them ask the agent for it. The `seen`
+    // marker keeps it from being re-sent on every switch back.
+    if flush_run_id.is_none() {
+        let stamp = app
+            .store
+            .get_session(target_sid)
+            .ok()
+            .flatten()
+            .map(|s| s.updated_at)
+            .unwrap_or_default();
+        let has_result = has_pending_result(&app.store, chat_id, target_sid);
+        let steps_done = app
+            .store
+            .get_session(target_sid)
+            .ok()
+            .flatten()
+            .map(|s| {
+                let st = kaede_core::steps::tree_stats(&s.steps);
+                st.total > 0 && st.done == st.total
+            })
+            .unwrap_or(false);
+        let unseen = !stamp.is_empty()
+            && !result_already_seen(&app.store, chat_id, target_sid, &stamp);
+        if (has_result || steps_done) && unseen {
+            deliver_session_result(app, http, base, chat_id, target_sid).await;
+            mark_result_seen(&app.store, chat_id, target_sid, &stamp);
+        }
+    }
+
+    // Refresh the unified panel (progress + session buttons) instead of a separate summary card.
+    push_chat_panel(http, base, app, drafts, chat_sessions, chat_id).await;
     if let Some(run_id) = flush_run_id {
         let _ = work_tx.send(TgWork::FlushDraft {
             run_id,
@@ -1663,10 +1764,77 @@ async fn attach_telegram_session(
     }
 
     if let Some(pq) = app.get_pending_question(target_sid).await {
-        let _ = send_question_prompt(http, base, chat_id, &pq, question_uis).await;
+        let _ = send_question_prompt(http, base, app, chat_id, &pq, question_uis).await;
     }
 
     Ok(())
+}
+
+/// Deliver the final result of a finished session and clear its pending-result
+/// marker, so the «Ver resultado» button disappears only after the user taps it.
+async fn deliver_session_result(
+    app: &Arc<DaemonApp>,
+    http: &Client,
+    base: &str,
+    chat_id: i64,
+    session_id: &str,
+) {
+    let pending = app
+        .store
+        .get_kv(&tg_result_key(chat_id, session_id))
+        .ok()
+        .flatten()
+        .and_then(|v| serde_json::from_str::<Value>(&v).ok());
+
+    let title = pending
+        .as_ref()
+        .and_then(|p| p.get("title"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .or_else(|| {
+            app.store
+                .get_session(session_id)
+                .ok()
+                .flatten()
+                .map(|s| s.title)
+        })
+        .unwrap_or_else(|| session_id.to_string());
+
+    let last_assistant = app
+        .store
+        .get_messages(session_id, Some(40))
+        .unwrap_or_default()
+        .into_iter()
+        .rev()
+        .find(|m| m.role == "assistant" && !m.content.trim().is_empty())
+        .map(|m| m.content);
+
+    let body = last_assistant
+        .or_else(|| {
+            pending
+                .as_ref()
+                .and_then(|p| p.get("snippet"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "La sesión terminó sin respuesta registrada.".to_string());
+
+    let header = format!(
+        "<b>Resultado · {}</b>\n<code>{}</code>\n\n",
+        escape_html_text(&clip_inline_preview(&title, 48)),
+        escape_html_text(session_id)
+    );
+    let chunks = split_markdown_chunks(&body, CHUNK_CHARS);
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let html = if idx == 0 {
+            format!("{header}{}", to_telegram_html(chunk))
+        } else {
+            to_telegram_html(chunk)
+        };
+        let _ = send_html_reliable(http, base, app, chat_id, &html, None).await;
+    }
+
+    clear_pending_result(&app.store, chat_id, session_id);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1698,6 +1866,9 @@ async fn handle_callback_query(
         return;
     }
     let peer_key = chat_id.to_string();
+    if message_id > 0 {
+        note_tg_last_msg(&app.store, chat_id, message_id);
+    }
 
     if let Some(raw_page) = data.strip_prefix("resume_page:") {
         let page = raw_page.trim().parse::<usize>().unwrap_or(0);
@@ -1724,6 +1895,12 @@ async fn handle_callback_query(
                 let _ = answer_callback(http, base, cb_id, "No hay sesiones").await;
             }
         }
+        return;
+    }
+
+    if let Some(target_sid) = data.strip_prefix("result:") {
+        let _ = answer_callback(http, base, cb_id, "Abriendo resultado").await;
+        deliver_session_result(app, http, base, chat_id, target_sid).await;
         return;
     }
 
@@ -2911,6 +3088,7 @@ fn render_question_html_and_markup(ui: &QuestionUi) -> (String, Option<Value>) {
 async fn send_question_prompt(
     http: &Client,
     base: &str,
+    app: &DaemonApp,
     chat_id: i64,
     q: &PendingQuestion,
     question_uis: &Arc<Mutex<HashMap<String, QuestionUi>>>,
@@ -2921,9 +3099,13 @@ async fn send_question_prompt(
     };
     let (html, markup) = render_question_html_and_markup(&ui);
     question_uis.lock().await.insert(q.id.clone(), ui);
-    send_html_with_markup(http, base, chat_id, &html, markup)
+    let mid = send_html_with_markup(http, base, chat_id, &html, markup)
         .await
-        .ok()
+        .ok();
+    if let Some(mid) = mid {
+        note_tg_last_msg(&app.store, chat_id, mid);
+    }
+    mid
 }
 
 fn is_allowed_telegram(app: &DaemonApp, user_id: i64, chat_id: i64) -> bool {
@@ -2941,22 +3123,172 @@ fn resolve_bound_tg_chats(app: &DaemonApp, session_id: &str) -> Vec<i64> {
         .collect()
 }
 
-fn bg_switch_markup(session_id: &str) -> Value {
-    json!({
-        "inline_keyboard": [[{
-            "text": "↻ Volver",
-            "callback_data": format!("resume:{session_id}")
-        }]]
-    })
+/// One session row inside the unified Telegram panel.
+#[derive(Clone, Debug)]
+struct PanelSession {
+    session_id: String,
+    title: String,
+    running: bool,
+    background: bool,
+    done: usize,
+    total: usize,
+    active_step: Option<String>,
+    pending_result: bool,
 }
 
-fn bg_result_markup(session_id: &str) -> Value {
-    json!({
-        "inline_keyboard": [[{
-            "text": "↻ Ver resultado",
-            "callback_data": format!("resume:{session_id}")
-        }]]
-    })
+/// Collect every session that deserves a button in the unified panel:
+/// live runs (foreground or background) plus sessions with an unread result.
+async fn collect_panel_sessions(
+    app: &DaemonApp,
+    chat_id: i64,
+    active_session: &str,
+) -> Vec<PanelSession> {
+    let mut rows: Vec<PanelSession> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for run in app.list_active_runs() {
+        seen.insert(run.session_id.clone());
+        rows.push(PanelSession {
+            session_id: run.session_id.clone(),
+            title: run.title.clone(),
+            running: true,
+            background: run.session_id != active_session,
+            done: run.done_steps,
+            total: run.total_steps,
+            active_step: run.active_step_title.clone(),
+            pending_result: false,
+        });
+    }
+
+    for res in pending_results(&app.store, chat_id) {
+        let sid = res
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if sid.is_empty() {
+            continue;
+        }
+        if let Some(row) = rows.iter_mut().find(|r| r.session_id == sid) {
+            row.pending_result = true;
+            continue;
+        }
+        if !seen.insert(sid.clone()) {
+            continue;
+        }
+        let title = res
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Sesión")
+            .to_string();
+        let (done, total) = app
+            .store
+            .get_session(&sid)
+            .ok()
+            .flatten()
+            .map(|s| {
+                let st = kaede_core::steps::tree_stats(&s.steps);
+                (st.done, st.total)
+            })
+            .unwrap_or((0, 0));
+        rows.push(PanelSession {
+            session_id: sid,
+            title,
+            running: false,
+            background: true,
+            done,
+            total,
+            active_step: None,
+            pending_result: true,
+        });
+    }
+
+    // Keep the active session first so its button is always the top row.
+    rows.sort_by_key(|r| (r.session_id != active_session, !r.running, r.session_id.clone()));
+    rows
+}
+
+/// Inline keyboard for the unified panel: one switch button per session plus a
+/// persistent «Ver resultado» button for every session with an unread result.
+fn panel_markup(rows: &[PanelSession], active_session: &str) -> Option<Value> {
+    let mut kb: Vec<Vec<Value>> = Vec::new();
+    for r in rows {
+        let is_active = r.session_id == active_session;
+        let prefix = if is_active {
+            "● "
+        } else if r.running {
+            "◐ "
+        } else {
+            ""
+        };
+        let label = format!("{prefix}{}", clip_inline_preview(&r.title, 34));
+        kb.push(vec![json!({
+            "text": label,
+            "callback_data": format!("resume:{}", r.session_id)
+        })]);
+    }
+    for r in rows.iter().filter(|r| r.pending_result) {
+        kb.push(vec![json!({
+            "text": format!("↻ Ver resultado · {}", clip_inline_preview(&r.title, 26)),
+            "callback_data": format!("result:{}", r.session_id)
+        })]);
+    }
+    (!kb.is_empty()).then(|| json!({ "inline_keyboard": kb }))
+}
+
+/// Render the unified panel body: live progress of the focused session plus a
+/// compact list of the other sessions that have buttons.
+fn render_panel_html(
+    rows: &[PanelSession],
+    active_session: &str,
+    focused_preview: Option<&str>,
+) -> String {
+    let mut html = String::new();
+    if let Some(preview) = focused_preview {
+        html.push_str(preview);
+    } else if let Some(cur) = rows.iter().find(|r| r.session_id == active_session) {
+        let _ = write!(
+            html,
+            "<b>{}</b>\n<code>{}</code>",
+            escape_html_text(&clip_inline_preview(&cur.title, 48)),
+            escape_html_text(&cur.session_id)
+        );
+        if cur.total > 0 {
+            let pct = (cur.done * 100) / cur.total.max(1);
+            let _ = write!(html, "\n<i>Plan {}/{} ({pct}%)</i>", cur.done, cur.total);
+        }
+    }
+
+    let others: Vec<&PanelSession> = rows
+        .iter()
+        .filter(|r| r.session_id != active_session)
+        .collect();
+    if !others.is_empty() {
+        if !html.is_empty() {
+            html.push_str("\n\n");
+        }
+        html.push_str("<b>Sesiones</b>");
+        for r in others {
+            let state = if r.running {
+                if r.total > 0 {
+                    let pct = (r.done * 100) / r.total.max(1);
+                    format!("en curso · {}/{} ({pct}%)", r.done, r.total)
+                } else {
+                    "en curso".to_string()
+                }
+            } else if r.pending_result {
+                "resultado listo".to_string()
+            } else {
+                "inactiva".to_string()
+            };
+            let _ = write!(
+                html,
+                "\n• <b>{}</b> · <i>{state}</i>",
+                escape_html_text(&clip_inline_preview(&r.title, 40))
+            );
+        }
+    }
+    html
 }
 
 fn draft_from_active_run(
@@ -3297,7 +3629,10 @@ async fn send_html_reliable(
         send_html(http, base, chat_id, html).await
     };
     match res {
-        Ok(_) => Ok(true),
+        Ok(mid) => {
+            note_tg_last_msg(&app.store, chat_id, mid);
+            Ok(true)
+        }
         Err(err) => {
             if let Some(rem) = tg_chat_cooldown_remaining(chat_id) {
                 persist_tg_rate_limit(&app.store, chat_id, rem.as_secs());
@@ -3360,28 +3695,32 @@ async fn deliver_final_text(
         {
             continue;
         }
-        if let Err(err) = send_html(http, base, chat_id, &html).await {
-            if let Some(rem) = tg_chat_cooldown_remaining(chat_id) {
-                persist_tg_rate_limit(&app.store, chat_id, rem.as_secs());
-                if rem <= MAX_SHORT_COOLDOWN_WAIT {
-                    tokio::time::sleep(rem + Duration::from_millis(100)).await;
-                    if send_html(http, base, chat_id, &html).await.is_ok() {
-                        continue;
+        match send_html(http, base, chat_id, &html).await {
+            Ok(mid) => note_tg_last_msg(&app.store, chat_id, mid),
+            Err(err) => {
+                if let Some(rem) = tg_chat_cooldown_remaining(chat_id) {
+                    persist_tg_rate_limit(&app.store, chat_id, rem.as_secs());
+                    if rem <= MAX_SHORT_COOLDOWN_WAIT {
+                        tokio::time::sleep(rem + Duration::from_millis(100)).await;
+                        if let Ok(mid) = send_html(http, base, chat_id, &html).await {
+                            note_tg_last_msg(&app.store, chat_id, mid);
+                            continue;
+                        }
                     }
                 }
+                // Queue current chunk AND every trailing chunk in exact order.
+                persist_tg_outbox(&app.store, chat_id, &html);
+                for rest in &chunks[idx + 1..] {
+                    persist_tg_outbox(&app.store, chat_id, &to_telegram_html(rest));
+                }
+                tracing::warn!(
+                    chat_id,
+                    queued = chunks.len() - idx,
+                    error = %err,
+                    "Telegram send_html failed; queued remaining final chunks in tg_outbox"
+                );
+                break;
             }
-            // Queue current chunk AND every trailing chunk in exact order.
-            persist_tg_outbox(&app.store, chat_id, &html);
-            for rest in &chunks[idx + 1..] {
-                persist_tg_outbox(&app.store, chat_id, &to_telegram_html(rest));
-            }
-            tracing::warn!(
-                chat_id,
-                queued = chunks.len() - idx,
-                error = %err,
-                "Telegram send_html failed; queued remaining final chunks in tg_outbox"
-            );
-            break;
         }
     }
 }
@@ -3576,11 +3915,195 @@ async fn send_message(
     Ok(mid)
 }
 
+/// Best-effort removal of a superseded panel message. Failures are ignored:
+/// the caller already dropped the id and will post a fresh card.
+async fn delete_message(
+    http: &Client,
+    base: &str,
+    chat_id: i64,
+    message_id: i64,
+) -> anyhow::Result<()> {
+    let payload = json!({
+        "chat_id": chat_id,
+        "message_id": message_id,
+    });
+    let resp = http
+        .post(format!("{base}/deleteMessage"))
+        .json(&payload)
+        .send()
+        .await?;
+    let status = resp.status();
+    let val: Value = resp.json().await.unwrap_or(Value::Null);
+    if !status.is_success() || val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        tracing::debug!(chat_id, message_id, %val, "Telegram deleteMessage skipped");
+    }
+    Ok(())
+}
+
 enum DraftError {
     Unsupported { permanent_global: bool, reason: String },
     Transient(anyhow::Error),
 }
 
+/// Snapshot of the focused draft for one chat, taken under the drafts lock.
+struct FocusedDraft {
+    session_id: String,
+    message_id: Option<i64>,
+    draft_id: i64,
+    allow_native: bool,
+    preview: String,
+}
+
+/// Refresh the single unified panel message of `chat_id`: live progress of the
+/// focused session plus one switch button per session and a persistent
+/// «Ver resultado» button for every unread background result.
+async fn push_chat_panel(
+    http: &Client,
+    base: &str,
+    app: &DaemonApp,
+    drafts: &TgDraftMap,
+    chat_sessions: &Arc<Mutex<HashMap<i64, String>>>,
+    chat_id: i64,
+) {
+    if tg_chat_cooldown_remaining(chat_id).is_some() {
+        return;
+    }
+
+    let focused: Option<FocusedDraft> = {
+        let mut guard = drafts.lock().await;
+        let mut candidates: Vec<(String, Instant)> = Vec::new();
+        for ((rid, cid), d) in guard.iter() {
+            if *cid == chat_id {
+                candidates.push((rid.clone(), d.last_edit));
+            }
+        }
+        // Prefer a foreground draft; otherwise the most recently edited one.
+        let fg: Vec<&(String, Instant)> = candidates
+            .iter()
+            .filter(|(rid, _)| {
+                guard
+                    .get(&(rid.clone(), chat_id))
+                    .is_some_and(|d| !d.background)
+            })
+            .collect();
+        let chosen = fg
+            .iter()
+            .max_by_key(|(_, t)| *t)
+            .copied()
+            .or_else(|| candidates.iter().max_by_key(|(_, t)| *t));
+        chosen.and_then(|(rid, _)| {
+            guard.get_mut(&(rid.clone(), chat_id)).map(|d| {
+                d.tick = d.tick.wrapping_add(1);
+                d.dirty = false;
+                d.last_edit = Instant::now();
+                FocusedDraft {
+                    session_id: d.session_id.clone(),
+                    message_id: d.message_id,
+                    draft_id: d.draft_id,
+                    allow_native: d.allow_native_draft && !d.background,
+                    preview: render_preview(d),
+                }
+            })
+        })
+    };
+
+    let active_session = {
+        let bound = chat_sessions.lock().await.get(&chat_id).cloned();
+        bound
+            .or_else(|| focused.as_ref().map(|f| f.session_id.clone()))
+            .unwrap_or_default()
+    };
+
+    let rows = collect_panel_sessions(app, chat_id, &active_session).await;
+    let html = render_panel_html(
+        &rows,
+        &active_session,
+        focused.as_ref().map(|f| f.preview.as_str()),
+    );
+    let markup = panel_markup(&rows, &active_session);
+
+    let persisted_mid = app
+        .store
+        .get_kv(&tg_panel_key(chat_id))
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|&id| id > 0);
+    let mid = persisted_mid.or_else(|| focused.as_ref().and_then(|f| f.message_id));
+
+    // The live card must always be the newest message of the chat: if anything
+    // was posted after it, retire the old card and post a fresh one at the end.
+    let mut buried = false;
+    if let Some(id) = mid
+        && tg_panel_is_buried(&app.store, chat_id, id)
+    {
+        buried = true;
+        let _ = delete_message(http, base, chat_id, id).await;
+        let _ = app.store.delete_kv(&tg_panel_key(chat_id));
+        let mut guard = drafts.lock().await;
+        for ((_, cid), d) in guard.iter_mut() {
+            if *cid == chat_id && d.message_id == Some(id) {
+                d.message_id = None;
+                d.has_pushed_once = false;
+            }
+        }
+    } else if let Some(id) = mid {
+        let res = edit_html_with_markup(http, base, chat_id, id, &html, markup.clone()).await;
+        if res.is_ok() {
+            return;
+        }
+        let err = res.unwrap_err();
+        if let Some(rem) = tg_chat_cooldown_remaining(chat_id) {
+            persist_tg_rate_limit(&app.store, chat_id, rem.as_secs());
+        }
+        let lower = err.to_string().to_lowercase();
+        if !(lower.contains("message to edit not found") || lower.contains("message_id_invalid")) {
+            tracing::debug!(error = %err, "Telegram panel edit skipped");
+            return;
+        }
+        let _ = app.store.delete_kv(&tg_panel_key(chat_id));
+    }
+
+    // Native drafts cannot carry inline keyboards, so only use them when there is no markup.
+    // A buried card must be re-posted as a real message so it lands at the bottom.
+    if !buried
+        && markup.is_none()
+        && chat_id > 0
+        && let Some(ref f) = focused
+        && f.allow_native
+    {
+        match send_message_draft(http, base, chat_id, f.draft_id, &html).await {
+            Ok(()) => return,
+            Err(DraftError::Unsupported { .. }) | Err(DraftError::Transient(_)) => {}
+        }
+    }
+
+    match send_html_with_markup(http, base, chat_id, &html, markup).await {
+        Ok(new_mid) => {
+            let _ = app
+                .store
+                .set_kv(&tg_panel_key(chat_id), &new_mid.to_string());
+            note_tg_last_msg(&app.store, chat_id, new_mid);
+            if let Some(ref f) = focused {
+                let mut guard = drafts.lock().await;
+                for ((_, cid), d) in guard.iter_mut() {
+                    if *cid == chat_id && d.session_id == f.session_id {
+                        d.message_id = Some(new_mid);
+                        d.has_pushed_once = true;
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            if let Some(rem) = tg_chat_cooldown_remaining(chat_id) {
+                persist_tg_rate_limit(&app.store, chat_id, rem.as_secs());
+            }
+            tracing::debug!(error = %err, "Telegram panel send failed");
+        }
+    }
+}
+
+#[allow(dead_code)]
 async fn push_draft_preview(
     http: &Client,
     base: &str,
@@ -4703,5 +5226,139 @@ mod tests {
         assert_eq!(recorded, 121);
         assert!(tg_cooldown_guard(chat_id).is_err());
         TG_CHAT_COOLDOWN.lock().unwrap().remove(&chat_id);
+    }
+
+    #[test]
+    fn panel_markup_lists_one_button_per_session_and_persistent_result_button() {
+        let rows = vec![
+            PanelSession {
+                session_id: "tg-1".into(),
+                title: "Sesión activa".into(),
+                running: true,
+                background: false,
+                done: 2,
+                total: 4,
+                active_step: None,
+                pending_result: false,
+            },
+            PanelSession {
+                session_id: "tg-2".into(),
+                title: "Tarea de fondo".into(),
+                running: false,
+                background: true,
+                done: 3,
+                total: 3,
+                active_step: None,
+                pending_result: true,
+            },
+        ];
+        let markup = panel_markup(&rows, "tg-1").expect("panel must expose buttons");
+        let kb = markup["inline_keyboard"].as_array().unwrap();
+        // One switch button per session + one «Ver resultado» button.
+        assert_eq!(kb.len(), 3);
+        assert_eq!(kb[0][0]["callback_data"], "resume:tg-1");
+        assert_eq!(kb[1][0]["callback_data"], "resume:tg-2");
+        assert_eq!(kb[2][0]["callback_data"], "result:tg-2");
+        assert!(kb[2][0]["text"].as_str().unwrap().contains("Ver resultado"));
+    }
+
+    #[test]
+    fn pending_result_survives_until_explicitly_cleared() {
+        let dir = std::env::temp_dir().join(format!("kaede-tg-res-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store =
+            kaede_core::store::StateStore::open(&dir.join("state.db"), "/tmp", "test-model")
+                .unwrap();
+
+        store_pending_result(&store, 42, "tg-9", "Tarea", "listo");
+        assert!(has_pending_result(&store, 42, "tg-9"));
+        // Re-rendering the panel must not drop the button.
+        assert_eq!(pending_results(&store, 42).len(), 1);
+        assert!(has_pending_result(&store, 42, "tg-9"));
+
+        clear_pending_result(&store, 42, "tg-9");
+        assert!(!has_pending_result(&store, 42, "tg-9"));
+        assert!(pending_results(&store, 42).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn result_seen_marker_prevents_resending_the_same_finish() {
+        let dir = std::env::temp_dir().join(format!("kaede-tg-seen-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store =
+            kaede_core::store::StateStore::open(&dir.join("state.db"), "/tmp", "test-model")
+                .unwrap();
+
+        assert!(!result_already_seen(&store, 7, "tg-1", "2026-01-01T00:00:00Z"));
+        mark_result_seen(&store, 7, "tg-1", "2026-01-01T00:00:00Z");
+        assert!(result_already_seen(&store, 7, "tg-1", "2026-01-01T00:00:00Z"));
+        // A newer finish (new updated_at) is delivered again.
+        assert!(!result_already_seen(&store, 7, "tg-1", "2026-01-02T00:00:00Z"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn panel_body_shows_focused_progress_and_other_sessions() {
+        let rows = vec![
+            PanelSession {
+                session_id: "tg-1".into(),
+                title: "Sesión activa".into(),
+                running: true,
+                background: false,
+                done: 1,
+                total: 2,
+                active_step: None,
+                pending_result: false,
+            },
+            PanelSession {
+                session_id: "tg-2".into(),
+                title: "Tarea de fondo".into(),
+                running: false,
+                background: true,
+                done: 3,
+                total: 3,
+                active_step: None,
+                pending_result: true,
+            },
+        ];
+        let html = render_panel_html(&rows, "tg-1", Some("<b>Ejecutando</b> bash"));
+        assert!(html.contains("Ejecutando"));
+        assert!(html.contains("Sesiones"));
+        assert!(html.contains("Tarea de fondo"));
+        assert!(html.contains("resultado listo"));
+    }
+
+    #[test]
+    fn panel_is_buried_only_when_a_newer_message_exists() {
+        let dir = std::env::temp_dir().join(format!("kaede-tg-buried-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store =
+            kaede_core::store::StateStore::open(&dir.join("state.db"), "/tmp", "test-model")
+                .unwrap();
+        let chat_id = 4242i64;
+
+        // Nothing observed yet: the panel is the newest thing we know about.
+        assert!(!tg_panel_is_buried(&store, chat_id, 100));
+
+        // The panel itself is the last message: keep editing it in place.
+        note_tg_last_msg(&store, chat_id, 100);
+        assert!(!tg_panel_is_buried(&store, chat_id, 100));
+
+        // A newer message (user, step message, command reply) buries the card.
+        note_tg_last_msg(&store, chat_id, 101);
+        assert!(tg_panel_is_buried(&store, chat_id, 100));
+
+        // Re-posting the panel at the bottom clears the burial.
+        note_tg_last_msg(&store, chat_id, 102);
+        assert!(!tg_panel_is_buried(&store, chat_id, 102));
+
+        // Older ids never move the watermark backwards.
+        note_tg_last_msg(&store, chat_id, 50);
+        assert_eq!(tg_last_msg_id(&store, chat_id), Some(102));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

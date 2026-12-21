@@ -31,7 +31,7 @@ pub fn tool_definition() -> (&'static str, &'static str, Value) {
                 "state": { "type": "string", "enum": ["exit", "appear"], "description": "For `wait`: wait until target exits or appears (default exit)." },
                 "timeout_secs": { "type": "integer", "description": "Timeout in seconds for `wait` (default 30, max 300)." },
                 "signal": { "type": "string", "enum": ["TERM", "KILL", "INT", "HUP", "TREE"], "description": "For `kill`: signal to send (TREE stops systemd scope / process group). Default TERM." },
-                "limit": { "type": "integer", "description": "Max rows for `list` (default 30, max 200)." }
+                "limit": { "type": "integer", "description": "Max rows for `list` (default 30, no upper cap)." }
             }
         }),
     )
@@ -86,7 +86,7 @@ fn list_procs(args: &Value) -> Result<String> {
         .get("limit")
         .and_then(|v| v.as_u64())
         .unwrap_or(30)
-        .clamp(1, 200) as usize;
+        .max(1) as usize;
 
     let mut procs = scan_procs(pattern)?;
     procs.sort_by(|a, b| b.rss_kb.cmp(&a.rss_kb).then_with(|| a.pid.cmp(&b.pid)));

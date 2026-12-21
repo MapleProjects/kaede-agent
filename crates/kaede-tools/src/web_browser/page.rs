@@ -16,6 +16,13 @@ use super::cdp::Cdp;
 /// links is not more useful than one with 60: the agent scrolls or filters.
 const MAX_ROWS: usize = 60;
 
+/// Hard ceiling on the readable text handed to the model. Without it a long
+/// article or a chat log pushes megabytes into the context, and the old
+/// node-count guard (`out.length > 400`) was checked only when entering
+/// `walk`, so it neither bounded the size nor let the agent see anything past
+/// the same fixed prefix of the page.
+const MAX_TEXT_CHARS: usize = 12_000;
+
 /// The snapshot script. Kept as one expression so it costs one round trip.
 ///
 /// Rules that matter:
@@ -166,13 +173,34 @@ const SNAPSHOT_JS: &str = r##"
 const TEXT_JS: &str = r##"
 (() => {
   const skip = new Set(['SCRIPT','STYLE','NOSCRIPT','SVG','IFRAME']);
+  const MAX_CHARS = __MAX_CHARS__;
   const out = [];
+  let used = 0;
+  let cut = false;
+  // The budget is enforced per text node, not per walk() call: a single
+  // element can hold thousands of direct text children, and the old guard
+  // never saw them.
+  const push = (t) => {
+    if (cut) return;
+    if (used + t.length + 1 > MAX_CHARS) {
+      const room = MAX_CHARS - used - 1;
+      if (room > 0) {
+        out.push(t.slice(0, room));
+        used += room + 1;
+      }
+      cut = true;
+      return;
+    }
+    out.push(t);
+    used += t.length + 1;
+  };
   const walk = (node) => {
-    if (out.length > 400) return;
+    if (cut) return;
     for (const child of node.childNodes) {
+      if (cut) return;
       if (child.nodeType === 3) {
         const t = child.textContent.replace(/\s+/g, ' ').trim();
-        if (t) out.push(t);
+        if (t) push(t);
       } else if (child.nodeType === 1 && !skip.has(child.tagName)) {
         const s = getComputedStyle(child);
         if (s.display === 'none' || s.visibility === 'hidden') continue;
@@ -181,15 +209,24 @@ const TEXT_JS: &str = r##"
     }
   };
   walk(document.body || document.documentElement);
-  return out.join('\n');
+  const body = out.join('\n');
+  // Say so when the text was cut: a silent prefix reads as "the page ends
+  // here" and the agent stops looking for the rest.
+  return cut
+    ? body + '\n... (text cut at ' + MAX_CHARS + ' chars; use a selector or scroll to read further)'
+    : body;
 })()
 "##;
+
+fn text_js() -> String {
+    TEXT_JS.replace("__MAX_CHARS__", &MAX_TEXT_CHARS.to_string())
+}
 
 pub async fn snapshot(cdp: &Cdp, full: bool) -> Result<String> {
     let js = SNAPSHOT_JS.replace("__MAX__", &MAX_ROWS.to_string());
     let mut out = cdp.eval_str(&js).await?;
     if full {
-        let text = cdp.eval_str(TEXT_JS).await?;
+        let text = cdp.eval_str(&text_js()).await?;
         if !text.is_empty() {
             out.push_str("\n--- text ---\n");
             out.push_str(&text);
@@ -199,7 +236,7 @@ pub async fn snapshot(cdp: &Cdp, full: bool) -> Result<String> {
 }
 
 pub async fn text(cdp: &Cdp) -> Result<String> {
-    let t = cdp.eval_str(TEXT_JS).await?;
+    let t = cdp.eval_str(&text_js()).await?;
     if t.is_empty() {
         return Ok("(no readable text on this page)".into());
     }

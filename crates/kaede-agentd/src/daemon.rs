@@ -1,4 +1,4 @@
-use crate::agent_guard::{TurnProgressMonitor, build_turn_memory_gate};
+use crate::agent_guard::{LoopBreak, TurnProgressMonitor, build_loop_break_message, build_turn_memory_gate};
 use crate::channels::{
     clip_inline_preview, discord, extract_tool_command_preview, short_tool_name, telegram,
     whatsapp,
@@ -275,7 +275,8 @@ pub struct DaemonApp {
     session_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     abort_flags: Mutex<HashMap<String, Arc<AtomicBool>>>,
     active_runs: Arc<std::sync::Mutex<HashMap<String, Arc<ActiveRunControl>>>>,
-    subagent_sem: Arc<Semaphore>,
+    /// `None` = sin tope de subagentes concurrentes (`max_concurrent_subagents = 0`).
+    subagent_sem: Option<Arc<Semaphore>>,
     registry: Mutex<Option<Arc<ToolRegistry>>>,
     subagent_defs: Mutex<HashMap<String, SubagentDef>>,
     subagent_records: Mutex<HashMap<String, SubagentRecord>>,
@@ -284,6 +285,22 @@ pub struct DaemonApp {
     /// sesiones y surte efecto en el siguiente request LLM, incluso a mitad de
     /// turno. Se persiste en `config.toml` (`[provider].model`).
     active_model: std::sync::RwLock<String>,
+    /// Per-session workflow state for the current turn: whether a workflow was consulted
+    /// (find/get/apply/none or preflight) and which workflow is bound to the checklist.
+    workflow_turn: Mutex<HashMap<String, WorkflowTurnState>>,
+}
+
+/// Per-session workflow bookkeeping for the active turn.
+#[derive(Debug, Clone, Default)]
+pub struct WorkflowTurnState {
+    pub consulted: bool,
+    pub applied_id: Option<String>,
+    pub applied_revision: Option<u64>,
+    /// Node ids created by `apply`, in workflow step order.
+    pub applied_nodes: Vec<String>,
+    /// Candidate workflows surfaced by preflight this turn: (id, title). Used by the
+    /// planning gate to tell the agent exactly which ids it can `apply`.
+    pub candidates: Vec<(String, String)>,
 }
 
 impl DaemonApp {
@@ -373,8 +390,10 @@ impl DaemonApp {
         );
 
         let app = Arc::new(Self {
-            subagent_sem: Arc::new(Semaphore::new(cfg.daemon.max_concurrent_subagents.max(1))),
+            subagent_sem: (cfg.daemon.max_concurrent_subagents > 0)
+                .then(|| Arc::new(Semaphore::new(cfg.daemon.max_concurrent_subagents))),
             active_model: std::sync::RwLock::new(cfg.provider.model.clone()),
+            workflow_turn: Mutex::new(HashMap::new()),
             cfg,
             paths,
             store,
@@ -1541,7 +1560,23 @@ impl DaemonApp {
             _ => {}
         }
 
-        let preflight = self.memory.preflight("user", &combined_text).await;
+        let project = self
+            .store
+            .get_session(session_id)
+            .ok()
+            .flatten()
+            .and_then(|s| project_id_for_cwd(&s.cwd));
+        let active_workflows: Vec<String> = {
+            let st = self.workflow_turn.lock().await;
+            st.get(session_id)
+                .and_then(|s| s.applied_id.clone())
+                .into_iter()
+                .collect()
+        };
+        let preflight = self
+            .memory
+            .preflight_with_workflows("user", &combined_text, project.as_deref(), &active_workflows)
+            .await;
         let vault_hint = self.memory.vault_category_summary();
         let mut preflight_ctx = build_turn_memory_gate(
             &combined_text,
@@ -1721,7 +1756,20 @@ impl DaemonApp {
         self.spawn_auto_index_if_needed(&session.cwd);
 
         let is_human_turn = !matches!(channel, ChannelKind::System | ChannelKind::Subagent);
-        let preflight = self.memory.preflight("user", user_text).await;
+        let project = project_id_for_cwd(&session.cwd);
+        // Workflows in play this turn: the one applied, if any. Their rules are
+        // the only ones injected — there are no global rules.
+        let active_workflows: Vec<String> = {
+            let st = self.workflow_turn.lock().await;
+            st.get(session_id)
+                .and_then(|s| s.applied_id.clone())
+                .into_iter()
+                .collect()
+        };
+        let preflight = self
+            .memory
+            .preflight_with_workflows("user", user_text, project.as_deref(), &active_workflows)
+            .await;
         let vault_hint = self.memory.vault_category_summary();
         let mut matched_workflows = preflight
             .as_ref()
@@ -1784,6 +1832,21 @@ impl DaemonApp {
         let mut turn_usage = UsageMetrics::default();
         let mut final_text: String;
         let mut collected_media: Vec<MediaDelivery> = Vec::new();
+        // Reset the per-turn workflow state: consultation must happen inside THIS turn.
+        // Preflight candidates are recorded but do NOT count as consulted: the agent must
+        // explicitly `apply` one or declare `none`, otherwise the planning gate stays closed.
+        {
+            let mut st = self.workflow_turn.lock().await;
+            let entry = st.entry(session_id.to_string()).or_default();
+            entry.consulted = false;
+            entry.applied_id = None;
+            entry.applied_revision = None;
+            entry.applied_nodes.clear();
+            entry.candidates = matched_workflows
+                .iter()
+                .map(|w| (w.id.clone(), w.title.clone()))
+                .collect();
+        }
         let mut seen_tool_calls: HashSet<String> = HashSet::new();
         let mut monitor = TurnProgressMonitor::new(preflight.as_ref());
         let mut used_tools = false;
@@ -1806,6 +1869,11 @@ impl DaemonApp {
         let mut empty_retries = 0usize;
         let mut completion_audit_nudges = 0usize;
         let mut last_interim_step_text = String::new();
+        // Loop detector gate: when set, the task is cut and the agent must
+        // answer what it will do differently before any tool runs again.
+        let mut loop_gate: Option<LoopBreak> = None;
+        let mut loop_block_retries = 0usize;
+        const MAX_LOOP_BLOCK_RETRIES: usize = 3;
 
         loop {
             if self.cfg.daemon.max_turns > 0 && step >= self.cfg.daemon.max_turns {
@@ -1980,6 +2048,77 @@ impl DaemonApp {
             if let Ok(Some(updated)) = self.store.get_session(session_id) {
                 self.emit(ServerEvent::SessionUpdated { session: updated });
             }
+
+            // Loop gate: a repeated call cut the task. Tools stay blocked until
+            // the agent answers with a plan (text only); that answer unblocks it.
+            if let Some(lb) = loop_gate.clone() {
+                let answered = completion.tool_calls.is_empty()
+                    && !completion.content.trim().is_empty();
+                if answered {
+                    loop_gate = None;
+                    loop_block_retries = 0;
+                    monitor.reset_loop_counters();
+                    self.store.append_message(
+                        session_id,
+                        "assistant",
+                        &completion.content,
+                        &completion.reasoning,
+                        &[],
+                        None,
+                        None,
+                        &[],
+                        None,
+                        active_channel,
+                    )?;
+                    let _ = self.store.append_message(
+                        session_id,
+                        "system",
+                        "[System Loop Detector] Plan accepted; tools unblocked. Continue the task with a different approach.",
+                        "",
+                        &[],
+                        None,
+                        None,
+                        &[],
+                        None,
+                        ChannelKind::System,
+                    );
+                    self.emit(ServerEvent::Notice {
+                        session_id: session_id.to_string(),
+                        level: "info".into(),
+                        message: "Bucle cortado: plan aceptado, herramientas desbloqueadas.".into(),
+                    });
+                    continue;
+                }
+                // Still trying to call tools: discard the attempt (no dangling
+                // tool_calls in history) and insist on the answer.
+                loop_block_retries += 1;
+                if loop_block_retries > MAX_LOOP_BLOCK_RETRIES {
+                    final_text = format!(
+                        "Bucle detectado en '{}' ({} repeticiones). El agente no propuso un plan alternativo tras {} intentos; turno detenido.",
+                        lb.signature, lb.repeats, MAX_LOOP_BLOCK_RETRIES
+                    );
+                    break;
+                }
+                let _ = self.store.append_message(
+                    session_id,
+                    "system",
+                    &format!(
+                        "[System Loop Detector] Tools are still blocked: the {kind} '{sig}' was repeated {repeats} times. \
+                         Do not call any tool. Answer in text what you will do differently next and why it will work.",
+                        kind = lb.kind,
+                        sig = lb.signature,
+                        repeats = lb.repeats
+                    ),
+                    "",
+                    &[],
+                    None,
+                    None,
+                    &[],
+                    None,
+                    ChannelKind::System,
+                );
+                continue;
+            }
             self.store.append_message(
                 session_id,
                 "assistant",
@@ -2120,17 +2259,10 @@ impl DaemonApp {
                                     || user_lower.contains("finaliz")
                                     || user_lower.contains("termin")));
 
-                        let min_wf_steps = matched_workflows
-                            .iter()
-                            .map(|w| w.steps_count)
-                            .filter(|&n| n > 0)
-                            .min()
-                            .unwrap_or(3);
-                        let needs_wf_opt_nudge = self.cfg.memory.enabled
-                            && !matched_workflows.is_empty()
-                            && !monitor.wrote_workflow
-                            && (!monitor.failures_summary.is_empty()
-                                || monitor.total_calls >= (min_wf_steps * 2).max(6));
+                        // The old `needs_wf_opt_nudge` fired on ANY preflight match, even when the
+                        // workflow was never applied — that is what produced the endless
+                        // "evaluate whether it was 100% exact" audits on unrelated tasks. The
+                        // post-task verdict below replaces it: only an APPLIED workflow is judged.
                         let actionable_steps = kaede_core::steps::tree_stats(&current_steps)
                             .total
                             .saturating_sub(usize::from(mem_pending));
@@ -2140,8 +2272,82 @@ impl DaemonApp {
                             && !monitor.wrote_memory
                             && (monitor.total_calls >= 6 || actionable_steps >= 4);
 
+                        // ---- Post-task workflow verdict (deterministic, no LLM) ----
+                        // 100% exact  -> confirm silently (verified_rev = revision), no edits.
+                        // frictions   -> nudge `optimize` with what was learned.
+                        // failed      -> nudge `optimize` (or `deprecate`).
+                        let mut wf_review_note: Option<String> = None;
+                        if self.cfg.memory.enabled {
+                            let applied = {
+                                let st = self.workflow_turn.lock().await;
+                                st.get(session_id).cloned()
+                            };
+                            if let Some(state) = applied
+                                && let Some(wf_id) = state.applied_id.clone()
+                            {
+                                let total = state.applied_nodes.len();
+                                let done = state
+                                    .applied_nodes
+                                    .iter()
+                                    .filter(|id| {
+                                        current_steps.iter().any(|s| {
+                                            s.id.as_deref() == Some(id.as_str())
+                                                && s.status == kaede_core::protocol::StepStatus::Done
+                                        })
+                                    })
+                                    .count();
+                                let failed = state
+                                    .applied_nodes
+                                    .iter()
+                                    .filter(|id| {
+                                        current_steps.iter().any(|s| {
+                                            s.id.as_deref() == Some(id.as_str())
+                                                && s.status == kaede_core::protocol::StepStatus::Failed
+                                        })
+                                    })
+                                    .count();
+                                let extra = kaede_core::steps::tree_stats(&current_steps)
+                                    .total
+                                    .saturating_sub(total);
+                                let clean = total > 0
+                                    && done == total
+                                    && failed == 0
+                                    && extra == 0
+                                    && monitor.failures_summary.is_empty();
+                                if clean {
+                                    // Silent confirm: the happy path costs zero LLM calls and
+                                    // never edits the workflow.
+                                    let _ = self.memory.confirm_workflow(&wf_id).await;
+                                } else if total > 0 {
+                                    let mut why = Vec::new();
+                                    if done < total {
+                                        why.push(format!("{}/{} pasos cerrados", done, total));
+                                    }
+                                    if failed > 0 {
+                                        why.push(format!("{failed} paso(s) fallidos"));
+                                    }
+                                    if extra > 0 {
+                                        why.push(format!("{extra} nodo(s) extra"));
+                                    }
+                                    if !monitor.failures_summary.is_empty() {
+                                        why.push(format!(
+                                            "fallos: {}",
+                                            monitor.failures_summary.join("; ")
+                                        ));
+                                    }
+                                    wf_review_note = Some(format!(
+                                        "[workflow review] El workflow '{wf_id}' no se ejecutó 100% exacto ({}). \
+                                         Llama `workflow(action=\"optimize\", id=\"{wf_id}\", reason=\"...\", add_observations=[...], add_avoid=[...])` \
+                                         con lo aprendido, o `workflow(action=\"deprecate\", id=\"{wf_id}\", reason=\"...\")` si ya no aplica. \
+                                         No cambies los pasos si no hicieron falta.",
+                                        why.join(", ")
+                                    ));
+                                }
+                            }
+                        }
+
                         let needs_nudge = (user_asked_memory && !wrote_memory_this_turn)
-                            || needs_wf_opt_nudge
+                            || wf_review_note.is_some()
                             || (!current_steps.is_empty()
                                 && (has_in_progress
                                     || !pending_nodes.is_empty()
@@ -2179,23 +2385,11 @@ impl DaemonApp {
                                     preview.join(" | ")
                                 ));
                             }
-                            if needs_wf_opt_nudge && let Some(wf) = matched_workflows.first() {
-                                let err_note = if monitor.failures_summary.is_empty() {
-                                    format!("took {} tool calls", monitor.total_calls)
-                                } else {
-                                    format!("hit failure(s): {}", monitor.failures_summary.join("; "))
-                                };
-                                parts.push(format!(
-                                    "Matched workflow '{}' (id={}) {}. Evaluate whether it was 100% exact: call `workflow(action=\"optimize\", id=\"{}\", ...)` to minimize steps and save observations/avoid rules so future runs skip extra steps or errors (or confirm `record_run` if truly optimal).",
-                                    wf.title, wf.id, err_note, wf.id
-                                ));
-                            } else if (mem_pending || user_asked_memory) && !wrote_memory_this_turn {
-                                if let Some(wf) = matched_workflows.first() {
-                                    parts.push(format!(
-                                        "Evaluate durable findings with `memory_write`/`credential` AND analyze matched workflow '{}' (id={}): confirm whether it served 100% (`workflow(action=\"record_run\", id=\"{}\")`) or optimize/shorten it (`workflow(action=\"optimize\", id=\"{}\", ...)`) if anything could have saved steps, and note that in your final answer.",
-                                        wf.title, wf.id, wf.id, wf.id
-                                    ));
-                                } else if suggest_wf_save {
+                            if let Some(note) = wf_review_note {
+                                parts.push(note);
+                            }
+                            if (mem_pending || user_asked_memory) && !wrote_memory_this_turn {
+                                if suggest_wf_save {
                                     parts.push(
                                         "If this multi-step task is repeatable, save its minimal verified sequence via `workflow(action=\"save\", ...)` (plus durable facts via `memory_write`), or mark the memory checklist step skipped if nothing durable remains."
                                             .to_string(),
@@ -2307,48 +2501,121 @@ impl DaemonApp {
             let mut batch_hints: Vec<String> = Vec::new();
             let mut mutated_memory_in_batch = false;
             let mut completed_leaf_in_batch = false;
-            for tc in &completion.tool_calls {
-                if abort.load(Ordering::SeqCst) || ctrl.has_pending_steer() {
-                    let reason = if abort.load(Ordering::SeqCst) {
-                        "[Tool skipped: turn aborted by user]".to_string()
-                    } else {
-                        "[Tool skipped: user sent a new message mid-turn]".to_string()
-                    };
-                    self.emit(ServerEvent::ToolResult {
+
+            // Batch paralelo: si TODAS las llamadas del batch son de solo lectura o
+            // shell independiente, se ejecutan a la vez. Cualquier tool que muta
+            // estado del agente (checklist, memoria, vault, subagentes, sesion)
+            // fuerza el modo serie para no romper el orden de los efectos.
+            let parallel_batch = self.cfg.tools.parallel_tool_calls
+                && completion.tool_calls.len() > 1
+                && !abort.load(Ordering::SeqCst)
+                && !ctrl.has_pending_steer()
+                && batch_is_parallel_safe(
+                    &completion
+                        .tool_calls
+                        .iter()
+                        .map(|tc| tc.name.as_str())
+                        .collect::<Vec<_>>(),
+                );
+            let mut precomputed: Vec<Option<kaede_tools::ToolOutput>> =
+                vec![None; completion.tool_calls.len()];
+            if parallel_batch {
+                let mut futs = Vec::with_capacity(completion.tool_calls.len());
+                for (idx, tc) in completion.tool_calls.iter().enumerate() {
+                    let sig = format!("{}:{}", tc.name, tc.arguments);
+                    if !seen_tool_calls.insert(sig) {
+                        // Duplicado exacto: lo resuelve el bucle secuencial con su aviso.
+                        continue;
+                    }
+                    let max_prev = if tc.name == "bash" { 320 } else { 200 };
+                    let preview: String = tc.arguments.chars().take(max_prev).collect();
+                    ctrl.set_tool_start(&tc.name, &preview);
+                    self.emit(ServerEvent::ToolStart {
                         session_id: session_id.to_string(),
                         run_id: run_id.clone(),
                         call_id: tc.id.clone(),
                         name: tc.name.clone(),
-                        ok: false,
-                        preview: reason.clone(),
-                        bytes: reason.len(),
-                        diff: None,
+                        preview,
                     });
-                    self.store.append_message(
-                        session_id,
-                        "tool",
-                        &reason,
-                        "",
-                        &[],
-                        Some(&tc.id),
-                        Some(&tc.name),
-                        &[],
-                        None,
-                        active_channel,
-                    )?;
-                    continue;
+                    let app = Arc::clone(self);
+                    let registry = Arc::clone(&registry);
+                    let name = tc.name.clone();
+                    let args = tc.arguments.clone();
+                    let exec_ctx = ToolExecutionContext {
+                        session_id: session_id.to_string(),
+                        cwd: current_cwd.clone(),
+                        depth: 0,
+                        read_only: read_only_mode,
+                        allow_mcp: true,
+                        allow_subagents: true,
+                        cancel: Some(ctrl.tool_yield_signal.clone()),
+                    };
+                    futs.push(async move {
+                        let first = registry.execute(&name, &args, &exec_ctx).await;
+                        let out = app
+                            .recover_tool_failure(&name, &args, first, &exec_ctx, &registry)
+                            .await;
+                        (idx, out)
+                    });
+                }
+                if !futs.is_empty() {
+                    self.emit_active_runs();
+                    for (idx, out) in futures::future::join_all(futs).await {
+                        precomputed[idx] = Some(out);
+                    }
+                }
+            }
+
+            for (idx, tc) in completion.tool_calls.iter().enumerate() {
+                // Un resultado ya calculado en el batch paralelo se registra siempre:
+                // la tool ya se ejecuto y su salida es la verdad, aunque un steer
+                // haya llegado mientras corria.
+                if abort.load(Ordering::SeqCst) || ctrl.has_pending_steer() {
+                    if precomputed[idx].is_none() {
+                        let reason = if abort.load(Ordering::SeqCst) {
+                            "[Tool skipped: turn aborted by user]".to_string()
+                        } else {
+                            "[Tool skipped: user sent a new message mid-turn]".to_string()
+                        };
+                        self.emit(ServerEvent::ToolResult {
+                            session_id: session_id.to_string(),
+                            run_id: run_id.clone(),
+                            call_id: tc.id.clone(),
+                            name: tc.name.clone(),
+                            ok: false,
+                            preview: reason.clone(),
+                            bytes: reason.len(),
+                            diff: None,
+                        });
+                        self.store.append_message(
+                            session_id,
+                            "tool",
+                            &reason,
+                            "",
+                            &[],
+                            Some(&tc.id),
+                            Some(&tc.name),
+                            &[],
+                            None,
+                            active_channel,
+                        )?;
+                        continue;
+                    }
                 }
                 let max_prev = if tc.name == "bash" { 320 } else { 200 };
                 let preview: String = tc.arguments.chars().take(max_prev).collect();
-                ctrl.set_tool_start(&tc.name, &preview);
-                self.emit(ServerEvent::ToolStart {
-                    session_id: session_id.to_string(),
-                    run_id: run_id.clone(),
-                    call_id: tc.id.clone(),
-                    name: tc.name.clone(),
-                    preview,
-                });
-                self.emit_active_runs();
+                let is_precomputed = precomputed[idx].is_some();
+                if !is_precomputed {
+                    ctrl.set_tool_start(&tc.name, &preview);
+                    self.emit(ServerEvent::ToolStart {
+                        session_id: session_id.to_string(),
+                        run_id: run_id.clone(),
+                        call_id: tc.id.clone(),
+                        name: tc.name.clone(),
+                        preview,
+                    });
+                    self.emit_active_runs();
+                }
 
                 let sig = format!("{}:{}", tc.name, tc.arguments);
                 let skip_dedup = matches!(
@@ -2417,6 +2684,8 @@ impl DaemonApp {
                         images: Vec::new(),
                         diff: None,
                     }
+                } else if let Some(pre) = precomputed[idx].take() {
+                    pre
                 } else if !skip_dedup && !seen_tool_calls.insert(sig) {
                     kaede_tools::ToolOutput {
                         text: format!(
@@ -2508,12 +2777,16 @@ impl DaemonApp {
                                 work_tools_on_active_leaf = 0;
                                 active_leaf_id = after_active;
                             }
-                            if is_human_turn && self.cfg.memory.enabled && !monitor.consulted_memory {
+                            if is_human_turn
+                                && self.cfg.memory.enabled
+                                && !monitor.workflow_consulted
+                            {
                                 let step_count = kaede_core::steps::tree_stats(&after_steps).total;
                                 if step_count >= 3 {
                                     out.text.push_str(
-                                        "\n[runtime] Memory/workflows have not been queried in this turn. \
-                                         If this task relates to prior work or recurring flows, run `workflow(action=\"find\")` or `memory_recall` before executing long steps.",
+                                        "\n[runtime] Workflows have not been consulted in this turn. \
+                                         If this task relates to prior work or recurring flows, run `workflow(action=\"find\")` \
+                                         and then `workflow(action=\"apply\", id=...)` or `workflow(action=\"none\", reason=...)`.",
                                     );
                                 }
                             }
@@ -2525,6 +2798,18 @@ impl DaemonApp {
                     && let Some(hint) = monitor.observe_tool(&tc.name, &tc.arguments, out.ok, &out.text)
                 {
                     batch_hints.push(hint);
+                }
+                // Mirror the workflow consultation state into the daemon so the planning gate
+                // (update_steps) can see it without re-parsing tool arguments.
+                if is_human_turn && tc.name == "workflow" && out.ok {
+                    let action = serde_json::from_str::<serde_json::Value>(&tc.arguments)
+                        .ok()
+                        .and_then(|v| v.get("action").and_then(|a| a.as_str()).map(str::to_string))
+                        .unwrap_or_default();
+                    if matches!(action.as_str(), "find" | "get" | "apply" | "none" | "list") {
+                        let mut st = self.workflow_turn.lock().await;
+                        st.entry(session_id.to_string()).or_default().consulted = true;
+                    }
                 }
                 collected_media.extend(out.media.clone());
                 let res_preview: String = out.text.chars().take(160).collect();
@@ -2561,11 +2846,35 @@ impl DaemonApp {
                 && self.cfg.memory.enabled
                 && let Some(latest_user) = self.store.latest_user_prompt(session_id)
             {
-                let refreshed_pf = self.memory.preflight("user", &latest_user).await;
+                let project = self
+                    .store
+                    .get_session(session_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|s| project_id_for_cwd(&s.cwd));
+                let active_workflows: Vec<String> = {
+                    let st = self.workflow_turn.lock().await;
+                    st.get(session_id)
+                        .and_then(|s| s.applied_id.clone())
+                        .into_iter()
+                        .collect()
+                };
+                let refreshed_pf = self
+                    .memory
+                    .preflight_with_workflows("user", &latest_user, project.as_deref(), &active_workflows)
+                    .await;
                 matched_workflows = refreshed_pf
                     .as_ref()
                     .map(|p| p.matched_workflows.clone())
                     .unwrap_or_default();
+                {
+                    let mut st = self.workflow_turn.lock().await;
+                    let entry = st.entry(session_id.to_string()).or_default();
+                    entry.candidates = matched_workflows
+                        .iter()
+                        .map(|w| (w.id.clone(), w.title.clone()))
+                        .collect();
+                }
                 let vault_hint = self.memory.vault_category_summary();
                 let refreshed_ctx = build_turn_memory_gate(
                     &latest_user,
@@ -2596,6 +2905,34 @@ impl DaemonApp {
                     None,
                     ChannelKind::System,
                 );
+            }
+
+            // Loop detector: a repeated call cuts the task and blocks tools
+            // until the agent answers what it will do differently.
+            if let Some(lb) = monitor.take_loop_break() {
+                let msg = build_loop_break_message(&lb);
+                let _ = self.store.append_message(
+                    session_id,
+                    "system",
+                    &msg,
+                    "",
+                    &[],
+                    None,
+                    None,
+                    &[],
+                    None,
+                    ChannelKind::System,
+                );
+                self.emit(ServerEvent::Notice {
+                    session_id: session_id.to_string(),
+                    level: "warn".into(),
+                    message: format!(
+                        "Bucle detectado: '{}' repetido {} veces. Tarea cortada hasta que el agente explique qué hará distinto.",
+                        lb.signature, lb.repeats
+                    ),
+                });
+                loop_gate = Some(lb);
+                loop_block_retries = 0;
             }
 
             if !abort.load(Ordering::SeqCst) {
@@ -2662,15 +2999,9 @@ impl DaemonApp {
             });
         }
 
-        if self.cfg.memory.enabled && !matched_workflows.is_empty() && !monitor.wrote_workflow {
-            let mem = Arc::clone(&self.memory);
-            let ids: Vec<String> = matched_workflows.iter().map(|w| w.id.clone()).collect();
-            tokio::spawn(async move {
-                for id in ids {
-                    let _ = mem.record_workflow_run(&id).await;
-                }
-            });
-        }
+        // NOTE: matched workflows are NOT auto-counted as runs anymore. `workflow_runs` used to be
+        // incremented for every candidate surfaced by preflight, whether it was used or not, which
+        // made the counter meaningless. Usage is now confirmed explicitly via `workflow(confirm)`.
 
         if self.cfg.memory.enabled
             && self.cfg.memory.auto_learn
@@ -3332,12 +3663,16 @@ impl DaemonApp {
                 let title = summary
                     .clone()
                     .unwrap_or_else(|| "Learned workflow".to_string());
-                if !steps.is_empty() {
-                    let trigger = item
-                        .get("trigger")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
+                let trigger = item
+                    .get("trigger")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                // Auto-learned workflows must be real, reusable procedures: at least 3 steps and
+                // an explicit trigger (when the workflow applies). Without those they polluted the
+                // collection with one-liners like ">-" or "Use get_code_snippet ...".
+                if steps.len() >= 3 && !trigger.is_empty() {
                     let avoid: Vec<String> = item
                         .get("avoid")
                         .and_then(|v| v.as_array())
@@ -3347,6 +3682,17 @@ impl DaemonApp {
                                 .collect()
                         })
                         .unwrap_or_default();
+                    let project = self
+                        .store
+                        .get_session(session_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|s| project_id_for_cwd(&s.cwd));
+                    let scope = if project.is_some() {
+                        "project".to_string()
+                    } else {
+                        "global".to_string()
+                    };
                     let _ = self
                         .memory
                         .save_workflow(WorkflowSaveRequest {
@@ -3357,8 +3703,8 @@ impl DaemonApp {
                             avoid,
                             entities,
                             tags: vec!["auto_learn".to_string()],
-                            scope: "global".to_string(),
-                            project: None,
+                            scope,
+                            project,
                             reason: Some("Auto-learned from completed turn".to_string()),
                             source: Some(format!("session:{session_id}")),
                         })
@@ -3402,11 +3748,14 @@ impl DaemonApp {
     }
 
     async fn run_subagent_loop(&self, sub_id: &str, model_override: Option<&str>) -> anyhow::Result<String> {
-        let _permit = self
-            .subagent_sem
-            .acquire()
-            .await
-            .context("subagent semaphore closed")?;
+        let _permit = match self.subagent_sem.as_ref() {
+            Some(sem) => Some(
+                sem.acquire()
+                    .await
+                    .context("subagent semaphore closed")?,
+            ),
+            None => None,
+        };
 
         let (parent_sid, workdir, enable_write, enable_mcp, enable_subagents, depth, abort) = {
             let guard = self.subagent_records.lock().await;
@@ -3505,23 +3854,66 @@ impl DaemonApp {
             }
 
             let mut batch_images: Vec<(String, ImageAttachment)> = Vec::new();
-            for tc in res.tool_calls {
+            // Mismo criterio que el turno principal: un batch de solo lectura o
+            // shell independiente corre en paralelo; si algo muta estado, en serie.
+            let sub_parallel = self.cfg.tools.parallel_tool_calls
+                && res.tool_calls.len() > 1
+                && !abort.load(Ordering::SeqCst)
+                && batch_is_parallel_safe(
+                    &res.tool_calls
+                        .iter()
+                        .map(|tc| tc.name.as_str())
+                        .collect::<Vec<_>>(),
+                );
+            let mut sub_outputs: Vec<Option<kaede_tools::ToolOutput>> =
+                vec![None; res.tool_calls.len()];
+            if sub_parallel {
+                let mut futs = Vec::with_capacity(res.tool_calls.len());
+                for (idx, tc) in res.tool_calls.iter().enumerate() {
+                    let registry = Arc::clone(&registry);
+                    let name = tc.name.clone();
+                    let args = tc.arguments.clone();
+                    let exec_ctx = ToolExecutionContext {
+                        session_id: sub_id.to_string(),
+                        cwd: workdir.clone(),
+                        depth,
+                        read_only: !enable_write,
+                        allow_mcp: enable_mcp,
+                        allow_subagents: enable_subagents && depth < 2,
+                        cancel: None,
+                    };
+                    futs.push(async move {
+                        let first = registry.execute(&name, &args, &exec_ctx).await;
+                        let out = self
+                            .recover_tool_failure(&name, &args, first, &exec_ctx, &registry)
+                            .await;
+                        (idx, out)
+                    });
+                }
+                for (idx, out) in futures::future::join_all(futs).await {
+                    sub_outputs[idx] = Some(out);
+                }
+            }
+            for (idx, tc) in res.tool_calls.into_iter().enumerate() {
                 if abort.load(Ordering::SeqCst) {
                     break;
                 }
-                let exec_ctx = ToolExecutionContext {
-                    session_id: sub_id.to_string(),
-                    cwd: workdir.clone(),
-                    depth,
-                    read_only: !enable_write,
-                    allow_mcp: enable_mcp,
-                    allow_subagents: enable_subagents && depth < 2,
-                    cancel: None,
+                let out = if let Some(pre) = sub_outputs[idx].take() {
+                    pre
+                } else {
+                    let exec_ctx = ToolExecutionContext {
+                        session_id: sub_id.to_string(),
+                        cwd: workdir.clone(),
+                        depth,
+                        read_only: !enable_write,
+                        allow_mcp: enable_mcp,
+                        allow_subagents: enable_subagents && depth < 2,
+                        cancel: None,
+                    };
+                    let first = registry.execute(&tc.name, &tc.arguments, &exec_ctx).await;
+                    self.recover_tool_failure(&tc.name, &tc.arguments, first, &exec_ctx, &registry)
+                        .await
                 };
-                let first = registry.execute(&tc.name, &tc.arguments, &exec_ctx).await;
-                let out = self
-                    .recover_tool_failure(&tc.name, &tc.arguments, first, &exec_ctx, &registry)
-                    .await;
                 for img in out.images {
                     batch_images.push((tc.name.clone(), img));
                 }
@@ -3580,6 +3972,17 @@ impl DaemonApp {
     }
 }
 
+/// Count non-memory nodes in a subtask subtree (used by the workflow gate).
+fn count_non_memory_subtree(subtasks: &[StepItem]) -> usize {
+    subtasks
+        .iter()
+        .map(|s| {
+            let self_count = usize::from(!kaede_core::steps::is_memory_step(&s.title));
+            self_count + count_non_memory_subtree(&s.subtasks)
+        })
+        .sum()
+}
+
 impl DaemonApp {
     fn persist_steps(&self, session_id: &str, steps: &[StepItem]) -> anyhow::Result<()> {
         self.store.update_session_steps(session_id, steps)?;
@@ -3608,10 +4011,173 @@ impl AgentCallbacks for DaemonApp {
             .get_session(session_id)?
             .map(|s| s.steps)
             .unwrap_or_default();
+
+        // Workflow gate: a brand-new plan with 3+ actionable nodes must first check whether a
+        // saved workflow already solves this task. The command is rejected (not applied) until
+        // the agent either consults workflows or declares that none applies.
+        if let StepCommand::Set { ref steps } = command {
+            let actionable = steps
+                .iter()
+                .map(|s| {
+                    let self_count = usize::from(!kaede_core::steps::is_memory_step(&s.title));
+                    self_count + count_non_memory_subtree(&s.subtasks)
+                })
+                .sum::<usize>();
+            let (consulted, candidates) = self
+                .workflow_turn
+                .lock()
+                .await
+                .get(session_id)
+                .map(|s| (s.consulted, s.candidates.clone()))
+                .unwrap_or((false, Vec::new()));
+            if actionable >= 3 && !consulted {
+                let cand_block = if candidates.is_empty() {
+                    String::new()
+                } else {
+                    let lines: Vec<String> = candidates
+                        .iter()
+                        .map(|(id, title)| format!("- '{title}' (id={id})"))
+                        .collect();
+                    format!("\nCandidatos que el preflight ya trajo:\n{}", lines.join("\n"))
+                };
+                anyhow::bail!(
+                    "[workflow gate] Antes de fijar el plan: llama `workflow(action=\"find\", query=\"<resumen de la tarea>\")`. \
+                     Si algún candidato aplica, `workflow(action=\"apply\", id=...)` materializa sus pasos en el checklist. \
+                     Si ninguno aplica, `workflow(action=\"none\", reason=\"...\")` y continúa con tu plan.{cand_block}"
+                );
+            }
+        }
+
+        // Deterministic verification: when a node created by `workflow(apply)` is being closed as
+        // `done`, run its `verify` clause BEFORE accepting the transition. A failing check rejects
+        // the whole command; a passing one stamps the evidence into the closing note.
+        let mut command = command;
+        if let StepCommand::UpdateNodes { ref mut updates } = command {
+            let (applied_id, applied_nodes) = {
+                let st = self.workflow_turn.lock().await;
+                st.get(session_id)
+                    .map(|s| (s.applied_id.clone(), s.applied_nodes.clone()))
+                    .unwrap_or((None, Vec::new()))
+            };
+            if let Some(wf_id) = applied_id {
+                let verifies = self.memory.get_workflow_verifies(&wf_id).await.unwrap_or_default();
+                for patch in updates.iter_mut() {
+                    if patch.status != Some(kaede_core::protocol::StepStatus::Done) {
+                        continue;
+                    }
+                    let Some(idx) = applied_nodes.iter().position(|n| n == &patch.target) else {
+                        continue;
+                    };
+                    let Some(Some(verify)) = verifies.get(idx) else {
+                        continue;
+                    };
+                    match crate::verify::run_verify(verify).await {
+                        Ok(()) => {
+                            let tag = crate::verify::evidence_tag(verify);
+                            let note = patch.note.clone().unwrap_or_default();
+                            patch.note = Some(format!("[{tag}] {note}").trim().to_string());
+                        }
+                        Err(reason) => {
+                            anyhow::bail!(
+                                "[verify failed] Paso {} '{}': {}. Corrige el paso o, si el check del workflow está mal, `workflow(action=\"optimize\", id=\"{}\", reason=\"check obsoleto: ...\")`.",
+                                idx + 1,
+                                applied_nodes.get(idx).cloned().unwrap_or_default(),
+                                reason,
+                                wf_id
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
         let normalized = kaede_core::steps::apply_step_command(existing, command, &policy)
             .map_err(|err| anyhow::anyhow!(err))?;
         self.persist_steps(session_id, &normalized.steps)?;
         Ok(normalized)
+    }
+
+    async fn apply_workflow(&self, session_id: &str, workflow_id: &str) -> anyhow::Result<String> {
+        let wf = self
+            .memory
+            .get_workflow(workflow_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("No workflow found with id '{workflow_id}'."))?;
+        let steps: Vec<String> = wf
+            .text
+            .lines()
+            .skip_while(|l| !l.trim_start().starts_with("Steps:"))
+            .skip(1)
+            .take_while(|l| {
+                let t = l.trim();
+                !t.is_empty()
+                    && !t.starts_with("Observations")
+                    && !t.starts_with("Avoid")
+            })
+            .map(|l| {
+                let t = l.trim();
+                let t = t.split_once('.').map(|(_, r)| r.trim()).unwrap_or(t);
+                t.to_string()
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+        if steps.is_empty() {
+            anyhow::bail!("Workflow '{workflow_id}' has no steps to apply.");
+        }
+        let policy = self.cfg.tools.step_policy();
+        let existing = self
+            .store
+            .get_session(session_id)?
+            .map(|s| s.steps)
+            .unwrap_or_default();
+        let items: Vec<kaede_core::protocol::StepItem> = steps
+            .iter()
+            .map(|s| kaede_core::protocol::StepItem::new(s.clone(), kaede_core::protocol::StepStatus::Pending))
+            .collect();
+        let normalized = kaede_core::steps::apply_step_command(
+            existing,
+            StepCommand::Set { steps: items },
+            &policy,
+        )
+        .map_err(|err| anyhow::anyhow!(err))?;
+        self.persist_steps(session_id, &normalized.steps)?;
+        let node_ids: Vec<String> = normalized
+            .steps
+            .iter()
+            .filter_map(|s| s.id.clone())
+            .collect();
+        let mut state = self.workflow_turn.lock().await;
+        let entry = state.entry(session_id.to_string()).or_default();
+        entry.consulted = true;
+        entry.applied_id = Some(wf.id.clone());
+        entry.applied_revision = Some(wf.revision);
+        entry.applied_nodes = node_ids;
+        Ok(format!(
+            "Applied workflow '{}' (id={}, rev={}): {} steps materialized into the checklist.\n{}",
+            wf.title,
+            wf.id,
+            wf.revision,
+            steps.len(),
+            normalized.format_summary()
+        ))
+    }
+
+    async fn workflow_consulted(&self, session_id: &str) -> bool {
+        self.workflow_turn
+            .lock()
+            .await
+            .get(session_id)
+            .map(|s| s.consulted)
+            .unwrap_or(false)
+    }
+
+    async fn mark_workflow_none(&self, session_id: &str, reason: &str) -> anyhow::Result<String> {
+        let mut state = self.workflow_turn.lock().await;
+        let entry = state.entry(session_id.to_string()).or_default();
+        entry.consulted = true;
+        Ok(format!(
+            "No workflow applies this turn ({reason}). Continue with your own plan."
+        ))
     }
 
     async fn ask_question(
@@ -4277,6 +4843,19 @@ fn resolve_auto_index_root(dir: &Path) -> PathBuf {
     dir.to_path_buf()
 }
 
+/// Derives a stable project id (the repo root directory name) for a session cwd, or `None` when
+/// the cwd is not inside a real project. Used to scope auto-learned workflows to their project.
+fn project_id_for_cwd(cwd: &str) -> Option<String> {
+    let dir = Path::new(cwd);
+    let root = resolve_auto_index_root(dir);
+    if !is_safe_auto_index_repo(&root) {
+        return None;
+    }
+    root.file_name()
+        .map(|n| n.to_string_lossy().trim().to_string())
+        .filter(|n| !n.is_empty())
+}
+
 /// Prevents accidental multi-gigabyte auto-indexing of `$HOME`, `/` or `/tmp`.
 fn is_safe_auto_index_repo(dir: &Path) -> bool {
     if dir == Path::new("/") || dir == Path::new("/tmp") || dir == Path::new("/home") {
@@ -4743,6 +5322,42 @@ fn format_active_plan_guard(steps: &[StepItem], is_steer: bool) -> Option<String
     ))
 }
 
+/// Tools whose execution has no ordering dependency on the rest of the batch:
+/// pure reads, network reads, and independent shell commands. Anything that
+/// mutates agent state (checklist, memory, vault, subagents, session, files)
+/// stays out so the sequential path keeps its effect ordering.
+const PARALLEL_SAFE_TOOLS: &[&str] = &[
+    "read_file",
+    "view_image",
+    "list_dir",
+    "find_files",
+    "grep_search",
+    "file_outline",
+    "get_code_snippet",
+    "search_graph",
+    "trace_path",
+    "get_architecture",
+    "index_status",
+    "list_projects",
+    "json_query",
+    "web_fetch",
+    "web_search",
+    "sys_probe",
+    "port_scan",
+    "proc_inspect",
+    "service_ctl",
+    "bash",
+    "see",
+    "act",
+    "web",
+    "ui_screen",
+];
+
+/// A batch runs concurrently only when every call in it is parallel-safe.
+fn batch_is_parallel_safe(names: &[&str]) -> bool {
+    !names.is_empty() && names.iter().all(|n| PARALLEL_SAFE_TOOLS.contains(n))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4841,6 +5456,78 @@ mod tests {
         assert_eq!(shown, expected);
         // Un valor no parseable se devuelve intacto en vez de inventar una hora.
         assert_eq!(local_timestamp("no-es-fecha"), "no-es-fecha");
+    }
+
+    #[tokio::test]
+    async fn parallel_tool_batch_runs_concurrently() {
+        use kaede_core::config::AgentConfig;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Mock LLM: primer request devuelve DOS bash independientes de 1s cada uno;
+        // segundo request responde texto final.
+        let req_counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let req_counter_srv = Arc::clone(&req_counter);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let n = req_counter_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    let _ = sock.read(&mut buf).await.unwrap_or(0);
+                    let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(headers.as_bytes()).await;
+                    let frame = if n == 1 {
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"action\\\":\\\"run\\\",\\\"command\\\":\\\"sleep 1 && echo A\\\"}\"}},{\"index\":1,\"id\":\"call_b\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"action\\\":\\\"run\\\",\\\"command\\\":\\\"sleep 1 && echo B\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n".to_string()
+                    } else {
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string()
+                    };
+                    let _ = sock.write_all(frame.as_bytes()).await;
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("kaede-parallel-{}", Uuid::new_v4()));
+        let mut cfg = AgentConfig::default();
+        cfg.memory.enabled = false;
+        cfg.provider.base_url = format!("http://{addr}");
+        cfg.provider.api_key = "test-key".to_string();
+        cfg.provider.model = "mock-model".to_string();
+        cfg.channels.telegram.enabled = false;
+        cfg.channels.whatsapp.enabled = false;
+        cfg.daemon.wait_for_background_jobs = false;
+        assert!(cfg.tools.parallel_tool_calls, "parallel_tool_calls debe estar activo por defecto");
+
+        let paths = test_paths(&root);
+        let app = DaemonApp::initialize(cfg, paths).await.unwrap();
+
+        let started = std::time::Instant::now();
+        app.run_turn("s-par", "run two sleeps", Vec::new(), ChannelKind::Cli, None)
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        // Dos sleeps de 1s en serie tardarian >2s; en paralelo rondan 1s.
+        assert!(
+            elapsed < Duration::from_millis(1900),
+            "el batch deberia correr en paralelo, tardo {elapsed:?}"
+        );
+
+        let msgs = app.store.get_messages("s-par", None).unwrap();
+        let tool_msgs: Vec<&str> = msgs
+            .iter()
+            .filter(|m| m.role == "tool")
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(tool_msgs.len(), 2, "ambas tools deben tener resultado");
+        assert!(tool_msgs[0].contains('A'), "orden preservado: A primero");
+        assert!(tool_msgs[1].contains('B'), "orden preservado: B segundo");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
@@ -5158,8 +5845,11 @@ mod tests {
         let msgs = app.store.get_messages("s-yield", None).unwrap();
         let roles: Vec<&str> = msgs.iter().map(|m| m.role.as_str()).collect();
         assert_eq!(roles, vec!["user", "assistant", "tool", "tool", "user", "assistant"]);
+        // Con `parallel_tool_calls` activo los dos bash del batch arrancan a la vez,
+        // asi que el segundo ya se ejecuto cuando llega el steer. Lo que sigue
+        // siendo obligatorio es que el primero ceda a background y que el turno
+        // pivote al mensaje del usuario.
         assert!(msgs[2].content.contains("yielded to background"));
-        assert!(msgs[3].content.contains("Tool skipped"));
         assert_eq!(msgs[4].content, "STOP SLEEP DO Y INSTEAD");
 
         // Clean up backgrounded sleep process.
@@ -5441,6 +6131,8 @@ mod tests {
         let app = DaemonApp::initialize(cfg, paths).await.unwrap();
         let sid = "guard-sess";
         let _ = app.store.ensure_session(sid, "Guard test", "/tmp", "test-model").unwrap();
+        // The planning gate requires a workflow consultation before a 3+ node plan.
+        app.mark_workflow_none(sid, "test: no workflow applies").await.unwrap();
 
         let mut arch_done = StepItem::new("Diseñar arquitectura de la app", StepStatus::Done);
         arch_done.note = Some("Esquema modular y contratos RPC confirmados".into());
@@ -5491,7 +6183,49 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(nested.steps.len(), 4);
-        assert_eq!(nested.steps[1].subtasks.len(), 2);
+        // Three subtasks: the two added, plus the resume subtask that keeps
+        // t2's own objective alive now that t2 stopped being a leaf.
+        assert_eq!(nested.steps[1].subtasks.len(), 3);
+        assert_eq!(
+            nested.steps[1].subtasks[2].title,
+            "Implementar módulo de pagos",
+            "the parent's objective must survive as a trailing resume subtask"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn workflow_gate_rejects_plan_until_explicit_consultation() {
+        let root = std::env::temp_dir().join(format!("kaede-wf-gate-{}", Uuid::new_v4()));
+        let paths = test_paths(&root);
+        let cfg = AgentConfig::default();
+        let app = DaemonApp::initialize(cfg, paths).await.unwrap();
+        let sid = "wf-gate-sess";
+        let _ = app.store.ensure_session(sid, "Gate test", "/tmp", "test-model").unwrap();
+
+        // Preflight candidates recorded, but NOT consulted: the gate must still reject.
+        {
+            let mut st = app.workflow_turn.lock().await;
+            let entry = st.entry(sid.to_string()).or_default();
+            entry.consulted = false;
+            entry.candidates = vec![("wf-1".to_string(), "Desbloquear laptop".to_string())];
+        }
+        let plan = || StepCommand::Set {
+            steps: vec![
+                StepItem::new("Diagnosticar sesión gráfica activa", StepStatus::InProgress),
+                StepItem::new("Copiar xauth del greeter", StepStatus::Pending),
+                StepItem::new("Verificar sesión Hyprland", StepStatus::Pending),
+            ],
+        };
+        let err = app.update_steps(sid, plan()).await.unwrap_err().to_string();
+        assert!(err.contains("[workflow gate]"), "err: {err}");
+        assert!(err.contains("wf-1"), "gate must list preflight candidates: {err}");
+
+        // Declaring `none` opens the gate.
+        app.mark_workflow_none(sid, "test: no workflow applies").await.unwrap();
+        let ok = app.update_steps(sid, plan()).await.unwrap();
+        assert!(ok.steps.len() >= 3, "plan applied: {:?}", ok.steps.len());
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -5611,5 +6345,16 @@ mod tests {
         assert!(double_batch.contains("per turn batch"), "got: {double_batch}");
 
         assert!(check_leaf_work_gate(&initial, &close_t1, &policy, 1, false).unwrap());
+    }
+
+    #[test]
+    fn parallel_batch_requires_every_call_to_be_parallel_safe() {
+        assert!(batch_is_parallel_safe(&["read_file", "grep_search", "bash"]));
+        assert!(batch_is_parallel_safe(&["list_dir", "web_fetch"]));
+        // Una sola tool que muta estado degrada el batch entero a serie.
+        assert!(!batch_is_parallel_safe(&["read_file", "update_steps"]));
+        assert!(!batch_is_parallel_safe(&["bash", "memory_write"]));
+        assert!(!batch_is_parallel_safe(&["edit_file", "read_file"]));
+        assert!(!batch_is_parallel_safe(&[]));
     }
 }

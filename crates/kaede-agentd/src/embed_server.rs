@@ -115,8 +115,8 @@ async fn recall_handler(
     };
     let req = RecallRequest {
         query: Some(query.clone()),
-        limit: body.limit.clamp(1, 10),
-        max_chars: body.max_chars.clamp(500, 6000),
+        limit: body.limit.max(1),
+        max_chars: body.max_chars.max(500),
         ..Default::default()
     };
     match mem.recall_with_hits(&req).await {

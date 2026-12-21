@@ -18,8 +18,8 @@ pub fn tool_definition() -> (&'static str, &'static str, Value) {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["find", "save", "optimize", "record_run", "list"],
-                    "description": "Operation: find matching workflows, save a new workflow, optimize/update an existing one, increment runs, or list active workflows."
+                    "enum": ["find", "get", "apply", "none", "save", "optimize", "confirm", "deprecate", "record_run", "list"],
+                    "description": "Operation: find matching workflows (headers only), get one workflow's full body by id, apply a workflow (materialize its steps into the checklist), none (declare no workflow applies), save a new workflow, optimize/revise an existing one, confirm a 100% exact run (no edits), deprecate an obsolete one, or list active workflows."
                 },
                 "id": { "type": "string", "description": "Workflow memory id (required for optimize and record_run)." },
                 "query": { "type": "string", "description": "Search query for action='find'." },
@@ -100,6 +100,85 @@ pub async fn call(memory: &KaedeMemory, args: &Value) -> anyhow::Result<ToolOutp
         .trim();
 
     match action {
+        "confirm" => {
+            let id = args
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .context("workflow action='confirm' requires 'id'")?;
+            // confirm never edits: reject any editing field so the contract stays explicit.
+            for forbidden in ["steps", "observations", "avoid", "trigger", "title"] {
+                if args.get(forbidden).is_some() {
+                    bail!(
+                        "workflow action='confirm' only stamps verification; it does not edit '{forbidden}'. Use action='revise' with a reason to change the workflow."
+                    );
+                }
+            }
+            match memory.confirm_workflow(id).await? {
+                Some(rev) => Ok(ToolOutput::ok(format!(
+                    "Confirmed workflow {id} as 100% exact at rev {rev} (verified_rev={rev}). Nothing was edited."
+                ))),
+                None => Ok(ToolOutput::ok(format!("No workflow found with id '{id}'."))),
+            }
+        }
+        "deprecate" => {
+            let id = args
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .context("workflow action='deprecate' requires 'id'")?;
+            let reason = args
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if reason.is_empty() {
+                bail!("workflow action='deprecate' requires a non-empty 'reason'");
+            }
+            if memory.deprecate_workflow(id, &reason).await? {
+                Ok(ToolOutput::ok(format!(
+                    "Deprecated workflow {id}: {reason}. It will no longer be offered by preflight or find."
+                )))
+            } else {
+                Ok(ToolOutput::ok(format!("No workflow found with id '{id}'.")))
+            }
+        }
+        "get" => {
+            let id = args
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .context("workflow action='get' requires 'id'")?;
+            match memory.get_workflow(id).await? {
+                Some(m) => {
+                    let verified = if m.verified_rev == m.revision && m.revision > 0 {
+                        "verified"
+                    } else {
+                        "unverified"
+                    };
+                    let mut lines = vec![format!(
+                        "[{}] {} (id={}, steps={}, rev={}, {})",
+                        m.kind, m.title, m.id, m.steps_count, m.revision, verified
+                    )];
+                    let body = m.text.trim();
+                    // The rendered body already starts with `Trigger: ...`; only print the
+                    // header line when the body does not carry it (legacy/empty bodies).
+                    if !m.trigger.is_empty()
+                        && !body.lines().any(|l| l.trim_start().starts_with("Trigger:"))
+                    {
+                        lines.push(format!("Trigger: {}", m.trigger));
+                    }
+                    lines.push(String::new());
+                    lines.push(body.to_string());
+                    Ok(ToolOutput::ok(lines.join("\n")))
+                }
+                None => Ok(ToolOutput::ok(format!("No workflow found with id '{id}'."))),
+            }
+        }
         "find" => {
             let query = args
                 .get("query")
@@ -116,8 +195,13 @@ pub async fn call(memory: &KaedeMemory, args: &Value) -> anyhow::Result<ToolOutp
             }
             let mut lines = vec![format!("Found {} workflow(s):", matches.len())];
             for (idx, m) in matches.iter().enumerate() {
+                let verified = if m.verified_rev == m.revision && m.revision > 0 {
+                    "verified"
+                } else {
+                    "unverified"
+                };
                 lines.push(format!(
-                    "\n{}. [{}] {} (id={}, score={:.3}, steps={}, rev={}, runs={})\n{}",
+                    "\n{}. [{}] {} (id={}, score={:.3}, steps={}, rev={}, {})\n   trigger: {}",
                     idx + 1,
                     m.kind,
                     m.title,
@@ -125,10 +209,14 @@ pub async fn call(memory: &KaedeMemory, args: &Value) -> anyhow::Result<ToolOutp
                     m.score,
                     m.steps_count,
                     m.revision,
-                    m.runs,
-                    m.text.trim()
+                    verified,
+                    if m.trigger.is_empty() { "-" } else { m.trigger.as_str() }
                 ));
             }
+            lines.push(
+                "\nHeaders only. Call `workflow(action=\"get\", id=\"...\")` to read the full steps of the one you pick."
+                    .to_string(),
+            );
             let wf_ids: Vec<String> = matches.iter().map(|m| m.id.clone()).collect();
             let mut ctx_parts = vec![query.to_string()];
             for m in &matches {
@@ -240,7 +328,7 @@ pub async fn call(memory: &KaedeMemory, args: &Value) -> anyhow::Result<ToolOutp
             }
             Ok(ToolOutput::ok(msg))
         }
-        "optimize" => {
+        "optimize" | "revise" => {
             let id = args
                 .get("id")
                 .and_then(|v| v.as_str())
