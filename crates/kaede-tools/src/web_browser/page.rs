@@ -59,6 +59,21 @@ const SNAPSHOT_JS: &str = r##"
     return true;
   };
 
+  // A checkbox styled by a framework is a 0x0 or opacity:0 <input> next to a
+  // painted <label>. `visible()` drops it, so the snapshot never showed it and
+  // the agent had to fall back to raw JS to tick a box that is plainly on
+  // screen. Report it with the label's text instead.
+  const hiddenToggle = (el) => {
+    if (el.tagName !== 'INPUT') return false;
+    const ty = (el.getAttribute('type') || '').toLowerCase();
+    if (ty !== 'checkbox' && ty !== 'radio') return false;
+    const lab = (el.labels && el.labels[0]) || el.closest('label');
+    if (!lab) return false;
+    const r = lab.getBoundingClientRect();
+    return r.width >= 2 && r.height >= 2;
+  };
+  const reportable = (el) => visible(el) || hiddenToggle(el);
+
   const label = (el) => {
     const t = (el.getAttribute('aria-label') || '').trim();
     if (t) return t;
@@ -72,6 +87,12 @@ const SNAPSHOT_JS: &str = r##"
     }
     const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
     if (txt) return txt;
+    // A hidden checkbox carries its words on the <label>, not on itself.
+    const lab = (el.labels && el.labels[0]) || el.closest('label');
+    if (lab) {
+      const lt = (lab.innerText || lab.textContent || '').replace(/\s+/g, ' ').trim();
+      if (lt) return lt;
+    }
     const alt = el.querySelector('img[alt]');
     if (alt) return (alt.getAttribute('alt') || '').trim();
     const title = (el.getAttribute('title') || '').trim();
@@ -100,7 +121,8 @@ const SNAPSHOT_JS: &str = r##"
   const state = (el) => {
     const bits = [];
     if (el.disabled || el.getAttribute('aria-disabled') === 'true') bits.push('disabled');
-    if (el.type === 'checkbox' || el.type === 'radio' || el.getAttribute('role') === 'switch') {
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    if (el.type === 'checkbox' || el.type === 'radio' || role === 'switch' || role === 'checkbox' || role === 'radio') {
       bits.push(el.checked || el.getAttribute('aria-checked') === 'true' ? 'on' : 'off');
     }
     if (el.tagName === 'SELECT') {
@@ -117,26 +139,37 @@ const SNAPSHOT_JS: &str = r##"
 
   // Same-origin iframes hold real controls: Proton's composer, Stripe's card
   // fields, embedded editors. A snapshot that ignores them shows an empty page
-  // while the field the agent needs is right there.
+  // while the field the agent needs is right there. Shadow roots matter for the
+  // same reason: Discord, YouTube and most design-system components render
+  // their controls inside a shadow root, and a snapshot that only walks
+  // `document` reports "no controls" for a page full of buttons.
   const docs = [document];
+  const foreign = [];
   const collect = (doc) => {
     for (const f of doc.querySelectorAll('iframe')) {
       try {
         const d = f.contentDocument;
         if (d && d.documentElement) { docs.push(d); collect(d); }
-      } catch (e) { /* cross-origin */ }
+        else foreign.push(f);
+      } catch (e) { foreign.push(f); }
     }
   };
   collect(document);
   const all = [];
-  for (const d of docs) all.push(...d.querySelectorAll(SEL));
+  const pushAll = (root) => {
+    for (const el of root.querySelectorAll(SEL)) all.push(el);
+    for (const el of root.querySelectorAll('*')) {
+      if (el.shadowRoot) pushAll(el.shadowRoot);
+    }
+  };
+  for (const d of docs) pushAll(d);
   for (const el of all) {
     if (n >= MAX) break;
     if (seen.has(el)) continue;
-    if (!visible(el)) continue;
+    if (!reportable(el)) continue;
     // A control inside another control is the same target: report the outer.
     const outer = el.parentElement && el.parentElement.closest(SEL);
-    if (outer && outer !== el && visible(outer)) continue;
+    if (outer && outer !== el && reportable(outer)) continue;
     const text = label(el);
     const k = kind(el);
     if (!text && k !== 'input' && k !== 'textarea' && k !== 'search' && k !== 'editable') {
@@ -154,15 +187,22 @@ const SNAPSHOT_JS: &str = r##"
     rows.push('#' + n + ' ' + k + ' ' + JSON.stringify(text.slice(0, 80)) + (st ? ' ' + st : ''));
   }
 
-  const total = all.filter(visible).length;
+  const total = all.filter(reportable).length;
   // The query string is dropped: an OAuth redirect carries thousands of
   // characters of percent-encoding that cost more tokens than the whole
   // control list and tell the agent nothing about the page.
   const shortUrl = location.origin + location.pathname;
+  // A cross-origin frame is a wall the DOM cannot cross: a captcha, a payment
+  // widget, an embedded login. Saying so up front stops the agent from
+  // retrying selectors that can never match.
+  const foreignHosts = [...new Set(foreign.map((f) => {
+    try { return new URL(f.src, location.href).host; } catch (e) { return 'iframe'; }
+  }))];
   const head = 'url=' + shortUrl + '\ntitle=' + JSON.stringify(document.title) +
     '\nviewport=' + innerWidth + 'x' + innerHeight +
     ' scroll=' + Math.round(scrollY) + '/' + Math.round(document.body ? document.body.scrollHeight : 0) +
-    ' controls=' + total;
+    ' controls=' + total +
+    (foreignHosts.length ? '\ncross-origin frames=' + foreignHosts.length + ' (' + foreignHosts.join(', ') + ') — not reachable from the DOM' : '');
   const tail = total > n ? '\n... ' + (total - n) + ' more (scroll, or use text=true)' : '';
   return head + '\n' + rows.join('\n') + tail;
 })()
@@ -204,6 +244,8 @@ const TEXT_JS: &str = r##"
       } else if (child.nodeType === 1 && !skip.has(child.tagName)) {
         const s = getComputedStyle(child);
         if (s.display === 'none' || s.visibility === 'hidden') continue;
+        // A shadow root is where design-system components keep their text.
+        if (child.shadowRoot) walk(child.shadowRoot);
         walk(child);
       }
     }
@@ -273,9 +315,23 @@ const ROOTS_JS: &str = r#"
     walk(document);
     return out;
   };
+  // Shadow roots hold the real controls of every design-system component
+  // (Discord, YouTube, GitHub's newer UI). A resolver that ignores them says
+  // "nothing matches" for a button that is plainly on screen.
+  const deepQuery = (root, sel) => {
+    const hit = root.querySelector(sel);
+    if (hit) return hit;
+    for (const el of root.querySelectorAll('*')) {
+      if (el.shadowRoot) {
+        const inner = deepQuery(el.shadowRoot, sel);
+        if (inner) return inner;
+      }
+    }
+    return null;
+  };
   const findIn = (sel) => {
     for (const d of roots()) {
-      const el = d.querySelector(sel);
+      const el = deepQuery(d, sel);
       if (el) return el;
     }
     return null;
@@ -339,7 +395,13 @@ fn resolve_js(target: &str) -> Result<String> {
     return el;
   }};
   const all = [];
-  for (const d of roots()) all.push(...d.querySelectorAll(SEL));
+  const pushAll = (root) => {{
+    for (const el of root.querySelectorAll(SEL)) all.push(el);
+    for (const el of root.querySelectorAll('*')) {{
+      if (el.shadowRoot) pushAll(el.shadowRoot);
+    }}
+  }};
+  for (const d of roots()) pushAll(d);
   const hits = all
     .filter((el) => vis(el) && lab(el).includes(want))
     .map(pressable)
@@ -572,6 +634,61 @@ pub async fn click(cdp: &Cdp, target: &str) -> Result<String> {
              click handler to fall back to"
         )),
     }
+}
+
+/// Tick or untick a checkbox/radio/switch, instantly and without a mouse.
+///
+/// `el.click()` alone is not enough: a framework-styled checkbox is a 0x0 or
+/// `opacity:0` <input> whose painted box is the <label>, and a custom control
+/// is a div with `role=checkbox` and `aria-checked`. Both are handled here, and
+/// the resulting state is read back so the agent never assumes it worked.
+pub async fn set_checked(cdp: &Cdp, target: &str, want: bool) -> Result<String> {
+    let expr = resolve_js(target)?;
+    let js = format!(
+        r##"(() => {{
+  const el = {expr};
+  if (!el) return 'no-match';
+  const want = {want};
+  const isInput = el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio');
+  const role = (el.getAttribute('role') || '').toLowerCase();
+  const isAria = role === 'checkbox' || role === 'switch' || role === 'radio';
+  if (!isInput && !isAria) return 'not-a-checkbox:' + el.tagName.toLowerCase();
+  const read = () => isInput ? !!el.checked : el.getAttribute('aria-checked') === 'true';
+  const before = read();
+  if (before === want) return 'already=' + before;
+  // A hidden input cannot be clicked by a pointer, but its label can, and the
+  // label is what the user sees. Clicking the label fires the same change.
+  const lab = (el.labels && el.labels[0]) || el.closest('label');
+  const box = el.getBoundingClientRect();
+  const hidden = box.width < 2 || box.height < 2;
+  if (isInput && hidden && lab) lab.click();
+  else el.click();
+  let now = read();
+  // Some widgets only react to a real change event, not to click().
+  if (now !== want) {{
+    if (isInput) {{
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked');
+      if (setter && setter.set) setter.set.call(el, want); else el.checked = want;
+    }} else {{
+      el.setAttribute('aria-checked', want ? 'true' : 'false');
+    }}
+    el.dispatchEvent(new Event('input', {{bubbles: true}}));
+    el.dispatchEvent(new Event('change', {{bubbles: true}}));
+    now = read();
+  }}
+  return (now === want ? 'ok=' : 'failed=') + now;
+}})()"##
+    );
+    let r = cdp.eval_str(&js).await?;
+    if r.starts_with("no-match") || r.starts_with("not-a-checkbox") {
+        return Err(anyhow!("{r}"));
+    }
+    if r.starts_with("failed=") {
+        return Err(anyhow!(
+            "the control did not change state ({r}); it may be disabled or read-only"
+        ));
+    }
+    Ok(r)
 }
 
 /// Focus a field and replace its contents.

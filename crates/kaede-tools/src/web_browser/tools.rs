@@ -37,7 +37,7 @@ pub fn tool_definitions() -> Vec<(&'static str, &'static str, Value)> {
             "act",
             "Do one thing on the page and return the resulting page. \
              action: open | goto | click | type | fill | press | scroll | hover | select | \
-             check | back | forward | reload | wait | close | upload | submit. \
+             check | uncheck | back | forward | reload | wait | close | upload | submit. \
              target: '#7' | 'text=Sign in' | 'css=.btn' | 'x,y'. \
              text: what to type, the option to select, or the URL for open/goto. \
              key: enter/tab/escape/backspace/arrows for press. \
@@ -46,7 +46,7 @@ pub fn tool_definitions() -> Vec<(&'static str, &'static str, Value)> {
             json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "description": "open | goto | click | type | fill | press | scroll | hover | select | check | back | forward | reload | wait | close | upload | submit" },
+                    "action": { "type": "string", "description": "open | goto | click | type | fill | press | scroll | hover | select | check | uncheck | back | forward | reload | wait | close | upload | submit" },
                     "target": { "type": "string", "description": "'#7' | 'text=Sign in' | 'css=.btn' | 'x,y'. Refs come from see()." },
                     "text": { "type": "string", "description": "Text for type/fill, option label for select, URL for open/goto." },
                     "key": { "type": "string", "description": "Key for press: enter, tab, escape, backspace, up/down/left/right, space." },
@@ -368,25 +368,11 @@ async fn act(a: &Value) -> Result<String> {
             }
             note = r;
         }
-        "check" => {
+        "check" | "uncheck" => {
             if target.is_empty() {
-                return Err(anyhow!("check needs target="));
+                return Err(anyhow!("{action} needs target="));
             }
-            let expr = page::resolve_public(&target)?;
-            let js = format!(
-                r##"(() => {{
-  const el = {expr};
-  if (!el) return 'no-match';
-  if (el.checked === undefined) return 'not-a-checkbox';
-  if (!el.checked) el.click();
-  return 'checked=' + el.checked;
-}})()"##
-            );
-            let r = cdp.eval_str(&js).await?;
-            if r.starts_with("no-match") || r.starts_with("not-a-checkbox") {
-                return Err(anyhow!("{r}"));
-            }
-            note = r;
+            note = page::set_checked(&cdp, &target, action == "check").await?;
         }
         "back" | "forward" => {
             let delta = if action == "back" { -1 } else { 1 };

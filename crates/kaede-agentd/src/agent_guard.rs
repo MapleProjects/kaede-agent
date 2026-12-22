@@ -11,11 +11,21 @@ const HINT_COOLDOWN_TOOLS: usize = 4;
 /// loop detector cuts the task. A hint is not enough: the agent read the hint
 /// and kept calling the same `bash` grep 1400 times, because `bash` is exempt
 /// from the duplicate-call dedup and nothing else stopped it.
-const LOOP_SAME_SIGNATURE: usize = 5;
+///
+/// The bar is deliberately high: a legitimate retry (a page that was still
+/// loading, a click that needed a second try) must never be cut. Only a call
+/// that is byte-identical AND has produced no new output for several rounds is
+/// a loop.
+const LOOP_SAME_SIGNATURE: usize = 8;
 
 /// Same ceiling for the coarser action bucket (e.g. `bash:grep`), so a loop
-/// that varies the arguments slightly is caught too.
-const LOOP_SAME_BUCKET: usize = 12;
+/// that varies the arguments slightly is caught too. High on purpose: reading
+/// several files or probing several tabs in a row is normal work, not a loop.
+const LOOP_SAME_BUCKET: usize = 20;
+
+/// A bucket only counts as a loop when the calls also stop producing new
+/// output. Two identical `see` calls that return different pages are progress.
+const LOOP_STALE_OUTPUTS: usize = 4;
 
 /// A hard loop break: the agent repeated the same call (or the same action
 /// bucket) far past the point where a hint would help. The daemon stops the
@@ -58,6 +68,16 @@ pub struct TurnProgressMonitor {
     /// Per-signature and per-bucket repeat counters for the loop detector.
     sig_counts: HashMap<String, usize>,
     bucket_counts: HashMap<String, usize>,
+    /// Last output seen per signature, to tell a real loop (same call, same
+    /// answer) from a legitimate retry (same call, new answer).
+    last_output: HashMap<String, String>,
+    /// How many consecutive repeats of a signature returned the same output.
+    stale_counts: HashMap<String, usize>,
+    /// How many consecutive calls in a bucket returned stale output.
+    bucket_stale: HashMap<String, usize>,
+    /// Last output seen in a bucket, to tell a bucket loop (same answer over
+    /// and over with slightly different arguments) from real work.
+    last_bucket_output: HashMap<String, String>,
     /// Set by `observe_tool` when a loop threshold is crossed; drained by the
     /// daemon with `take_loop_break`.
     pending_loop: Option<LoopBreak>,
@@ -83,8 +103,33 @@ impl TurnProgressMonitor {
     /// same call or the same action bucket has been repeated too often. The
     /// counters for that key are reset so the gate does not fire on every
     /// subsequent call.
-    fn note_for_loop(&mut self, tool_name: &str, raw_args: &str, bucket: &str) -> Option<LoopBreak> {
+    ///
+    /// Two guards keep legitimate work from being cut:
+    ///   * a repeat only counts when the output is the same as last time; a
+    ///     call that keeps returning new data is progress, not a loop;
+    ///   * the thresholds are high (8 identical / 20 same-bucket), so a retry
+    ///     or a burst of reads never trips them.
+    fn note_for_loop(
+        &mut self,
+        tool_name: &str,
+        raw_args: &str,
+        bucket: &str,
+        out_text: &str,
+    ) -> Option<LoopBreak> {
         let sig = format!("{tool_name}:{}", raw_args.trim());
+        let out_hash = short_hash(out_text);
+        let stale = {
+            let prev = self.last_output.get(&sig);
+            let same = prev.is_some_and(|p| p == &out_hash);
+            self.last_output.insert(sig.clone(), out_hash.clone());
+            let e = self.stale_counts.entry(sig.clone()).or_insert(0);
+            if same {
+                *e += 1;
+            } else {
+                *e = 0;
+            }
+            *e
+        };
         let sig_n = {
             let e = self.sig_counts.entry(sig.clone()).or_insert(0);
             *e += 1;
@@ -95,9 +140,44 @@ impl TurnProgressMonitor {
             *e += 1;
             *e
         };
-        if sig_n >= LOOP_SAME_SIGNATURE {
+        // A call that keeps returning new output is making progress: reset the
+        // repeat counters so a long but productive run is never cut.
+        if stale == 0 && sig_n > 1 {
+            self.sig_counts.insert(sig.clone(), 1);
+            self.bucket_counts.insert(bucket.to_string(), 1);
+            self.bucket_stale.insert(bucket.to_string(), 0);
+            return None;
+        }
+        // A bucket loop is a run of calls whose output stopped changing, even
+        // when the arguments differ slightly. The bucket is keyed by the action
+        // (not by the exact arguments), so staleness is measured against the
+        // last output seen in that bucket: `cargo build -j1`, `-j2`, ... all
+        // returning the same `ok` is a loop, while a burst of reads that each
+        // return new data is work and resets the counter.
+        let bucket_stale = {
+            let same_as_bucket = self
+                .last_bucket_output
+                .get(bucket)
+                .is_some_and(|p| p == &out_hash);
+            self.last_bucket_output
+                .insert(bucket.to_string(), out_hash);
+            let e = self.bucket_stale.entry(bucket.to_string()).or_insert(0);
+            if same_as_bucket {
+                *e += 1;
+            } else {
+                *e = 0;
+            }
+            *e
+        };
+        // The bucket counter only advances while the output is stale: a burst
+        // of different calls that each return new data is work, not a loop.
+        if bucket_stale == 0 {
+            self.bucket_counts.insert(bucket.to_string(), 1);
+        }
+        if sig_n >= LOOP_SAME_SIGNATURE && stale >= LOOP_STALE_OUTPUTS {
             self.sig_counts.insert(sig.clone(), 0);
             self.bucket_counts.insert(bucket.to_string(), 0);
+            self.stale_counts.insert(sig.clone(), 0);
             self.loop_breaks += 1;
             return Some(LoopBreak {
                 signature: sig,
@@ -105,9 +185,11 @@ impl TurnProgressMonitor {
                 kind: "identical call",
             });
         }
-        if bucket_n >= LOOP_SAME_BUCKET {
-            self.sig_counts.insert(sig, 0);
+        if bucket_n >= LOOP_SAME_BUCKET && bucket_stale >= LOOP_STALE_OUTPUTS {
+            self.sig_counts.insert(sig.clone(), 0);
             self.bucket_counts.insert(bucket.to_string(), 0);
+            self.stale_counts.insert(sig, 0);
+            self.bucket_stale.insert(bucket.to_string(), 0);
             self.loop_breaks += 1;
             return Some(LoopBreak {
                 signature: bucket.to_string(),
@@ -128,6 +210,10 @@ impl TurnProgressMonitor {
     pub fn reset_loop_counters(&mut self) {
         self.sig_counts.clear();
         self.bucket_counts.clear();
+        self.last_output.clear();
+        self.stale_counts.clear();
+        self.bucket_stale.clear();
+        self.last_bucket_output.clear();
         self.pending_loop = None;
     }
 
@@ -252,7 +338,7 @@ impl TurnProgressMonitor {
         let external_error = failed && has_external_error_signal(out_text);
         let bucket = normalize_action_bucket(tool_name, &parsed);
 
-        if let Some(lb) = self.note_for_loop(tool_name, raw_args, &bucket) {
+        if let Some(lb) = self.note_for_loop(tool_name, raw_args, &bucket, out_text) {
             self.pending_loop = Some(lb);
         }
 
@@ -336,13 +422,30 @@ impl TurnProgressMonitor {
     }
 }
 
+/// A short, stable fingerprint of a tool output. Only used to tell "same call,
+/// same answer" (a loop) from "same call, new answer" (progress).
+fn short_hash(text: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in text.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
 /// The message the daemon injects when the loop detector cuts a task. It must
-/// name the repeated call and demand an explicit answer before tools resume.
+/// name the repeated call, demand an explicit answer, and push the agent to
+/// look at what else it has (native tools, another approach) instead of
+/// repeating the same call.
 pub fn build_loop_break_message(lb: &LoopBreak) -> String {
     format!(
         "[System Loop Detector] Task cut: the {kind} '{sig}' was repeated {repeats} times with no progress. \
          Tools are blocked until you answer: what will you do differently next, and why will it work? \
-         Reply with that plan (no tool calls) and the task will resume.",
+         Before answering, review what you have available: is there a native tool that does this directly \
+         (see/act/web, read_file, grep_search, get_code_snippet, memory_recall, workflow, credential, \
+         sys_probe, port_scan, proc_inspect, ui_screen/ui_mouse/ui_key, tool_search) or a different approach \
+         (another selector, another tab, another endpoint, asking the user) that solves it without repeating \
+         this call? Reply with that plan (no tool calls) and the task will resume.",
         kind = lb.kind,
         sig = lb.signature,
         repeats = lb.repeats
@@ -654,12 +757,15 @@ mod tests {
         mon.observe_tool("bash", args, true, "exit_code: 0\nfoo");
         let lb = mon
             .take_loop_break()
-            .expect("5th identical call must cut the task");
+            .expect("8th identical call with the same output must cut the task");
         assert_eq!(lb.kind, "identical call");
         assert_eq!(lb.repeats, LOOP_SAME_SIGNATURE);
         let msg = build_loop_break_message(&lb);
         assert!(msg.contains("Task cut"), "{msg}");
         assert!(msg.contains("what will you do differently"), "{msg}");
+        // The cut must push the agent to review its native tools and approach.
+        assert!(msg.contains("native tool"), "{msg}");
+        assert!(msg.contains("different approach"), "{msg}");
 
         // After the agent answers, counters reset and the same call is allowed again.
         mon.reset_loop_counters();
@@ -669,11 +775,26 @@ mod tests {
     }
 
     #[test]
+    fn loop_detector_does_not_cut_a_call_that_keeps_returning_new_output() {
+        let mut mon = TurnProgressMonitor::new(None);
+        let args = r#"{"command":"see"}"#;
+        // Same call, but the page changes every time: that is progress, not a loop.
+        for i in 0..30 {
+            mon.observe_tool("see", args, true, &format!("page {i} loaded"));
+            assert!(
+                mon.take_loop_break().is_none(),
+                "iteration {i} returned new output and must not be cut"
+            );
+        }
+    }
+
+    #[test]
     fn loop_detector_cuts_bucket_churn_with_varying_args() {
         let mut mon = TurnProgressMonitor::new(None);
         let mut fired = None;
         for i in 0..LOOP_SAME_BUCKET {
-            // Same `bash:cargo build` bucket, different arguments each time.
+            // Same `bash:cargo build` bucket, different arguments each time,
+            // and the same (stale) output every round.
             let args = format!(r#"{{"command":"cargo build --release -j{i}"}}"#);
             mon.observe_tool("bash", &args, true, "exit_code: 0\nok");
             if let Some(lb) = mon.take_loop_break() {
@@ -681,10 +802,11 @@ mod tests {
                 break;
             }
         }
-        let lb = fired.expect("12 calls in the same bash:cargo build bucket must cut the task");
+        let lb = fired.expect("20 calls in the same bash:cargo build bucket must cut the task");
         assert_eq!(lb.kind, "same action");
         assert_eq!(lb.repeats, LOOP_SAME_BUCKET);
     }
+
 
     #[test]
     fn turn_memory_gate_handles_workflow_match_and_empty_actionable_prompt() {
