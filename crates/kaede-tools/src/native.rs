@@ -8,12 +8,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, mpsc};
@@ -1443,8 +1443,161 @@ pub fn find_files_in_dir(root: &Path, pattern: Option<&str>, limit: usize) -> an
     )
 }
 
+const MAX_GREP_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const READ_CHUNK_BYTES: usize = 64 * 1024;
+pub const DEFAULT_SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn broad_root_skip_depth(root: &Path) -> Option<usize> {
+    let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    if canon == Path::new("/") {
+        return Some(3);
+    }
+    if canon == Path::new("/home") {
+        return Some(2);
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        let home_path = PathBuf::from(home);
+        let home_canon = fs::canonicalize(&home_path).unwrap_or(home_path);
+        if canon == home_canon {
+            return Some(1);
+        }
+    }
+    None
+}
+
+fn is_broad_root_heavy_dir(name: &str, depth: usize, root_is_fs_root: bool) -> bool {
+    if root_is_fs_root
+        && depth == 1
+        && matches!(name, "proc" | "sys" | "dev" | "run" | "mnt" | "media")
+    {
+        return true;
+    }
+    matches!(
+        name,
+        ".local"
+            | ".cache"
+            | ".cargo"
+            | ".rustup"
+            | ".npm"
+            | ".bun"
+            | ".gradle"
+            | ".m2"
+            | ".steam"
+            | ".var"
+            | ".wine"
+            | ".android"
+            | ".docker"
+            | ".podman"
+            | ".Trash"
+            | "Downloads"
+            | "Descargas"
+            | "Videos"
+            | "Vídeos"
+            | "Music"
+            | "Música"
+            | "Games"
+            | "VirtualMachines"
+            | "snap"
+            | "flatpak"
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchAbort {
+    Cancelled,
+    TimedOut,
+}
+
+fn check_search_abort(
+    cancel: Option<&CancelSignal>,
+    deadline: Option<Instant>,
+) -> Option<SearchAbort> {
+    if cancel.is_some_and(CancelSignal::is_cancelled) {
+        return Some(SearchAbort::Cancelled);
+    }
+    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+        return Some(SearchAbort::TimedOut);
+    }
+    None
+}
+
+enum FileReadSkip {
+    TooLarge(u64),
+    Binary,
+    NonUtf8,
+    Aborted(SearchAbort),
+    Io,
+}
+
+fn read_text_file_bounded(
+    path: &Path,
+    max_bytes: u64,
+    cancel: Option<&CancelSignal>,
+    deadline: Option<Instant>,
+) -> Result<String, FileReadSkip> {
+    let meta = fs::metadata(path).map_err(|_| FileReadSkip::Io)?;
+    if !meta.is_file() {
+        return Err(FileReadSkip::Io);
+    }
+    if meta.len() > max_bytes {
+        return Err(FileReadSkip::TooLarge(meta.len()));
+    }
+    let file = fs::File::open(path).map_err(|_| FileReadSkip::Io)?;
+    let open_meta = file.metadata().map_err(|_| FileReadSkip::Io)?;
+    if !open_meta.is_file() {
+        return Err(FileReadSkip::Io);
+    }
+    if open_meta.len() > max_bytes {
+        return Err(FileReadSkip::TooLarge(open_meta.len()));
+    }
+
+    let mut reader = file.take(max_bytes + 1);
+    let mut buf = Vec::with_capacity((open_meta.len() as usize).min(READ_CHUNK_BYTES));
+    let mut chunk = [0u8; READ_CHUNK_BYTES];
+
+    loop {
+        if let Some(reason) = check_search_abort(cancel, deadline) {
+            return Err(FileReadSkip::Aborted(reason));
+        }
+        let n = reader.read(&mut chunk).map_err(|_| FileReadSkip::Io)?;
+        if n == 0 {
+            break;
+        }
+        if chunk[..n].contains(&0) {
+            return Err(FileReadSkip::Binary);
+        }
+        if (buf.len() + n) as u64 > max_bytes {
+            return Err(FileReadSkip::TooLarge((buf.len() + n) as u64));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+
+    String::from_utf8(buf).map_err(|_| FileReadSkip::NonUtf8)
+}
+
 /// Find files or directories cleanly, supporting globs (`*.dart`) and regex patterns, max_depth, and kind filtering.
 pub fn find_files_with_options(root: &Path, opts: &FindFilesOptions) -> anyhow::Result<String> {
+    find_files_with_guard(root, opts, None, None)
+}
+
+/// Same as `find_files_with_options`, with cooperative cancellation and timeout.
+pub fn find_files_with_cancel(
+    root: &Path,
+    opts: &FindFilesOptions,
+    cancel: Option<&CancelSignal>,
+    timeout: Duration,
+) -> anyhow::Result<String> {
+    find_files_with_guard(root, opts, cancel, Some(Instant::now() + timeout))
+}
+
+fn find_files_with_guard(
+    root: &Path,
+    opts: &FindFilesOptions,
+    cancel: Option<&CancelSignal>,
+    deadline: Option<Instant>,
+) -> anyhow::Result<String> {
     if !root.exists() {
         bail!("find_files path does not exist: {}", root.display());
     }
@@ -1458,23 +1611,42 @@ pub fn find_files_with_options(root: &Path, opts: &FindFilesOptions) -> anyhow::
         .context("invalid search pattern")?;
 
     let limit = opts.limit.max(1);
+    let skip_depth = broad_root_skip_depth(root);
+    let root_is_fs_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()) == Path::new("/");
+    let skipped_dirs = Arc::new(AtomicUsize::new(0));
+    let skipped_dirs_cb = Arc::clone(&skipped_dirs);
+
     let mut results = Vec::new();
     let mut builder = WalkBuilder::new(root);
-    builder
-        .hidden(false)
-        .filter_entry(|e| {
-            if e.depth() == 0 {
-                return true;
-            }
-            let name = e.file_name().to_string_lossy();
-            !crate::codebase_engine::is_ignored_dir(&name)
-        });
+    builder.hidden(false).filter_entry(move |e| {
+        if e.depth() == 0 {
+            return true;
+        }
+        let name = e.file_name().to_string_lossy();
+        if crate::codebase_engine::is_ignored_dir(&name) {
+            return false;
+        }
+        if let Some(max_d) = skip_depth
+            && e.depth() <= max_d
+            && e.file_type().is_some_and(|t| t.is_dir())
+            && is_broad_root_heavy_dir(&name, e.depth(), root_is_fs_root)
+        {
+            skipped_dirs_cb.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        true
+    });
     if let Some(depth) = opts.max_depth {
         builder.max_depth(Some(depth.max(1)));
     }
 
     let mut truncated = false;
+    let mut aborted = None;
     for entry in builder.build().flatten() {
+        if let Some(reason) = check_search_abort(cancel, deadline) {
+            aborted = Some(reason);
+            break;
+        }
         if entry.depth() == 0 {
             continue;
         }
@@ -1497,12 +1669,39 @@ pub fn find_files_with_options(root: &Path, opts: &FindFilesOptions) -> anyhow::
             results.push(if is_dir { format!("{path_str}/") } else { path_str });
         }
     }
-    if results.is_empty() {
-        return Ok("No matching paths found.".to_string());
+
+    if aborted == Some(SearchAbort::Cancelled) {
+        bail!("find_files cancelled before completing");
     }
-    if truncated {
+    let skipped = skipped_dirs.load(Ordering::Relaxed);
+    if results.is_empty() {
+        if aborted == Some(SearchAbort::TimedOut) {
+            bail!(
+                "find_files timed out before finding matches under {}; narrow `path`, `pattern`, or `max_depth`",
+                root.display()
+            );
+        }
+        let mut msg = "No matching paths found.".to_string();
+        if skipped > 0 {
+            msg.push_str(&format!(
+                " [Skipped {skipped} heavy dir(s) under broad root; pass a narrower path to search inside them]"
+            ));
+        }
+        return Ok(msg);
+    }
+    if aborted == Some(SearchAbort::TimedOut) {
+        results.push(
+            "[Search timed out before finishing; narrow `path`, `pattern`, or `max_depth`]"
+                .to_string(),
+        );
+    } else if truncated {
         results.push(format!(
             "[Reached limit={limit}; narrow with `path`, `pattern`, or `max_depth`]"
+        ));
+    }
+    if skipped > 0 {
+        results.push(format!(
+            "[Skipped {skipped} heavy dir(s) under broad root; pass a narrower path to search inside them]"
         ));
     }
     Ok(results.join("\n"))
@@ -1578,18 +1777,40 @@ pub fn grep_in_dir(
 }
 
 pub fn grep_search_with_options(root: &Path, opts: &GrepOptions) -> anyhow::Result<String> {
+    grep_search_with_guard(root, opts, None, None)
+}
+
+/// Same as `grep_search_with_options`, with cooperative cancellation and timeout.
+pub fn grep_search_with_cancel(
+    root: &Path,
+    opts: &GrepOptions,
+    cancel: Option<&CancelSignal>,
+    timeout: Duration,
+) -> anyhow::Result<String> {
+    grep_search_with_guard(root, opts, cancel, Some(Instant::now() + timeout))
+}
+
+fn grep_search_with_guard(
+    root: &Path,
+    opts: &GrepOptions,
+    cancel: Option<&CancelSignal>,
+    deadline: Option<Instant>,
+) -> anyhow::Result<String> {
     if !root.exists() {
         bail!("grep path does not exist: {}", root.display());
     }
-    let out = grep_search_once(root, opts)?;
+    let out = grep_search_once(root, opts, cancel, deadline)?;
     // Literal search that finds nothing on a pattern which clearly looks like a regex
     // (`a|b`, `fn .*foo`, `\bword\b`, `[abc]`) is almost always a forgotten `regex: true`.
     // Retry once as regex instead of making the caller burn a second call.
-    if out == "No matches found." && !opts.is_regex && looks_like_regex(&opts.pattern) {
+    if out.starts_with("No matches found.") && !opts.is_regex && looks_like_regex(&opts.pattern) {
+        if check_search_abort(cancel, deadline).is_some() {
+            return Ok(out);
+        }
         let mut retry = opts.clone();
         retry.is_regex = true;
-        if let Ok(as_regex) = grep_search_once(root, &retry)
-            && as_regex != "No matches found."
+        if let Ok(as_regex) = grep_search_once(root, &retry, cancel, deadline)
+            && !as_regex.starts_with("No matches found.")
         {
             return Ok(format!(
                 "[auto-regex: literal pattern '{}' had no matches; retried as regex]\n{as_regex}",
@@ -1618,7 +1839,12 @@ fn looks_like_regex(pattern: &str) -> bool {
     false
 }
 
-fn grep_search_once(root: &Path, opts: &GrepOptions) -> anyhow::Result<String> {
+fn grep_search_once(
+    root: &Path,
+    opts: &GrepOptions,
+    cancel: Option<&CancelSignal>,
+    deadline: Option<Instant>,
+) -> anyhow::Result<String> {
     let regex_src = if opts.is_regex {
         opts.pattern.clone()
     } else {
@@ -1634,19 +1860,52 @@ fn grep_search_once(root: &Path, opts: &GrepOptions) -> anyhow::Result<String> {
     let mut hits: VecDeque<String> = VecDeque::with_capacity(limit + 1);
     let mut total_matches = 0usize;
     let mut capped_early = false;
+    let mut skipped_large = 0usize;
+    let mut skipped_binary = 0usize;
+    let mut aborted: Option<SearchAbort> = None;
+    let single_file = root.is_file();
 
-    let mut search_file = |file_path: &Path| -> bool {
+    enum FileStep {
+        Continue,
+        LimitReached,
+        Aborted(SearchAbort),
+    }
+
+    let mut search_file = |file_path: &Path| -> Result<FileStep, anyhow::Error> {
+        if let Some(reason) = check_search_abort(cancel, deadline) {
+            return Ok(FileStep::Aborted(reason));
+        }
         if let Some(ref pat) = opts.file_pattern
             && !matches_file_pattern(file_path, root, pat)
         {
-            return false;
+            return Ok(FileStep::Continue);
         }
-        let Ok(content) = fs::read_to_string(file_path) else {
-            return false;
+        let content = match read_text_file_bounded(file_path, MAX_GREP_FILE_BYTES, cancel, deadline)
+        {
+            Ok(text) => text,
+            Err(FileReadSkip::TooLarge(size)) => {
+                if single_file {
+                    bail!(
+                        "refusing to grep file larger than {} MiB ({size} bytes): {}",
+                        MAX_GREP_FILE_BYTES / (1024 * 1024),
+                        file_path.display()
+                    );
+                }
+                skipped_large += 1;
+                return Ok(FileStep::Continue);
+            }
+            Err(FileReadSkip::Binary) => {
+                skipped_binary += 1;
+                return Ok(FileStep::Continue);
+            }
+            Err(FileReadSkip::Aborted(reason)) => {
+                return Ok(FileStep::Aborted(reason));
+            }
+            Err(FileReadSkip::NonUtf8 | FileReadSkip::Io) => return Ok(FileStep::Continue),
         };
         let lines: Vec<&str> = content.lines().collect();
         if lines.is_empty() {
-            return false;
+            return Ok(FileStep::Continue);
         }
         let matched_indices: Vec<usize> = lines
             .iter()
@@ -1654,7 +1913,7 @@ fn grep_search_once(root: &Path, opts: &GrepOptions) -> anyhow::Result<String> {
             .filter_map(|(i, l)| compiled.is_match(l).then_some(i))
             .collect();
         if matched_indices.is_empty() {
-            return false;
+            return Ok(FileStep::Continue);
         }
 
         if ctx == 0 {
@@ -1670,10 +1929,10 @@ fn grep_search_once(root: &Path, opts: &GrepOptions) -> anyhow::Result<String> {
                 } else if hits.len() < limit {
                     hits.push_back(entry);
                 } else {
-                    return true;
+                    return Ok(FileStep::LimitReached);
                 }
             }
-            return false;
+            return Ok(FileStep::Continue);
         }
 
         // Format context groups for this file cleanly without overlapping duplicates.
@@ -1710,43 +1969,113 @@ fn grep_search_once(root: &Path, opts: &GrepOptions) -> anyhow::Result<String> {
             } else if hits.len() < limit {
                 hits.push_back(block_str);
             } else {
-                return true;
+                return Ok(FileStep::LimitReached);
             }
         }
-        false
+        Ok(FileStep::Continue)
     };
 
-    if root.is_file() {
-        capped_early = search_file(root);
+    let skipped_dirs = Arc::new(AtomicUsize::new(0));
+    if single_file {
+        match search_file(root)? {
+            FileStep::Continue => {}
+            FileStep::LimitReached => capped_early = true,
+            FileStep::Aborted(reason) => aborted = Some(reason),
+        }
     } else {
+        let skip_depth = broad_root_skip_depth(root);
+        let root_is_fs_root =
+            fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()) == Path::new("/");
+        let skipped_dirs_cb = Arc::clone(&skipped_dirs);
         for entry in WalkBuilder::new(root)
             .hidden(false)
-            .filter_entry(|e| {
+            .filter_entry(move |e| {
                 if e.depth() == 0 {
                     return true;
                 }
                 let name = e.file_name().to_string_lossy();
-                !crate::codebase_engine::is_ignored_dir(&name)
+                if crate::codebase_engine::is_ignored_dir(&name) {
+                    return false;
+                }
+                if let Some(max_d) = skip_depth
+                    && e.depth() <= max_d
+                    && e.file_type().is_some_and(|t| t.is_dir())
+                    && is_broad_root_heavy_dir(&name, e.depth(), root_is_fs_root)
+                {
+                    skipped_dirs_cb.fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
+                true
             })
             .build()
             .flatten()
         {
+            if let Some(reason) = check_search_abort(cancel, deadline) {
+                aborted = Some(reason);
+                break;
+            }
             if !entry.file_type().is_some_and(|t| t.is_file()) {
                 continue;
             }
-            if search_file(entry.path()) && !opts.tail {
-                capped_early = true;
-                break;
+            match search_file(entry.path())? {
+                FileStep::Continue => {}
+                FileStep::LimitReached if !opts.tail => {
+                    capped_early = true;
+                    break;
+                }
+                FileStep::LimitReached => {}
+                FileStep::Aborted(reason) => {
+                    aborted = Some(reason);
+                    break;
+                }
             }
         }
     }
 
-    if hits.is_empty() {
-        return Ok("No matches found.".to_string());
+    if aborted == Some(SearchAbort::Cancelled) {
+        bail!("grep_search cancelled before completing");
     }
+
+    let skipped_d = skipped_dirs.load(Ordering::Relaxed);
+    let mut skip_parts = Vec::new();
+    if skipped_d > 0 {
+        skip_parts.push(format!("{skipped_d} heavy dir(s)"));
+    }
+    if skipped_large > 0 {
+        skip_parts.push(format!(
+            "{skipped_large} large file(s) (>{} MiB)",
+            MAX_GREP_FILE_BYTES / (1024 * 1024)
+        ));
+    }
+    if skipped_binary > 0 {
+        skip_parts.push(format!("{skipped_binary} binary file(s)"));
+    }
+
+    if hits.is_empty() {
+        if aborted == Some(SearchAbort::TimedOut) {
+            bail!(
+                "grep_search timed out before finding matches under {}; narrow `path` or `file_pattern`",
+                root.display()
+            );
+        }
+        if single_file && skipped_binary > 0 {
+            return Ok(format!("Skipped binary file: {}", root.display()));
+        }
+        let mut msg = "No matches found.".to_string();
+        if !skip_parts.is_empty() {
+            msg.push_str(&format!(
+                " [Skipped {}; narrow `path` to target a specific directory]",
+                skip_parts.join(", ")
+            ));
+        }
+        return Ok(msg);
+    }
+
     let sep = if ctx > 0 { "\n--\n" } else { "\n" };
     let mut out = hits.iter().cloned().collect::<Vec<_>>().join(sep);
-    if opts.tail && total_matches > hits.len() {
+    if aborted == Some(SearchAbort::TimedOut) {
+        out.push_str("\n\n[Search timed out before finishing; narrow path/file_pattern]");
+    } else if opts.tail && total_matches > hits.len() {
         out.push_str(&format!(
             "\n\n[Showing last {} of {total_matches} matches]",
             hits.len()
@@ -1754,6 +2083,12 @@ fn grep_search_once(root: &Path, opts: &GrepOptions) -> anyhow::Result<String> {
     } else if capped_early {
         out.push_str(&format!(
             "\n\n[Reached limit={limit} matches (more matches exist); narrow path/file_pattern or increase limit]"
+        ));
+    }
+    if !skip_parts.is_empty() {
+        out.push_str(&format!(
+            "\n[Skipped {}; narrow `path` to target a specific directory]",
+            skip_parts.join(", ")
         ));
     }
     Ok(out)
@@ -2287,5 +2622,104 @@ mod tests {
         assert!(grep_in_dir(&dir.join("missing_dir"), "foo", false, 10).is_err());
         assert!(read_file_range(&dir.join("a.dart"), Some(5), Some(1), None).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grep_search_skips_binary_and_large_files_and_honors_cancel() {
+        let dir = std::env::temp_dir().join(format!("kaede-grep-guard-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text_file = dir.join("ok.txt");
+        let bin_file = dir.join("blob.bin");
+        write_file_content(&text_file, "needle here\n", false).unwrap();
+        std::fs::write(&bin_file, b"needle\0binary\x01data").unwrap();
+
+        let res = grep_search_with_options(
+            &dir,
+            &GrepOptions {
+                pattern: "needle".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(res.contains("ok.txt:1: needle here"), "{res}");
+        assert!(!res.contains("blob.bin"), "{res}");
+        assert!(res.contains("1 binary file(s)"), "{res}");
+
+        let single_bin = grep_search_with_options(
+            &bin_file,
+            &GrepOptions {
+                pattern: "needle".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(single_bin.contains("Skipped binary file"), "{single_bin}");
+
+        let huge_file = dir.join("huge.txt");
+        let f = std::fs::File::create(&huge_file).unwrap();
+        f.set_len(MAX_GREP_FILE_BYTES + 1).unwrap();
+        drop(f);
+
+        let dir_with_huge = grep_search_with_options(
+            &dir,
+            &GrepOptions {
+                pattern: "needle".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(dir_with_huge.contains("1 large file(s)"), "{dir_with_huge}");
+
+        let single_huge = grep_search_with_options(
+            &huge_file,
+            &GrepOptions {
+                pattern: "needle".to_string(),
+                ..Default::default()
+            },
+        );
+        assert!(single_huge.is_err());
+
+        let cancel = CancelSignal::new();
+        cancel.trigger();
+        let cancelled = grep_search_with_cancel(
+            &dir,
+            &GrepOptions {
+                pattern: "needle".to_string(),
+                ..Default::default()
+            },
+            Some(&cancel),
+            Duration::from_secs(5),
+        );
+        assert!(
+            cancelled.unwrap_err().to_string().contains("cancelled"),
+            "expected cancelled error"
+        );
+
+        let cancelled_ff = find_files_with_cancel(
+            &dir,
+            &FindFilesOptions::default(),
+            Some(&cancel),
+            Duration::from_secs(5),
+        );
+        assert!(
+            cancelled_ff.unwrap_err().to_string().contains("cancelled"),
+            "expected cancelled find_files error"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn broad_root_filter_protects_home_without_blocking_explicit_subdir() {
+        assert_eq!(broad_root_skip_depth(Path::new("/")), Some(3));
+        assert_eq!(broad_root_skip_depth(Path::new("/home")), Some(2));
+        if let Ok(home) = std::env::var("HOME") {
+            assert_eq!(broad_root_skip_depth(Path::new(&home)), Some(1));
+        }
+        assert!(is_broad_root_heavy_dir(".local", 1, false));
+        assert!(is_broad_root_heavy_dir("VirtualMachines", 1, false));
+        assert!(is_broad_root_heavy_dir("proc", 1, true));
+        assert!(!is_broad_root_heavy_dir("proc", 1, false));
+        assert!(!is_broad_root_heavy_dir("Documentos", 1, false));
     }
 }

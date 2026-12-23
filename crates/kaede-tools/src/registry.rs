@@ -1,9 +1,9 @@
 use crate::mcp::McpManager;
 use crate::native::{
-    EditOp, FindFilesOptions, GrepOptions, JobManager, WebFetchOptions, edit_file_exact,
-    edit_file_multi, find_files_with_options, generate_unified_diff, grep_search_with_options,
-    read_file_range, resolve_path, run_bash_foreground_interruptible, web_fetch_with_options,
-    web_search, write_file_content,
+    DEFAULT_SEARCH_TIMEOUT, EditOp, FindFilesOptions, GrepOptions, JobManager, WebFetchOptions,
+    edit_file_exact, edit_file_multi, find_files_with_cancel, generate_unified_diff,
+    grep_search_with_cancel, grep_search_with_options, read_file_range, resolve_path,
+    run_bash_foreground_interruptible, web_fetch_with_options, web_search, write_file_content,
 };
 use anyhow::{Context, bail};
 use async_trait::async_trait;
@@ -1008,6 +1008,7 @@ impl ToolRegistry {
     ) -> anyhow::Result<ToolOutput> {
         match name {
             "read_file" => {
+                reject_unknown_args("read_file", &args, &["path", "start_line", "end_line", "tail_lines"])?;
                 let raw_path = req_str(&args, "path")?;
                 let path = resolve_path(raw_path, &ctx.cwd);
                 if infer_image_mime(&path).is_some() && path.is_file() {
@@ -1019,6 +1020,7 @@ impl ToolRegistry {
                 Ok(ToolOutput::ok(read_file_range(&path, start, end, tail)?))
             }
             "view_image" => {
+                reject_unknown_args("view_image", &args, &["path"])?;
                 let raw_path = req_str(&args, "path")?;
                 let path = resolve_path(raw_path, &ctx.cwd);
                 load_image_tool_output(&path)
@@ -1027,6 +1029,7 @@ impl ToolRegistry {
                 if ctx.read_only {
                     bail!("write_file disabled in read-only subagent");
                 }
+                reject_unknown_args("write_file", &args, &["path", "content", "append"])?;
                 let raw_path = req_str(&args, "path")?;
                 let content = req_str(&args, "content")?;
                 let append = args.get("append").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1046,6 +1049,11 @@ impl ToolRegistry {
                 if ctx.read_only {
                     bail!("edit_file disabled in read-only subagent");
                 }
+                reject_unknown_args(
+                    "edit_file",
+                    &args,
+                    &["path", "target", "replacement", "replace_all", "edits"],
+                )?;
                 let raw_path = req_str(&args, "path")?;
                 let path = resolve_path(raw_path, &ctx.cwd);
                 let res = if let Some(arr) = args.get("edits").and_then(|v| v.as_array()) {
@@ -1076,6 +1084,11 @@ impl ToolRegistry {
                 Ok(ToolOutput::ok_with_diff(res.summary, Some(res.diff)))
             }
             "find_files" => {
+                reject_unknown_args(
+                    "find_files",
+                    &args,
+                    &["path", "pattern", "kind", "max_depth", "limit"],
+                )?;
                 let root = args
                     .get("path")
                     .and_then(|v| v.as_str())
@@ -1092,17 +1105,35 @@ impl ToolRegistry {
                     .and_then(|v| v.as_u64())
                     .map(|d| d as usize);
                 let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(150) as usize;
-                Ok(ToolOutput::ok(find_files_with_options(
-                    &root,
-                    &FindFilesOptions {
-                        pattern,
-                        limit: limit.max(1),
-                        max_depth,
-                        kind,
-                    },
-                )?))
+                let opts = FindFilesOptions {
+                    pattern,
+                    limit: limit.max(1),
+                    max_depth,
+                    kind,
+                };
+                let cancel = ctx.cancel.clone();
+                let out = tokio::task::spawn_blocking(move || {
+                    find_files_with_cancel(&root, &opts, cancel.as_ref(), DEFAULT_SEARCH_TIMEOUT)
+                })
+                .await
+                .context("find_files worker panicked")??;
+                Ok(ToolOutput::ok(out))
             }
             "grep_search" => {
+                reject_unknown_args(
+                    "grep_search",
+                    &args,
+                    &[
+                        "pattern",
+                        "path",
+                        "regex",
+                        "case_insensitive",
+                        "context_lines",
+                        "file_pattern",
+                        "tail",
+                        "limit",
+                    ],
+                )?;
                 let pattern = req_str(&args, "pattern")?;
                 let root = args
                     .get("path")
@@ -1126,18 +1157,22 @@ impl ToolRegistry {
                     .map(str::to_string);
                 let tail = args.get("tail").and_then(|v| v.as_bool()).unwrap_or(false);
                 let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
-                Ok(ToolOutput::ok(grep_search_with_options(
-                    &root,
-                    &GrepOptions {
-                        pattern: pattern.to_string(),
-                        is_regex,
-                        case_insensitive,
-                        limit: limit.max(1),
-                        context_lines,
-                        file_pattern,
-                        tail,
-                    },
-                )?))
+                let opts = GrepOptions {
+                    pattern: pattern.to_string(),
+                    is_regex,
+                    case_insensitive,
+                    limit: limit.max(1),
+                    context_lines,
+                    file_pattern,
+                    tail,
+                };
+                let cancel = ctx.cancel.clone();
+                let out = tokio::task::spawn_blocking(move || {
+                    grep_search_with_cancel(&root, &opts, cancel.as_ref(), DEFAULT_SEARCH_TIMEOUT)
+                })
+                .await
+                .context("grep_search worker panicked")??;
+                Ok(ToolOutput::ok(out))
             }
             "bash" => {
                 if ctx.read_only {
@@ -2059,6 +2094,26 @@ fn tool_def(name: &str, description: &str, parameters: Value) -> ToolDefinition 
     }
 }
 
+fn reject_unknown_args(tool: &str, val: &Value, allowed: &[&str]) -> anyhow::Result<()> {
+    let Some(obj) = val.as_object() else {
+        bail!("arguments for '{tool}' must be a JSON object");
+    };
+    let mut unknown: Vec<&str> = obj
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !allowed.contains(k))
+        .collect();
+    if !unknown.is_empty() {
+        unknown.sort_unstable();
+        bail!(
+            "unknown parameter(s) for '{tool}': {}. Allowed parameters: {}.",
+            unknown.join(", "),
+            allowed.join(", ")
+        );
+    }
+    Ok(())
+}
+
 fn req_str<'a>(val: &'a Value, key: &str) -> anyhow::Result<&'a str> {
     val.get(key)
         .and_then(|v| v.as_str())
@@ -2121,5 +2176,28 @@ mod tests {
         assert_eq!(out.images[0].mime, "image/png");
         assert!(out.text.contains("1x1"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reject_unknown_args_flags_typos_and_lists_allowed() {
+        let bad = json!({
+            "pattern": "9222",
+            "pathi": "/tmp/file.md",
+            "case_insensitive_placeholder": true
+        });
+        let err = reject_unknown_args(
+            "grep_search",
+            &bad,
+            &["pattern", "path", "case_insensitive"],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("case_insensitive_placeholder"), "{err}");
+        assert!(err.contains("pathi"), "{err}");
+        assert!(err.contains("Allowed parameters: pattern, path, case_insensitive"), "{err}");
+
+        let ok = json!({ "pattern": "9222", "path": "/tmp/file.md" });
+        assert!(reject_unknown_args("grep_search", &ok, &["pattern", "path"]).is_ok());
+        assert!(reject_unknown_args("grep_search", &json!(["not-an-object"]), &["pattern"]).is_err());
     }
 }
