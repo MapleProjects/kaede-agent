@@ -472,6 +472,10 @@ enum TgWork {
         run_id: String,
         chat_id: Option<i64>,
     },
+    /// Repaint the panel from stored state when no draft is live.
+    PanelRefresh {
+        chat_id: i64,
+    },
     DeliverStepMessage {
         run_id: String,
         session_id: String,
@@ -673,6 +677,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                     }
                     ServerEvent::StepsUpdated { session_id, steps } => {
                         let mut kick_targets = Vec::new();
+                        let mut touched_chats: Vec<i64> = Vec::new();
                         {
                             let mut guard = ev_drafts.lock().await;
                             for ((rid, cid), draft) in guard.iter_mut() {
@@ -680,6 +685,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                     draft.steps = steps.clone();
                                     draft.dirty = true;
                                     kick_targets.push((rid.clone(), *cid));
+                                    touched_chats.push(*cid);
                                 }
                             }
                         }
@@ -688,6 +694,25 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                 run_id: rid,
                                 chat_id: Some(cid),
                             });
+                        }
+                        // A plan change with no live draft (after a restart, or
+                        // between turns) used to leave the panel showing the old
+                        // checklist forever. The panel is the only place the plan
+                        // is visible, so it has to be repainted from the event
+                        // itself, not only from an active draft.
+                        if touched_chats.is_empty() {
+                            let chats: Vec<i64> = {
+                                let guard = ev_chats.lock().await;
+                                guard
+                                    .iter()
+                                    .filter(|(_, sid)| sid.as_str() == session_id)
+                                    .map(|(cid, _)| *cid)
+                                    .collect()
+                            };
+                            for chat_id in chats {
+                                clear_tg_panel_payload(chat_id);
+                                let _ = tx.send(TgWork::PanelRefresh { chat_id });
+                            }
                         }
                     }
                     ServerEvent::TextDelta { run_id, delta, .. } => {
@@ -1148,6 +1173,17 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                     )
                                     .await;
                                 }
+                            }
+                            TgWork::PanelRefresh { chat_id } => {
+                                push_chat_panel(
+                                    &out_http,
+                                    &out_base,
+                                    &out_app,
+                                    &out_drafts,
+                                    &out_chats,
+                                    chat_id,
+                                )
+                                .await;
                             }
                             TgWork::DeliverStepMessage {
                                 run_id,

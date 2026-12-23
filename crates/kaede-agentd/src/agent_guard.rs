@@ -10,6 +10,12 @@ const HINT_COOLDOWN_TOOLS: usize = 8;
 /// Hard ceiling for identical executed calls that keep returning the same output.
 const LOOP_SAME_SIGNATURE: usize = 16;
 
+/// Ceiling for a mutating bash command that keeps returning the same output.
+///
+/// Higher than a read so a long build or install is never cut, but finite so a
+/// runaway shell loop cannot run unattended.
+const LOOP_SAME_SIGNATURE_MUTATING: usize = 40;
+
 /// Hard ceiling for repeated calls in the same action bucket returning stale output.
 const LOOP_SAME_BUCKET: usize = 24;
 
@@ -204,7 +210,12 @@ impl TurnProgressMonitor {
         if bucket_stale == 0 {
             self.bucket_counts.insert(bucket.to_string(), 1);
         }
-        if sig_n >= LOOP_SAME_SIGNATURE && stale >= LOOP_STALE_OUTPUTS {
+        let signature_ceiling = if tool_name == "bash" && !bash_is_read_only(raw_args) {
+            LOOP_SAME_SIGNATURE_MUTATING
+        } else {
+            LOOP_SAME_SIGNATURE
+        };
+        if sig_n >= signature_ceiling && stale >= LOOP_STALE_OUTPUTS {
             self.sig_counts.insert(sig.clone(), 0);
             self.bucket_counts.insert(bucket.to_string(), 0);
             self.stale_counts.insert(sig.clone(), 0);
@@ -476,11 +487,71 @@ impl TurnProgressMonitor {
 /// or a device action can legitimately repeat with identical arguments while
 /// the agent converges, and interrupting it throws away real work. Only reads
 /// are counted, so vital tools are never blocked by this guard.
+/// Whether a shell command only inspects state.
+///
+/// The first word decides: a pipeline that starts with `grep`, `cat`, `ls` or
+/// `git status` reads, while one that starts with `cargo build`, `install` or
+/// `systemctl restart` changes the machine and deserves a wider ceiling.
+fn bash_is_read_only(raw_args: &str) -> bool {
+    let parsed: Value = serde_json::from_str(raw_args).unwrap_or(Value::Null);
+    let command = parsed
+        .get("command")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let mut words = command.split_whitespace();
+    let mut head = words.next().unwrap_or("");
+    // Skip `cd dir &&` and `sudo` wrappers before looking at the real verb.
+    while matches!(head, "cd" | "sudo" | "env" | "time" | "nohup") {
+        let rest = command
+            .split_once(head)
+            .map(|(_, r)| r.trim_start())
+            .unwrap_or("");
+        let rest = rest
+            .strip_prefix(|c: char| c.is_whitespace())
+            .unwrap_or(rest);
+        let rest = if head == "cd" {
+            rest.split_once("&&").map(|(_, r)| r.trim_start()).unwrap_or("")
+        } else {
+            rest
+        };
+        head = rest.split_whitespace().next().unwrap_or("");
+        if head.is_empty() {
+            return true;
+        }
+    }
+    const READERS: &[&str] = &[
+        "grep", "rg", "cat", "head", "tail", "ls", "find", "stat", "wc", "sed", "awk",
+        "echo", "printf", "which", "command", "type", "id", "uname", "df", "du", "free",
+        "ps", "pgrep", "ss", "netstat", "lsof", "jq", "sort", "uniq", "cut", "tr",
+        "git", "cargo", "npm", "pnpm", "yarn", "python3", "python", "node", "rustc",
+        "systemctl", "journalctl", "dmesg", "logcat", "adb", "getprop", "dumpsys",
+        "test", "true", "false", "date", "pwd", "env", "printenv", "md5sum", "sha256sum",
+    ];
+    if !READERS.contains(&head) {
+        return false;
+    }
+    // `git status` reads, `git push` does not; `cargo build` mutates, `cargo --version` reads.
+    let second = words.next().unwrap_or("");
+    const MUTATING_VERBS: &[&str] = &[
+        "push", "commit", "add", "rm", "mv", "reset", "checkout", "clean", "rebase",
+        "merge", "build", "install", "publish", "run", "test", "update", "upgrade",
+        "restart", "start", "stop", "enable", "disable", "kill", "delete", "put",
+        "set", "write", "create", "apply", "deploy",
+    ];
+    !MUTATING_VERBS.contains(&second)
+}
+
 fn is_read_only_call(tool_name: &str, args: &Value) -> bool {
     match tool_name {
         "read_file" | "list_dir" | "find_files" | "grep_search" | "file_outline"
         | "web_fetch" | "web_search" | "memory_recall" | "sys_probe" | "port_scan"
         | "proc_inspect" | "json_query" | "ui_screen" | "see" => true,
+        // bash is supervised on purpose: an unattended shell loop burns tokens
+        // and time. A read-only command is cut like any other read; a mutating
+        // one gets a much higher ceiling so a real build or install is never
+        // interrupted, but a runaway loop still stops.
+        "bash" => true,
         "workflow" => matches!(
             args.get("action").and_then(|v| v.as_str()).unwrap_or(""),
             "find" | "get" | "list"
@@ -1025,8 +1096,9 @@ mod tests {
         let mut mon = TurnProgressMonitor::new(None);
         // A build, an install and a device action repeated with identical
         // arguments and identical output are real work, not a loop.
+        // bash is supervised separately (see the bash ceiling tests); the tools
+        // here are the ones that must never be cut at all.
         let vital = [
-            ("bash", r#"{"command":"cargo build --release"}"#),
             ("edit_file", r#"{"path":"src/main.rs"}"#),
             ("write_file", r#"{"path":"src/main.rs"}"#),
             ("tool_call_mcp", r#"{"server":"kaede-android","tool":"act","arguments":{"action":"shell","text":"pm install"}}"#),
@@ -1059,6 +1131,59 @@ mod tests {
         let d2 = build_correction_directive("falta el paso de instalación", false)
             .expect("correction without a plan must still be directed");
         assert!(d2.contains("action=\"set\""), "{d2}");
+    }
+
+    #[test]
+    fn bash_reads_are_cut_like_any_read() {
+        let mut mon = TurnProgressMonitor::new(None);
+        let args = r#"{"command":"grep -n foo bar.rs"}"#;
+        let mut fired = None;
+        for _ in 0..LOOP_SAME_SIGNATURE + 2 {
+            mon.observe_tool("bash", args, true, "exit_code: 0\nfoo");
+            if let Some(lb) = mon.take_loop_break() {
+                fired = Some(lb);
+                break;
+            }
+        }
+        let lb = fired.expect("a read-only bash loop must be cut");
+        assert_eq!(lb.kind, "identical call");
+    }
+
+    #[test]
+    fn bash_mutations_get_a_wider_ceiling_but_still_stop() {
+        let mut mon = TurnProgressMonitor::new(None);
+        let args = r#"{"command":"cargo build --release"}"#;
+        // A real build repeated a few times must survive.
+        for _ in 0..LOOP_SAME_SIGNATURE + 2 {
+            mon.observe_tool("bash", args, true, "exit_code: 0\nok");
+            assert!(
+                mon.take_loop_break().is_none(),
+                "a mutating bash call must not be cut at the read ceiling"
+            );
+        }
+        // A runaway loop still stops, just later.
+        let mut fired = None;
+        for _ in 0..LOOP_SAME_SIGNATURE_MUTATING {
+            mon.observe_tool("bash", args, true, "exit_code: 0\nok");
+            if let Some(lb) = mon.take_loop_break() {
+                fired = Some(lb);
+                break;
+            }
+        }
+        assert!(
+            fired.is_some(),
+            "an unattended mutating bash loop must still be cut"
+        );
+    }
+
+    #[test]
+    fn bash_read_only_classification() {
+        assert!(bash_is_read_only(r#"{"command":"grep -n x y"}"#));
+        assert!(bash_is_read_only(r#"{"command":"git status"}"#));
+        assert!(bash_is_read_only(r#"{"command":"cd /tmp && ls -la"}"#));
+        assert!(!bash_is_read_only(r#"{"command":"cargo build --release"}"#));
+        assert!(!bash_is_read_only(r#"{"command":"git push origin main"}"#));
+        assert!(!bash_is_read_only(r#"{"command":"systemctl restart foo"}"#));
     }
 
     #[test]

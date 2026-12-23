@@ -2632,6 +2632,10 @@ impl DaemonApp {
                 }
 
                 let sig = format!("{}:{}", tc.name, tc.arguments);
+                // Dedup exists to stop the model re-issuing a call whose answer
+                // it already has. A read of live state is never that: the same
+                // `see` or `diag` legitimately returns a different screen, and
+                // blocking it hides the change behind "Skipped duplicate".
                 let skip_dedup = matches!(
                     tc.name.as_str(),
                     "update_steps"
@@ -2640,6 +2644,14 @@ impl DaemonApp {
                         | "send_message"
                         | "manage_subagents"
                         | "bash"
+                        | "tool_call_mcp"
+                        | "see"
+                        | "ui_screen"
+                        | "proc_inspect"
+                        | "port_scan"
+                        | "sys_probe"
+                        | "web"
+                        | "act"
                 );
                 let pre_update_snapshot = if tc.name == "update_steps" {
                     self.store
