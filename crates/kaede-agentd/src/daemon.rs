@@ -2229,6 +2229,28 @@ impl DaemonApp {
                         message: format!("Ejecutando el paso programado: {title}"),
                     });
                     let outcome = run_power_step(action, verb).await;
+                    // The runtime owns the step: once the request is dispatched it
+                    // closes it itself, so a shutdown that already went down is not
+                    // fired again on the next boot and the agent never has to.
+                    if outcome.contains("dispatched")
+                        && let Ok(Some(sess_after)) = self.store.get_session(session_id)
+                    {
+                        let mut closed = sess_after.steps.clone();
+                        for step in &mut closed {
+                            if step.title == title
+                                && matches!(
+                                    step.status,
+                                    StepStatus::Pending | StepStatus::InProgress
+                                )
+                            {
+                                step.status = StepStatus::Done;
+                                step.note = Some(format!(
+                                    "Ejecutado por el runtime: systemctl {verb} --no-block."
+                                ));
+                            }
+                        }
+                        let _ = self.persist_steps(session_id, &closed);
+                    }
                     final_text = format!("{final_text}\n\n[system_power] {outcome}");
                 }
 
@@ -5620,18 +5642,16 @@ async fn run_power_step(action: kaede_tools::power_tool::PowerAction, verb: &str
 
 /// The power step the plan has reached, if any.
 ///
-/// A reboot runs as soon as it becomes the active step; a shutdown runs only
-/// when nothing else is open, because it ends the machine.
+/// Power steps are runtime-owned: the agent never closes them, so readiness is
+/// decided here from the work plan alone. A reboot fires once everything
+/// ordered before it is closed; a shutdown fires once the whole work plan is
+/// closed. The trailing memory step is NOT a precondition: memory is persisted
+/// automatically, and demanding it would block the shutdown on a step the agent
+/// does not have to close by hand.
 fn due_power_step(
     steps: &[StepItem],
-    memory_written: bool,
+    _memory_written: bool,
 ) -> Option<(kaede_tools::power_tool::PowerAction, String, Option<String>)> {
-    // Work left open means the plan is not finished; close it before cutting
-    // the machine's power, or the last tasks vanish with no trace.
-    let all_closed = !kaede_core::steps::has_open_non_memory_nodes(steps);
-    // The final memory step must have run: a shutdown is the last thing the
-    // system does, so nothing can be persisted afterwards.
-    let memory_ok = memory_written || !kaede_core::steps::has_pending_memory_step(steps);
     for step in steps {
         let Some(action) = kaede_tools::power_tool::power_step(&step.title) else {
             continue;
@@ -5640,20 +5660,8 @@ fn due_power_step(
         if !open {
             continue;
         }
-        match action {
-            kaede_tools::power_tool::PowerAction::Shutdown => {
-                if all_closed && memory_ok {
-                    return Some((action, step.title.clone(), step.id.clone()));
-                }
-            }
-            kaede_tools::power_tool::PowerAction::Reboot => {
-                let ready = kaede_core::steps::active_node_info(steps)
-                    .map(|a| a.title.contains(kaede_tools::power_tool::POWER_MARKER))
-                    .unwrap_or(false);
-                if ready {
-                    return Some((action, step.title.clone(), step.id.clone()));
-                }
-            }
+        if kaede_core::steps::power_step_ready(steps, &step.title) {
+            return Some((action, step.title.clone(), step.id.clone()));
         }
     }
     None
@@ -5662,9 +5670,13 @@ fn due_power_step(
 /// Whether every task in the plan is closed, so the checklist can be retired.
 ///
 /// An empty plan is not "finished": it is simply absent, and clearing it again
-/// would emit a pointless update on every turn.
+/// would emit a pointless update on every turn. A pending power step also keeps
+/// the plan alive: retiring it would delete the scheduled shutdown before the
+/// runtime gets to run it.
 fn plan_is_finished(steps: &[StepItem]) -> bool {
-    !steps.is_empty() && !kaede_core::steps::has_open_non_memory_nodes(steps)
+    !steps.is_empty()
+        && !kaede_core::steps::has_open_non_memory_nodes(steps)
+        && !kaede_core::steps::has_pending_power_step(steps)
 }
 
 fn format_active_plan_guard(steps: &[StepItem], is_steer: bool) -> Option<String> {

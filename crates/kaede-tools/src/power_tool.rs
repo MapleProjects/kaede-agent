@@ -70,10 +70,11 @@ pub fn tool_definition() -> (&'static str, &'static str, Value) {
         "system_power",
         "Programa un reinicio o un apagado como PASO del checklist, en vez de ejecutarlo ahora. \
          El reinicio puede ir en cualquier punto: al llegar a ese paso la máquina se reinicia y el \
-         plan continúa solo al arrancar. El apagado solo puede ser el ÚLTIMO paso, después de \
-         guardar memoria, porque no queda nada por ejecutar. No marques estos pasos como \
-         completados: el runtime los cierra al ejecutarlos. Los comandos directos de apagado o \
-         reinicio por bash están bloqueados.",
+         plan continúa solo al arrancar. El apagado solo puede ser el ÚLTIMO paso del trabajo, \
+         porque no queda nada por ejecutar. Ese paso es del runtime: NO lo marques completado, no \
+         lo muevas y no lo reescribas; el runtime lo ejecuta y lo cierra solo. Lo único que puedes \
+         hacer con él es cancelarlo (status `skipped` o action='remove') si el usuario ya no lo \
+         quiere. Los comandos directos de apagado o reinicio por bash están bloqueados.",
         json!({
             "type": "object",
             "properties": {
@@ -98,9 +99,9 @@ pub fn tool_definition() -> (&'static str, &'static str, Value) {
 
 /// Validate that a shutdown is being placed where it can actually run.
 ///
-/// `open_steps_after` is how many non-memory steps would still be open after
-/// the insertion point. A shutdown with work left behind would silently drop
-/// that work, so it is refused instead.
+/// `open_steps_after` is how many non-memory, non-power steps would still be
+/// open after the insertion point. A shutdown with work left behind would
+/// silently drop that work, so it is refused instead.
 pub fn validate_placement(action: PowerAction, open_steps_after: usize) -> Result<()> {
     if action == PowerAction::Shutdown && open_steps_after > 0 {
         bail!(

@@ -421,6 +421,24 @@ pub fn is_memory_step(title: &str) -> bool {
     mentions_memory && mentions_action
 }
 
+/// Marker a power step carries in its title (see kaede_tools::power_tool).
+pub const POWER_MARKER: &str = "[power]";
+
+/// True when the title is a runtime-scheduled power step (reboot/shutdown).
+///
+/// Power steps are owned by the runtime: the agent never executes them, never
+/// closes them and never moves them. It may only cancel them.
+pub fn is_power_step(title: &str) -> bool {
+    title.contains(POWER_MARKER)
+}
+
+/// True when a power step is still waiting for the runtime to execute it.
+pub fn has_pending_power_step(steps: &[StepItem]) -> bool {
+    steps.iter().any(|s| {
+        is_power_step(&s.title) && matches!(s.status, StepStatus::Pending | StepStatus::InProgress)
+    })
+}
+
 /// Normalize a title: trim, collapse whitespace, drop wrapping quotes/backticks.
 pub fn sanitize_title(raw: &str) -> String {
     let mut t = raw.trim().to_string();
@@ -891,7 +909,8 @@ fn count_non_memory_nodes(steps: &[StepItem]) -> usize {
     steps
         .iter()
         .map(|s| {
-            let self_count = usize::from(!is_memory_step(&s.title));
+            let self_count =
+                usize::from(!is_memory_step(&s.title) && !is_power_step(&s.title));
             self_count + count_non_memory_nodes(&s.subtasks)
         })
         .sum()
@@ -899,7 +918,11 @@ fn count_non_memory_nodes(steps: &[StepItem]) -> usize {
 
 /// True when any non-memory node in the subtree is `Pending` or `InProgress`.
 pub fn item_has_open_work(item: &StepItem) -> bool {
+    // A power step is not work the agent owes: the runtime executes and closes
+    // it. Counting it as open would keep the plan alive forever and make the
+    // completion audit demand that the agent mark it done.
     let self_open = !is_memory_step(&item.title)
+        && !is_power_step(&item.title)
         && matches!(item.status, StepStatus::Pending | StepStatus::InProgress);
     self_open || item.subtasks.iter().any(item_has_open_work)
 }
@@ -1526,7 +1549,7 @@ struct LeafSnapshot {
 fn collect_ordered_non_memory_leaves(steps: &[StepItem]) -> Vec<LeafSnapshot> {
     fn walk(items: &[StepItem], out: &mut Vec<LeafSnapshot>) {
         for item in items {
-            if is_memory_step(&item.title) {
+            if is_memory_step(&item.title) || is_power_step(&item.title) {
                 continue;
             }
             if item.subtasks.is_empty() {
@@ -1600,7 +1623,7 @@ pub fn active_non_memory_leaf_id(steps: &[StepItem]) -> Option<String> {
 fn collect_ordered_open_units(steps: &[StepItem]) -> Vec<(String, String, StepStatus, bool)> {
     fn walk(items: &[StepItem], out: &mut Vec<(String, String, StepStatus, bool)>) {
         for item in items {
-            if is_memory_step(&item.title) {
+            if is_memory_step(&item.title) || is_power_step(&item.title) {
                 continue;
             }
             if item.subtasks.is_empty() {
@@ -1780,14 +1803,114 @@ fn auto_advance_sequential_focus(steps: &mut [StepItem]) {
     }
 }
 
-/// Marker a power step carries in its title (see kaede_tools::power_tool).
-const POWER_MARKER: &str = "[power]";
+/// A power step belongs to the runtime, not to the agent.
+///
+/// The agent may CANCEL one (mark it `skipped`, or remove it), but it can never
+/// complete it, rewrite it or move it: the runtime executes it and closes it.
+/// Anything else is refused with an explanation the model can act on.
+fn validate_power_step_integrity(before: &[StepItem], after: &[StepItem]) -> Result<(), String> {
+    fn collect<'a>(items: &'a [StepItem], out: &mut Vec<&'a StepItem>) {
+        for item in items {
+            if is_power_step(&item.title) {
+                out.push(item);
+            }
+            collect(&item.subtasks, out);
+        }
+    }
+    let mut before_power = Vec::new();
+    collect(before, &mut before_power);
+    if before_power.is_empty() {
+        return Ok(());
+    }
+    let mut after_power = Vec::new();
+    collect(after, &mut after_power);
+
+    for old in &before_power {
+        let was_open = matches!(old.status, StepStatus::Pending | StepStatus::InProgress);
+        let Some(new) = after_power.iter().find(|n| n.title == old.title) else {
+            // Removed: that is a cancellation, which the agent is allowed to do.
+            continue;
+        };
+        if !was_open {
+            continue;
+        }
+        if matches!(new.status, StepStatus::Done | StepStatus::Failed) {
+            return Err(format!(
+                "[power guard] El paso '{}' lo ejecuta y lo cierra el runtime, no tú. \
+                 No lo marques `done` ni `failed`: si ya no debe ocurrir, cancélalo con \
+                 status `skipped` (o elimínalo con action='remove').",
+                old.title
+            ));
+        }
+        if new.status == StepStatus::InProgress {
+            return Err(format!(
+                "[power guard] El paso '{}' no se trabaja: lo ejecuta el runtime al final del turno. \
+                 Déjalo en `pending` o cancélalo con `skipped`.",
+                old.title
+            ));
+        }
+    }
+
+    // Position is fixed: no work step may cross a power step. Moving the power
+    // step earlier would cut the machine's power before work that was planned
+    // ahead of it; moving it later would delay it past work that was planned
+    // after it. New steps may still be added on either side.
+    fn work_titles_around(
+        items: &[StepItem],
+        title: &str,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut flat: Vec<&StepItem> = Vec::new();
+        fn walk<'a>(items: &'a [StepItem], out: &mut Vec<&'a StepItem>) {
+            for item in items {
+                if is_memory_step(&item.title) {
+                    continue;
+                }
+                out.push(item);
+                walk(&item.subtasks, out);
+            }
+        }
+        walk(items, &mut flat);
+        let Some(pos) = flat.iter().position(|s| s.title == title) else {
+            return (Vec::new(), Vec::new());
+        };
+        let before = flat[..pos]
+            .iter()
+            .filter(|s| !is_power_step(&s.title))
+            .map(|s| s.title.clone())
+            .collect();
+        let after = flat[pos + 1..]
+            .iter()
+            .filter(|s| !is_power_step(&s.title))
+            .map(|s| s.title.clone())
+            .collect();
+        (before, after)
+    }
+
+    for old in &before_power {
+        if !after_power.iter().any(|n| n.title == old.title) {
+            continue;
+        }
+        let (before_before, before_after) = work_titles_around(before, &old.title);
+        let (after_before, after_after) = work_titles_around(after, &old.title);
+        let crossed = before_before.iter().any(|t| after_after.contains(t))
+            || before_after.iter().any(|t| after_before.contains(t));
+        if crossed {
+            return Err(format!(
+                "[power guard] No puedes mover el paso '{}' por encima de otro paso: el runtime lo \
+                 ejecuta en la posición en que se programó. Si ya no aplica, cancélalo con `skipped`.",
+                old.title
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Refuse a shutdown that would leave work behind.
 ///
 /// A scheduled shutdown ends the machine, so anything ordered after it never
-/// runs. It is only accepted as the final entry, after the memory evaluation:
-/// otherwise the plan silently loses whatever followed.
+/// runs. It is only accepted as the final entry of the WORK plan: the trailing
+/// memory-evaluation step is appended by the runtime, so a shutdown sitting
+/// right before it is already last.
 fn validate_power_placement(steps: &[StepItem]) -> Result<(), String> {
     let flat: Vec<&StepItem> = steps.iter().collect();
     let shutdown_at = flat
@@ -1796,7 +1919,10 @@ fn validate_power_placement(steps: &[StepItem]) -> Result<(), String> {
     let Some(index) = shutdown_at else {
         return Ok(());
     };
-    let after = flat.len() - index - 1;
+    let after = flat[index + 1..]
+        .iter()
+        .filter(|s| !is_memory_step(&s.title))
+        .count();
     if after > 0 {
         return Err(format!(
             "a shutdown step must be the LAST entry in the checklist: {after} step(s) are still \
@@ -1807,12 +1933,45 @@ fn validate_power_placement(steps: &[StepItem]) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether a scheduled power step has reached its turn in the plan.
+///
+/// A reboot fires once every non-memory, non-power node ordered BEFORE it is
+/// closed; a shutdown fires once the whole work plan is closed. Power steps are
+/// invisible to the agent's own progress accounting, so this is the only place
+/// that decides when the machine actually goes down.
+pub fn power_step_ready(steps: &[StepItem], title: &str) -> bool {
+    fn walk(items: &[StepItem], out: &mut Vec<(String, StepStatus)>) {
+        for item in items {
+            if is_memory_step(&item.title) {
+                continue;
+            }
+            out.push((item.title.clone(), item.status));
+            walk(&item.subtasks, out);
+        }
+    }
+    let mut flat = Vec::new();
+    walk(steps, &mut flat);
+    let Some(pos) = flat.iter().position(|(t, _)| t == title) else {
+        return false;
+    };
+    let is_shutdown = title.to_lowercase().contains("apagar");
+    if is_shutdown {
+        return !flat
+            .iter()
+            .any(|(t, st)| !is_power_step(t) && matches!(st, StepStatus::Pending | StepStatus::InProgress));
+    }
+    !flat[..pos]
+        .iter()
+        .any(|(t, st)| !is_power_step(t) && matches!(st, StepStatus::Pending | StepStatus::InProgress))
+}
+
 fn finish_mutation(
     existing: &[StepItem],
     mut norm: NormalizedSteps,
     policy: &StepPolicy,
 ) -> Result<NormalizedSteps, String> {
     validate_power_placement(&norm.steps)?;
+    validate_power_step_integrity(existing, &norm.steps)?;
     if policy.strict_sequential {
         validate_sequential_invariants(existing, &norm.steps)?;
         auto_advance_sequential_focus(&mut norm.steps);
@@ -2115,7 +2274,7 @@ pub fn active_node_info(steps: &[StepItem]) -> Option<ActiveNodeInfo> {
             {
                 return Some(child);
             }
-            if item.status == want {
+            if item.status == want && !is_power_step(&item.title) {
                 return Some(ActiveNodeInfo {
                     id: item.id.clone().unwrap_or_else(|| path.clone()),
                     path,
@@ -2142,6 +2301,7 @@ pub fn collect_pending_nodes(steps: &[StepItem]) -> Vec<PendingNodeInfo> {
                 format!("{prefix}.{}", idx + 1)
             };
             if !is_memory_step(&item.title)
+                && !is_power_step(&item.title)
                 && matches!(item.status, StepStatus::Pending | StepStatus::InProgress)
             {
                 out.push(PendingNodeInfo {
@@ -3131,6 +3291,86 @@ mod power_placement_tests {
     fn a_plan_without_power_steps_is_untouched() {
         let steps = vec![StepItem::new("Compilar", StepStatus::Pending)];
         assert!(validate_power_placement(&steps).is_ok());
+    }
+
+    #[test]
+    fn shutdown_before_the_trailing_memory_step_is_already_last() {
+        let steps = vec![
+            StepItem::new("Compilar", StepStatus::Done),
+            StepItem::new("[power] Apagar el equipo al terminar", StepStatus::Pending),
+            StepItem::new("Guardar en memoria lo aprendido", StepStatus::Pending),
+        ];
+        assert!(validate_power_placement(&steps).is_ok());
+    }
+
+    #[test]
+    fn the_agent_cannot_complete_or_move_a_power_step() {
+        let before = vec![
+            StepItem::new("Compilar", StepStatus::Done),
+            StepItem::new("[power] Apagar el equipo al terminar", StepStatus::Pending),
+        ];
+        let mut done = before.clone();
+        done[1].status = StepStatus::Done;
+        let err = validate_power_step_integrity(&before, &done).unwrap_err();
+        assert!(err.contains("power guard"), "{err}");
+
+        let mut moved = vec![
+            StepItem::new("[power] Apagar el equipo al terminar", StepStatus::Pending),
+            StepItem::new("Compilar", StepStatus::Done),
+        ];
+        moved[0].status = StepStatus::Pending;
+        assert!(validate_power_step_integrity(&before, &moved).is_err());
+
+        // Cancelling is allowed: skipped or removed.
+        let mut skipped = before.clone();
+        skipped[1].status = StepStatus::Skipped;
+        assert!(validate_power_step_integrity(&before, &skipped).is_ok());
+        let removed = vec![StepItem::new("Compilar", StepStatus::Done)];
+        assert!(validate_power_step_integrity(&before, &removed).is_ok());
+    }
+
+    #[test]
+    fn a_pending_power_step_is_not_work_the_agent_owes() {
+        let steps = vec![
+            StepItem::new("Compilar", StepStatus::Done),
+            StepItem::new("[power] Apagar el equipo al terminar", StepStatus::Pending),
+        ];
+        assert!(!has_open_non_memory_nodes(&steps));
+        assert!(has_pending_power_step(&steps));
+        assert!(collect_pending_nodes(&steps).is_empty());
+        assert!(active_node_info(&steps).is_none());
+    }
+
+    #[test]
+    fn a_shutdown_fires_once_the_work_plan_is_closed() {
+        let title = "[power] Apagar el equipo al terminar";
+        let open = vec![
+            StepItem::new("Compilar", StepStatus::InProgress),
+            StepItem::new(title, StepStatus::Pending),
+        ];
+        assert!(!power_step_ready(&open, title));
+        let closed = vec![
+            StepItem::new("Compilar", StepStatus::Done),
+            StepItem::new(title, StepStatus::Pending),
+        ];
+        assert!(power_step_ready(&closed, title));
+    }
+
+    #[test]
+    fn a_reboot_fires_when_the_work_before_it_is_closed() {
+        let title = "[power] Reiniciar el equipo y continuar el plan";
+        let steps = vec![
+            StepItem::new("Compilar", StepStatus::Done),
+            StepItem::new(title, StepStatus::Pending),
+            StepItem::new("Publicar", StepStatus::Pending),
+        ];
+        assert!(power_step_ready(&steps, title));
+        let blocked = vec![
+            StepItem::new("Compilar", StepStatus::InProgress),
+            StepItem::new(title, StepStatus::Pending),
+            StepItem::new("Publicar", StepStatus::Pending),
+        ];
+        assert!(!power_step_ready(&blocked, title));
     }
 }
 
