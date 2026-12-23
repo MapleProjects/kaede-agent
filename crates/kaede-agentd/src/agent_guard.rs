@@ -765,6 +765,19 @@ pub fn is_correction_prompt(text: &str) -> bool {
     if trimmed.chars().count() < 4 {
         return false;
     }
+    // Daemon-generated resumes and system notices are not user corrections:
+    // they describe state, and treating them as a redirect invents work.
+    const SYSTEM_MARKERS: &[&str] = &[
+        "[reinicio del daemon]",
+        "[sistema]",
+        "[system]",
+        "[reanudación]",
+        "[resume]",
+        "[nota del sistema]",
+    ];
+    if SYSTEM_MARKERS.iter().any(|m| trimmed.starts_with(m)) {
+        return false;
+    }
     const MARKERS: &[&str] = &[
         "no, ", "no ", "en realidad", "mejor ", "cambia", "cambialo", "cámbialo",
         "corrige", "corregir", "corrección", "correccion", "arregla", "arreglar",
@@ -1046,6 +1059,16 @@ mod tests {
         let d2 = build_correction_directive("falta el paso de instalación", false)
             .expect("correction without a plan must still be directed");
         assert!(d2.contains("action=\"set\""), "{d2}");
+    }
+
+    #[test]
+    fn daemon_resume_is_not_a_correction() {
+        let resume = "[Reinicio del daemon]\nEl servicio kaede-agentd se reinició y esta reanudación ya corre dentro del nuevo proceso.";
+        assert!(
+            build_correction_directive(resume, false).is_none(),
+            "a daemon resume must not be treated as a user correction"
+        );
+        assert!(build_correction_directive("[Sistema] tarea reanudada", true).is_none());
     }
 
     #[test]
