@@ -27,6 +27,71 @@ use uuid::Uuid;
 static TG_CHAT_COOLDOWN: LazyLock<std::sync::Mutex<HashMap<i64, Instant>>> =
     LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
+/// Last `(html, markup_json)` successfully rendered to each chat's panel message so
+/// unchanged ticks never burn Bot API edit quota.
+static TG_PANEL_LAST_PAYLOAD: LazyLock<std::sync::Mutex<HashMap<i64, (i64, String, String)>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn tg_panel_payload_matches(chat_id: i64, message_id: i64, html: &str, markup_json: &str) -> bool {
+    TG_PANEL_LAST_PAYLOAD
+        .lock()
+        .unwrap()
+        .get(&chat_id)
+        .is_some_and(|(mid, prev_html, prev_markup)| {
+            *mid == message_id && prev_html == html && prev_markup == markup_json
+        })
+}
+
+fn record_tg_panel_payload(chat_id: i64, message_id: i64, html: &str, markup_json: &str) {
+    TG_PANEL_LAST_PAYLOAD.lock().unwrap().insert(
+        chat_id,
+        (message_id, html.to_string(), markup_json.to_string()),
+    );
+}
+
+fn clear_tg_panel_payload(chat_id: i64) {
+    TG_PANEL_LAST_PAYLOAD.lock().unwrap().remove(&chat_id);
+}
+
+fn tg_panel_cadence(
+    edit_interval: Duration,
+    dirty: bool,
+    background: bool,
+    pushed: bool,
+    multi_drafts: bool,
+) -> Duration {
+    let base_cadence = if background {
+        if dirty {
+            Duration::from_millis(10_000)
+        } else {
+            Duration::from_millis(20_000)
+        }
+    } else if !dirty {
+        if pushed {
+            Duration::from_millis(15_000)
+        } else {
+            Duration::from_millis(1_500)
+        }
+    } else {
+        edit_interval.max(Duration::from_millis(4_000))
+    };
+    if multi_drafts {
+        base_cadence.max(Duration::from_millis(6_000))
+    } else {
+        base_cadence
+    }
+}
+
+fn tg_flush_min_gap(edit_interval: Duration, background: bool, buf_empty: bool) -> Duration {
+    if background {
+        Duration::from_millis(8_000)
+    } else if buf_empty {
+        Duration::from_millis(4_500)
+    } else {
+        edit_interval.max(Duration::from_millis(4_000))
+    }
+}
+
 /// Monotonic counter so same-millisecond outbox entries never overwrite each other.
 static TG_OUTBOX_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -945,26 +1010,13 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                     .or_else(|| entries.iter().max_by_key(|e| e.1));
                                 let Some(f) = focused else { continue };
                                 let (_, last_edit, dirty, background, pushed) = *f;
-                                let base_cadence = if background {
-                                    if dirty {
-                                        Duration::from_millis(4500)
-                                    } else {
-                                        Duration::from_millis(9000)
-                                    }
-                                } else if !dirty {
-                                    if pushed {
-                                        Duration::from_millis(6000)
-                                    } else {
-                                        Duration::from_millis(1200)
-                                    }
-                                } else {
-                                    edit_interval.max(Duration::from_millis(2000))
-                                };
-                                let cadence = if entries.len() > 1 {
-                                    base_cadence.max(Duration::from_millis(3600))
-                                } else {
-                                    base_cadence
-                                };
+                                let cadence = tg_panel_cadence(
+                                    edit_interval,
+                                    dirty,
+                                    background,
+                                    pushed,
+                                    entries.len() > 1,
+                                );
                                 if last_edit.elapsed() >= cadence {
                                     chats.push(chat_id);
                                 }
@@ -1070,13 +1122,11 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                         {
                                             continue;
                                         }
-                                        let min_gap = if draft.background {
-                                            Duration::from_millis(4000)
-                                        } else if draft.buf.is_empty() {
-                                            Duration::from_millis(2000)
-                                        } else {
-                                            edit_interval.max(Duration::from_millis(1800))
-                                        };
+                                        let min_gap = tg_flush_min_gap(
+                                            edit_interval,
+                                            draft.background,
+                                            draft.buf.is_empty(),
+                                        );
                                         if draft.has_pushed_once && draft.last_edit.elapsed() < min_gap {
                                             continue;
                                         }
@@ -1337,6 +1387,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                                         }
                                         // The panel message was consumed by the final answer;
                                         // drop the stale id so the next run opens a fresh one.
+                                        clear_tg_panel_payload(d.chat_id);
                                         let _ = out_app.store.delete_kv(&tg_panel_key(d.chat_id));
                                     }
                                 }
@@ -1385,7 +1436,7 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
         let resp = match http.get(&url).send().await {
             Ok(r) => r,
             Err(err) => {
-                tracing::warn!(error = %err, "Telegram getUpdates error");
+                tracing::warn!(error = %err.without_url(), "Telegram getUpdates error");
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 continue;
             }
@@ -4031,6 +4082,8 @@ async fn push_chat_panel(
         .filter(|&id| id > 0);
     let mid = persisted_mid.or_else(|| focused.as_ref().and_then(|f| f.message_id));
 
+    let markup_json = markup.as_ref().map(Value::to_string).unwrap_or_default();
+
     // The live card must always be the newest message of the chat: if anything
     // was posted after it, retire the old card and post a fresh one at the end.
     let mut buried = false;
@@ -4039,6 +4092,7 @@ async fn push_chat_panel(
     {
         buried = true;
         let _ = delete_message(http, base, chat_id, id).await;
+        clear_tg_panel_payload(chat_id);
         let _ = app.store.delete_kv(&tg_panel_key(chat_id));
         let mut guard = drafts.lock().await;
         for ((_, cid), d) in guard.iter_mut() {
@@ -4048,8 +4102,12 @@ async fn push_chat_panel(
             }
         }
     } else if let Some(id) = mid {
+        if tg_panel_payload_matches(chat_id, id, &html, &markup_json) {
+            return;
+        }
         let res = edit_html_with_markup(http, base, chat_id, id, &html, markup.clone()).await;
         if res.is_ok() {
+            record_tg_panel_payload(chat_id, id, &html, &markup_json);
             return;
         }
         let err = res.unwrap_err();
@@ -4057,10 +4115,15 @@ async fn push_chat_panel(
             persist_tg_rate_limit(&app.store, chat_id, rem.as_secs());
         }
         let lower = err.to_string().to_lowercase();
+        if lower.contains("message is not modified") {
+            record_tg_panel_payload(chat_id, id, &html, &markup_json);
+            return;
+        }
         if !(lower.contains("message to edit not found") || lower.contains("message_id_invalid")) {
             tracing::debug!(error = %err, "Telegram panel edit skipped");
             return;
         }
+        clear_tg_panel_payload(chat_id);
         let _ = app.store.delete_kv(&tg_panel_key(chat_id));
     }
 
@@ -4080,6 +4143,7 @@ async fn push_chat_panel(
 
     match send_html_with_markup(http, base, chat_id, &html, markup).await {
         Ok(new_mid) => {
+            record_tg_panel_payload(chat_id, new_mid, &html, &markup_json);
             let _ = app
                 .store
                 .set_kv(&tg_panel_key(chat_id), &new_mid.to_string());
@@ -4397,7 +4461,8 @@ async fn post_media(
         .post(format!("{base}/{endpoint}"))
         .multipart(form)
         .send()
-        .await?;
+        .await
+        .map_err(|e| anyhow::Error::new(e.without_url()))?;
     let status = resp.status();
     let val: Value = resp.json().await.unwrap_or(Value::Null);
     if !status.is_success() || val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
@@ -4523,9 +4588,11 @@ async fn download_tg_file(
     let meta: Value = http
         .get(format!("{base}/getFile?file_id={file_id}"))
         .send()
-        .await?
+        .await
+        .map_err(|e| anyhow::Error::new(e.without_url()))?
         .json()
-        .await?;
+        .await
+        .map_err(|e| anyhow::Error::new(e.without_url()))?;
     let file_path = meta
         .pointer("/result/file_path")
         .and_then(|v| v.as_str())
@@ -4533,9 +4600,11 @@ async fn download_tg_file(
     let bytes = http
         .get(format!("https://api.telegram.org/file/bot{token}/{file_path}"))
         .send()
-        .await?
+        .await
+        .map_err(|e| anyhow::Error::new(e.without_url()))?
         .bytes()
-        .await?;
+        .await
+        .map_err(|e| anyhow::Error::new(e.without_url()))?;
     tokio::fs::create_dir_all(blobs_dir).await?;
     let ext = ext_hint
         .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
@@ -5360,5 +5429,34 @@ mod tests {
         assert_eq!(tg_last_msg_id(&store, chat_id), Some(102));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn panel_payload_cache_dedupes_unchanged_edits_and_respects_message_id() {
+        let chat_id = -987654321i64;
+        clear_tg_panel_payload(chat_id);
+        assert!(!tg_panel_payload_matches(chat_id, 10, "<b>a</b>", ""));
+
+        record_tg_panel_payload(chat_id, 10, "<b>a</b>", "{\"inline_keyboard\":[]}");
+        assert!(tg_panel_payload_matches(chat_id, 10, "<b>a</b>", "{\"inline_keyboard\":[]}"));
+        assert!(!tg_panel_payload_matches(chat_id, 11, "<b>a</b>", "{\"inline_keyboard\":[]}"));
+        assert!(!tg_panel_payload_matches(chat_id, 10, "<b>b</b>", "{\"inline_keyboard\":[]}"));
+        assert!(!tg_panel_payload_matches(chat_id, 10, "<b>a</b>", ""));
+
+        clear_tg_panel_payload(chat_id);
+        assert!(!tg_panel_payload_matches(chat_id, 10, "<b>a</b>", "{\"inline_keyboard\":[]}"));
+    }
+
+    #[test]
+    fn panel_cadences_stay_below_telegram_flood_threshold() {
+        let fast = Duration::from_millis(1800);
+        assert!(tg_panel_cadence(fast, true, false, true, false) >= Duration::from_secs(4));
+        assert!(tg_panel_cadence(fast, false, false, true, false) >= Duration::from_secs(15));
+        assert!(tg_panel_cadence(fast, true, true, true, false) >= Duration::from_secs(10));
+        assert!(tg_panel_cadence(fast, false, true, true, false) >= Duration::from_secs(20));
+        assert!(tg_panel_cadence(fast, true, false, true, true) >= Duration::from_secs(6));
+        assert!(tg_flush_min_gap(fast, false, false) >= Duration::from_secs(4));
+        assert!(tg_flush_min_gap(fast, false, true) >= Duration::from_millis(4500));
+        assert!(tg_flush_min_gap(fast, true, false) >= Duration::from_secs(8));
     }
 }

@@ -2,42 +2,39 @@
 
 use kaede_memory::PreflightOutput;
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 const WINDOW_CAP: usize = 10;
-const HINT_COOLDOWN_TOOLS: usize = 4;
+const HINT_COOLDOWN_TOOLS: usize = 8;
 
-/// How many times the exact same call (tool + arguments) may repeat before the
-/// loop detector cuts the task. A hint is not enough: the agent read the hint
-/// and kept calling the same `bash` grep 1400 times, because `bash` is exempt
-/// from the duplicate-call dedup and nothing else stopped it.
-///
-/// The bar is deliberately high: a legitimate retry (a page that was still
-/// loading, a click that needed a second try) must never be cut. Only a call
-/// that is byte-identical AND has produced no new output for several rounds is
-/// a loop.
-const LOOP_SAME_SIGNATURE: usize = 8;
+/// Hard ceiling for identical executed calls that keep returning the same output.
+const LOOP_SAME_SIGNATURE: usize = 16;
 
-/// Same ceiling for the coarser action bucket (e.g. `bash:grep`), so a loop
-/// that varies the arguments slightly is caught too. High on purpose: reading
-/// several files or probing several tabs in a row is normal work, not a loop.
-const LOOP_SAME_BUCKET: usize = 20;
+/// Hard ceiling for repeated calls in the same action bucket returning stale output.
+const LOOP_SAME_BUCKET: usize = 24;
 
-/// A bucket only counts as a loop when the calls also stop producing new
-/// output. Two identical `see` calls that return different pages are progress.
+/// Minimum consecutive stale outputs before cutting an executed loop.
 const LOOP_STALE_OUTPUTS: usize = 4;
 
+/// Hard ceiling for identical calls rejected by `seen_tool_calls` dedup without executing.
+const LOOP_SKIPPED_DUPLICATES: usize = 8;
+
+/// Failure streak counts at which a compact monitor hint is emitted (max 2 per streak).
+const FAILURE_HINT_MILESTONES: &[usize] = &[3, 7];
+
+/// Minimum repeats in the rolling window before emitting a single churn hint per bucket.
+const CHURN_HINT_THRESHOLD: usize = 6;
+
 /// A hard loop break: the agent repeated the same call (or the same action
-/// bucket) far past the point where a hint would help. The daemon stops the
-/// task and forces the agent to answer what it will do differently before it
-/// may call tools again.
+/// bucket) past its safety limit. The daemon interrupts the turn immediately
+/// without auto-continuing.
 #[derive(Debug, Clone)]
 pub struct LoopBreak {
     /// The repeated call signature or action bucket.
     pub signature: String,
     /// How many times it was seen before the break fired.
     pub repeats: usize,
-    /// `identical call` or `same action`.
+    /// `identical call`, `same action`, or `skipped duplicate call`.
     pub kind: &'static str,
 }
 
@@ -78,8 +75,15 @@ pub struct TurnProgressMonitor {
     /// Last output seen in a bucket, to tell a bucket loop (same answer over
     /// and over with slightly different arguments) from real work.
     last_bucket_output: HashMap<String, String>,
-    /// Set by `observe_tool` when a loop threshold is crossed; drained by the
-    /// daemon with `take_loop_break`.
+    /// Per-signature count of calls refused by duplicate-call dedup.
+    skipped_dup_counts: HashMap<String, usize>,
+    /// Highest failure-hint milestone emitted per bucket in the current failure streak.
+    failure_hints_sent: HashMap<String, usize>,
+    /// Buckets that already received a churn hint since the last checklist update.
+    churn_hints_sent: HashSet<String>,
+    /// Avoid repeating the checklist reminder until `update_steps` runs again.
+    checklist_hint_sent: bool,
+    /// Set by `observe_tool` or `observe_skipped_duplicate` when a loop limit is crossed.
     pending_loop: Option<LoopBreak>,
     /// How many times the loop detector has cut this turn.
     pub loop_breaks: usize,
@@ -99,16 +103,37 @@ impl TurnProgressMonitor {
         }
     }
 
+    /// Track an identical call blocked by duplicate-call dedup without polluting
+    /// real-output staleness hashes or `failures_summary`.
+    pub fn observe_skipped_duplicate(&mut self, tool_name: &str, raw_args: &str) {
+        self.total_calls += 1;
+        // A repeated mutating call is deduped by the caller, not cut here.
+        let parsed: Value = serde_json::from_str(raw_args).unwrap_or(Value::Null);
+        if !is_read_only_call(tool_name, &parsed) {
+            return;
+        }
+        let sig = format!("{tool_name}:{}", raw_args.trim());
+        let n = {
+            let e = self.skipped_dup_counts.entry(sig.clone()).or_insert(0);
+            *e += 1;
+            *e
+        };
+        if n >= LOOP_SKIPPED_DUPLICATES {
+            self.skipped_dup_counts.insert(sig.clone(), 0);
+            self.loop_breaks += 1;
+            self.pending_loop = Some(LoopBreak {
+                signature: sig,
+                repeats: n,
+                kind: "skipped duplicate call",
+            });
+        }
+    }
+
     /// Count this call towards the loop detector and return a break when the
-    /// same call or the same action bucket has been repeated too often. The
-    /// counters for that key are reset so the gate does not fire on every
-    /// subsequent call.
+    /// same call or the same action bucket has been repeated past its ceiling.
     ///
-    /// Two guards keep legitimate work from being cut:
-    ///   * a repeat only counts when the output is the same as last time; a
-    ///     call that keeps returning new data is progress, not a loop;
-    ///   * the thresholds are high (8 identical / 20 same-bucket), so a retry
-    ///     or a burst of reads never trips them.
+    /// A repeat only counts as a loop when output stops changing; calls that
+    /// keep returning new data are progress.
     fn note_for_loop(
         &mut self,
         tool_name: &str,
@@ -116,6 +141,11 @@ impl TurnProgressMonitor {
         bucket: &str,
         out_text: &str,
     ) -> Option<LoopBreak> {
+        // Vital (mutating) tools are never cut: only reads can loop harmlessly.
+        let parsed: Value = serde_json::from_str(raw_args).unwrap_or(Value::Null);
+        if !is_read_only_call(tool_name, &parsed) {
+            return None;
+        }
         let sig = format!("{tool_name}:{}", raw_args.trim());
         let out_hash = short_hash(out_text);
         let stale = {
@@ -205,8 +235,7 @@ impl TurnProgressMonitor {
         self.pending_loop.take()
     }
 
-    /// Forget the repeat counters once the agent justified its next step, so
-    /// the same call is allowed again from a clean slate.
+    /// Forget the repeat counters explicitly.
     pub fn reset_loop_counters(&mut self) {
         self.sig_counts.clear();
         self.bucket_counts.clear();
@@ -214,6 +243,7 @@ impl TurnProgressMonitor {
         self.stale_counts.clear();
         self.bucket_stale.clear();
         self.last_bucket_output.clear();
+        self.skipped_dup_counts.clear();
         self.pending_loop = None;
     }
 
@@ -293,6 +323,8 @@ impl TurnProgressMonitor {
             "update_steps" => {
                 if out_ok {
                     self.steps_without_checklist_progress = 0;
+                    self.checklist_hint_sent = false;
+                    self.churn_hints_sent.clear();
                 }
             }
             "credential" => {
@@ -363,6 +395,7 @@ impl TurnProgressMonitor {
         } else if !matches!(tool_name, "read_file" | "list_dir" | "find_files" | "grep_search" | "file_outline") {
             // Only reset the failure streak when an active/mutating step or fetch succeeds.
             self.consecutive_failures = 0;
+            self.failure_hints_sent.clear();
         }
 
         if self.window.len() >= WINDOW_CAP {
@@ -382,43 +415,96 @@ impl TurnProgressMonitor {
             .count();
         let any_recent_external_error = self.window.iter().rev().take(4).any(|a| a.external_error);
 
+        let streak = self.consecutive_failures.max(same_bucket_failures);
+        let failure_trigger = (self.consecutive_failures >= 3
+            || (same_bucket_failures >= 2 && any_recent_external_error))
+            && !self.recent_web_research;
+        if failure_trigger {
+            let last_sent = self.failure_hints_sent.get(&bucket).copied().unwrap_or(0);
+            let next_milestone = if same_bucket_failures >= 2 && any_recent_external_error && last_sent == 0 {
+                Some(streak)
+            } else {
+                FAILURE_HINT_MILESTONES
+                    .iter()
+                    .copied()
+                    .find(|&m| streak >= m && m > last_sent)
+            };
+            if let Some(milestone) = next_milestone
+                && (self.tools_since_hint >= HINT_COOLDOWN_TOOLS || last_sent == 0)
+            {
+                self.tools_since_hint = 0;
+                self.failure_hints_sent.insert(bucket.clone(), milestone);
+                return Some(format!(
+                    "[System Progress Monitor] '{bucket}' failing (streak={streak}). Pivot approach; check `memory_recall` or `web_search` instead of repeating local retries."
+                ));
+            }
+        }
+
         let cooldown_ready = self.tools_since_hint >= HINT_COOLDOWN_TOOLS;
         if !cooldown_ready {
             return None;
         }
 
-        if (self.consecutive_failures >= 3 || (same_bucket_failures >= 2 && any_recent_external_error))
-            && !self.recent_web_research
+        if same_bucket_total >= CHURN_HINT_THRESHOLD
+            && !self.failure_hints_sent.contains_key(&bucket)
+            && self.churn_hints_sent.insert(bucket.clone())
         {
             self.tools_since_hint = 0;
             return Some(format!(
-                "[System Progress Monitor] Repeated failures detected on '{bucket}' (streak={}). \
-                 Do not repeat similar local variations. Use `web_search` and `web_fetch` to look up official documentation, \
-                 current API/CLI behavior, or the exact error message, and check `memory_recall` for past fixes before retrying.",
-                self.consecutive_failures.max(same_bucket_failures)
+                "[System Progress Monitor] High churn on '{bucket}' ({same_bucket_total}/{} calls). Inspect root cause or switch strategy before continuing.",
+                WINDOW_CAP
             ));
         }
 
-        if same_bucket_total >= 4 || self.consecutive_failures >= 3 {
+        if self.steps_without_checklist_progress >= 24 && !self.checklist_hint_sent {
             self.tools_since_hint = 0;
-            self.recent_web_research = false;
-            return Some(format!(
-                "[System Progress Monitor] Minimal forward progress around '{bucket}' (repeated={same_bucket_total}, failures={}). \
-                 Pause and pivot: inspect root cause with `get_code_snippet`/`read_file`, consult `workflow(action=\"find\")` or `memory_recall`, \
-                 or search docs online with `web_search` instead of repeating similar steps.",
-                self.consecutive_failures
-            ));
-        }
-
-        if self.steps_without_checklist_progress >= 18 {
-            self.tools_since_hint = 0;
+            self.checklist_hint_sent = true;
             return Some(
-                "[System Progress Monitor] Extensive tool work since last checklist update; call `update_steps` if tracking a multi-step plan."
+                "[System Progress Monitor] Long tool run since last `update_steps`; update checklist if tracking a multi-step plan."
                     .to_string(),
             );
         }
 
         None
+    }
+}
+
+/// Whether a call only reads information instead of changing the world.
+///
+/// The loop detector exists to stop a read that keeps returning the same
+/// answer. Cutting a mutating call is wrong: a build, an install, a file edit
+/// or a device action can legitimately repeat with identical arguments while
+/// the agent converges, and interrupting it throws away real work. Only reads
+/// are counted, so vital tools are never blocked by this guard.
+fn is_read_only_call(tool_name: &str, args: &Value) -> bool {
+    match tool_name {
+        "read_file" | "list_dir" | "find_files" | "grep_search" | "file_outline"
+        | "web_fetch" | "web_search" | "memory_recall" | "sys_probe" | "port_scan"
+        | "proc_inspect" | "json_query" | "ui_screen" | "see" => true,
+        "workflow" => matches!(
+            args.get("action").and_then(|v| v.as_str()).unwrap_or(""),
+            "find" | "get" | "list"
+        ),
+        "credential" => matches!(
+            args.get("action").and_then(|v| v.as_str()).unwrap_or(""),
+            "find" | "tree" | "get"
+        ),
+        "tool_call_mcp" => {
+            // Only the inspection verbs of an MCP server are reads. `act` with
+            // tap/type/shell changes the device and must never be cut.
+            let tool = args.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+            let action = args
+                .get("arguments")
+                .and_then(|a| a.get("action"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            matches!(tool, "see" | "web")
+                || matches!(
+                    action,
+                    "see" | "diag" | "info" | "devices" | "logs" | "crash" | "otp" | "pages" | "text"
+                )
+        }
+        _ => false,
     }
 }
 
@@ -433,21 +519,14 @@ fn short_hash(text: &str) -> String {
     format!("{h:016x}")
 }
 
-/// The message the daemon injects when the loop detector cuts a task. It must
-/// name the repeated call, demand an explicit answer, and push the agent to
-/// look at what else it has (native tools, another approach) instead of
-/// repeating the same call.
+/// Message emitted when the loop detector hard-stops the turn. No auto-continue
+/// or plan-resume loop is offered; the user decides the next step.
 pub fn build_loop_break_message(lb: &LoopBreak) -> String {
+    let preview: String = lb.signature.chars().take(240).collect();
     format!(
-        "[System Loop Detector] Task cut: the {kind} '{sig}' was repeated {repeats} times with no progress. \
-         Tools are blocked until you answer: what will you do differently next, and why will it work? \
-         Before answering, review what you have available: is there a native tool that does this directly \
-         (see/act/web, read_file, grep_search, get_code_snippet, memory_recall, workflow, credential, \
-         sys_probe, port_scan, proc_inspect, ui_screen/ui_mouse/ui_key, tool_search) or a different approach \
-         (another selector, another tab, another endpoint, asking the user) that solves it without repeating \
-         this call? Reply with that plan (no tool calls) and the task will resume.",
+        "Turno interrumpido automáticamente por bucle ({kind}): '{preview}' se repitió {repeats} veces sin progreso. \
+         No se reanudará automáticamente; revisa el error o indica cómo continuar.",
         kind = lb.kind,
-        sig = lb.signature,
         repeats = lb.repeats
     )
 }
@@ -551,7 +630,16 @@ fn normalize_action_bucket(tool_name: &str, args: &Value) -> String {
         "tool_call_mcp" => {
             let srv = args.get("server").and_then(|v| v.as_str()).unwrap_or("mcp");
             let tool = args.get("tool").and_then(|v| v.as_str()).unwrap_or("call");
-            format!("{srv}/{tool}")
+            if let Some(sub) = args
+                .get("arguments")
+                .and_then(|a| a.get("action"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                format!("{srv}/{tool}:{sub}")
+            } else {
+                format!("{srv}/{tool}")
+            }
         }
         _ => tool_name.to_string(),
     }
@@ -711,7 +799,7 @@ mod tests {
             )
             .expect("second identical failing call with external compiler error must trigger research escalation");
         assert!(hint.contains("web_search"), "{hint}");
-        assert!(hint.contains("web_fetch"), "{hint}");
+        assert!(hint.contains("memory_recall"), "{hint}");
 
         // Cooldown suppresses immediate repeat on the very next call.
         assert!(
@@ -728,7 +816,7 @@ mod tests {
     #[test]
     fn monitor_detects_same_target_churn_without_failures() {
         let mut mon = TurnProgressMonitor::new(None);
-        for i in 0..3 {
+        for i in 0..CHURN_HINT_THRESHOLD - 1 {
             assert!(
                 mon.observe_tool(
                     "edit_file",
@@ -740,37 +828,90 @@ mod tests {
             );
         }
         let hint = mon
-            .observe_tool("edit_file", r#"{"path":"src/main.rs"}"#, true, "applied 3")
-            .expect("4th similar edit on same target must warn");
-        assert!(hint.contains("Minimal forward progress"), "{hint}");
+            .observe_tool("edit_file", r#"{"path":"src/main.rs"}"#, true, "applied final")
+            .expect("churn threshold on same target must warn once");
+        assert!(hint.contains("High churn"), "{hint}");
+        // Does not keep repeating for the same bucket without checklist progress.
+        assert!(
+            mon.observe_tool("edit_file", r#"{"path":"src/main.rs"}"#, true, "applied extra")
+                .is_none()
+        );
     }
 
     #[test]
-    fn loop_detector_cuts_identical_call_and_requires_plan() {
+    fn monitor_caps_failure_hints_and_separates_mcp_actions() {
         let mut mon = TurnProgressMonitor::new(None);
-        let args = r#"{"command":"grep -n foo bar.rs"}"#;
-        for _ in 0..LOOP_SAME_SIGNATURE - 1 {
-            // The soft hint may fire earlier; only the hard break matters here.
-            mon.observe_tool("bash", args, true, "exit_code: 0\nfoo");
+        let mut hints = 0usize;
+        for i in 0..20 {
+            if mon
+                .observe_tool(
+                    "tool_call_mcp",
+                    r#"{"server":"kaede-android","tool":"act","arguments":{"action":"shell","text":"x"}}"#,
+                    false,
+                    &format!("err {i}"),
+                )
+                .is_some()
+            {
+                hints += 1;
+            }
+        }
+        assert_eq!(hints, 2, "failure streak must emit at most 2 compact hints");
+        assert_ne!(
+            normalize_action_bucket(
+                "tool_call_mcp",
+                &serde_json::json!({"server":"kaede-android","tool":"act","arguments":{"action":"diag"}})
+            ),
+            normalize_action_bucket(
+                "tool_call_mcp",
+                &serde_json::json!({"server":"kaede-android","tool":"act","arguments":{"action":"shell"}})
+            )
+        );
+    }
+
+    #[test]
+    fn loop_detector_cuts_skipped_duplicates_fast() {
+        let mut mon = TurnProgressMonitor::new(None);
+        let args = r#"{"server":"kaede-android","tool":"see","arguments":{}}"#;
+        for _ in 0..LOOP_SKIPPED_DUPLICATES - 1 {
+            mon.observe_skipped_duplicate("tool_call_mcp", args);
             assert!(mon.take_loop_break().is_none());
         }
-        mon.observe_tool("bash", args, true, "exit_code: 0\nfoo");
+        mon.observe_skipped_duplicate("tool_call_mcp", args);
         let lb = mon
             .take_loop_break()
-            .expect("8th identical call with the same output must cut the task");
+            .expect("8th skipped duplicate must hard-stop the turn");
+        assert_eq!(lb.kind, "skipped duplicate call");
+        assert_eq!(lb.repeats, LOOP_SKIPPED_DUPLICATES);
+        let msg = build_loop_break_message(&lb);
+        assert!(msg.contains("interrumpido automáticamente"), "{msg}");
+        assert!(!msg.contains("Reply with that plan"), "{msg}");
+    }
+
+    #[test]
+    fn loop_detector_cuts_identical_call_at_16() {
+        let mut mon = TurnProgressMonitor::new(None);
+        let args = r#"{"path":"bar.rs"}"#;
+        for _ in 0..LOOP_SAME_SIGNATURE - 1 {
+            mon.observe_tool("read_file", args, true, "exit_code: 0\nfoo");
+            assert!(
+                mon.take_loop_break().is_none(),
+                "no cut before the signature ceiling"
+            );
+        }
+        mon.observe_tool("read_file", args, true, "exit_code: 0\nfoo");
+        let lb = mon
+            .take_loop_break()
+            .expect("16th identical call with stale output must cut the task");
         assert_eq!(lb.kind, "identical call");
         assert_eq!(lb.repeats, LOOP_SAME_SIGNATURE);
         let msg = build_loop_break_message(&lb);
-        assert!(msg.contains("Task cut"), "{msg}");
-        assert!(msg.contains("what will you do differently"), "{msg}");
-        // The cut must push the agent to review its native tools and approach.
-        assert!(msg.contains("native tool"), "{msg}");
-        assert!(msg.contains("different approach"), "{msg}");
+        assert!(msg.contains("interrumpido automáticamente"), "{msg}");
+        assert!(msg.contains("No se reanudará automáticamente"), "{msg}");
+        assert!(!msg.contains("systemctl --user restart"), "{msg}");
 
-        // After the agent answers, counters reset and the same call is allowed again.
         mon.reset_loop_counters();
         assert!(mon.take_loop_break().is_none());
-        mon.observe_tool("bash", args, true, "exit_code: 0\nfoo");
+        mon.observe_tool("read_file", args, true, "exit_code: 0\nfoo");
         assert!(mon.take_loop_break().is_none());
     }
 
@@ -792,21 +933,49 @@ mod tests {
     fn loop_detector_cuts_bucket_churn_with_varying_args() {
         let mut mon = TurnProgressMonitor::new(None);
         let mut fired = None;
-        for i in 0..LOOP_SAME_BUCKET {
+        for i in 0..LOOP_SAME_BUCKET + LOOP_STALE_OUTPUTS {
             // Same `bash:cargo build` bucket, different arguments each time,
             // and the same (stale) output every round.
-            let args = format!(r#"{{"command":"cargo build --release -j{i}"}}"#);
-            mon.observe_tool("bash", &args, true, "exit_code: 0\nok");
+            // Same host bucket, different URL each round, same stale answer.
+            let args = format!(r#"{{"url":"https://example.com/page{i}"}}"#);
+            mon.observe_tool("web_fetch", &args, true, "exit_code: 0\nok");
             if let Some(lb) = mon.take_loop_break() {
                 fired = Some(lb);
                 break;
             }
         }
-        let lb = fired.expect("20 calls in the same bash:cargo build bucket must cut the task");
+        let lb = fired.expect("calls in the same web_fetch host bucket must cut the task");
         assert_eq!(lb.kind, "same action");
-        assert_eq!(lb.repeats, LOOP_SAME_BUCKET);
+        assert!(
+            lb.repeats >= LOOP_SAME_BUCKET,
+            "the bucket guard must fire at or after its ceiling, got {}",
+            lb.repeats
+        );
     }
 
+
+    #[test]
+    fn loop_detector_never_cuts_vital_tools() {
+        let mut mon = TurnProgressMonitor::new(None);
+        // A build, an install and a device action repeated with identical
+        // arguments and identical output are real work, not a loop.
+        let vital = [
+            ("bash", r#"{"command":"cargo build --release"}"#),
+            ("edit_file", r#"{"path":"src/main.rs"}"#),
+            ("write_file", r#"{"path":"src/main.rs"}"#),
+            ("tool_call_mcp", r#"{"server":"kaede-android","tool":"act","arguments":{"action":"shell","text":"pm install"}}"#),
+            ("tool_call_mcp", r#"{"server":"kaede-android","tool":"act","arguments":{"action":"install","text":"/tmp/a.apk"}}"#),
+        ];
+        for (tool, args) in vital {
+            for _ in 0..60 {
+                mon.observe_tool(tool, args, true, "exit_code: 0\nsame output");
+                assert!(
+                    mon.take_loop_break().is_none(),
+                    "{tool} must never be cut by the loop detector"
+                );
+            }
+        }
+    }
 
     #[test]
     fn turn_memory_gate_handles_workflow_match_and_empty_actionable_prompt() {

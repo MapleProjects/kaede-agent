@@ -71,6 +71,21 @@ Tool hierarchy: native file/codebase/process tools FIRST, MCP tools for domain i
 - To add a capability mid-session, use `mcp_manage` action=add (hotplug, no restart) and then use the new tools on the next turn. Use action=persist to keep it across restarts.
 - Never claim a tool, server, or capability is unavailable without first checking `tool_search` and `mcp_manage` action=list.";
 
+/// Always-appended doctrine for tool self-repair.
+///
+/// A loop caused by a missing or broken capability is a tool bug, not a plan
+/// bug: the agent must fix the native tool (or add the missing one), reinstall
+/// and restart the daemon hot before continuing the task.
+pub const TOOL_SELF_REPAIR_DOCTRINE: &str = "\
+## Tool self-repair doctrine (always active)
+
+If you find yourself repeating the same command because a tool is missing, limited or failing, that is a tool bug, not a plan bug. Do NOT work around it by repeating the command or by hand-rolling the same thing in `bash`.
+- Improve the native tool that is failing or too limited (edit its implementation in the agent repo), or create the missing native tool.
+- If the repeated call was legitimate (you genuinely need that same call several times), do not keep repeating it by hand: build a native tool that performs the whole job in ONE call, so the task takes fewer calls and fewer tokens.
+- Then reinstall and restart the daemon hot BEFORE continuing the task: `cargo build --release -p kaede-cli`, install the binary to `~/.local/bin/kaede`, and `systemctl --user restart kaede-agentd`.
+- Only after the daemon runs the new binary do you resume the original task.
+- If the capability genuinely cannot be added, say so explicitly and ask the user; never loop on the same call.";
+
 /// Always-appended doctrine for parallel tool batches.
 ///
 /// The daemon executes a whole assistant tool batch concurrently when every call
@@ -231,6 +246,8 @@ pub struct ProviderConfig {
     pub timeout_secs: u64,
     pub supports_vision: bool,
     pub supports_reasoning: bool,
+    /// Optional provider reasoning effort (`minimal`, `low`, `medium`, `high`, `xhigh`). Empty = provider default.
+    pub reasoning_effort: String,
     pub fallbacks: Vec<ProviderFallback>,
 }
 
@@ -248,6 +265,7 @@ impl Default for ProviderConfig {
             timeout_secs: 180,
             supports_vision: true,
             supports_reasoning: true,
+            reasoning_effort: String::new(),
             fallbacks: Vec::new(),
         }
     }
@@ -651,6 +669,12 @@ impl AgentConfig {
     }
 
     /// Resolve effective system prompt text (either inline or loaded from `soul_path`).
+    ///
+    /// The prompt stays SHORT on purpose: the behavioural doctrines (checklist,
+    /// MCP/native tools, desktop control, tool self-repair, parallel batches)
+    /// are enforced by the core (guards, completion audit, loop detector) and
+    /// injected dynamically when they apply, instead of being carried in every
+    /// request. Only the base identity prompt is sent here.
     pub fn effective_system_prompt(&self) -> String {
         let base = if let Some(ref soul) = self.prompt.soul_path
             && let Ok(text) = fs::read_to_string(soul)
@@ -664,7 +688,17 @@ impl AgentConfig {
         } else {
             self.prompt.system_prompt.trim().to_string()
         };
-        format!("{base}\n\n{STEPS_DOCTRINE}\n\n{MCP_DOCTRINE}\n\n{UI_DOCTRINE}\n\n{PARALLEL_DOCTRINE}")
+        base
+    }
+
+    /// Full doctrine bundle, for callers that explicitly want the long form
+    /// (tests, docs, a manual prompt dump). NOT used by the daemon's per-turn
+    /// request: the core injects each doctrine only when it applies.
+    pub fn full_system_prompt(&self) -> String {
+        format!(
+            "{}\n\n{STEPS_DOCTRINE}\n\n{MCP_DOCTRINE}\n\n{UI_DOCTRINE}\n\n{TOOL_SELF_REPAIR_DOCTRINE}\n\n{PARALLEL_DOCTRINE}",
+            self.effective_system_prompt()
+        )
     }
 
     /// Resolve secret value checking inline config -> process env -> `.env` file.

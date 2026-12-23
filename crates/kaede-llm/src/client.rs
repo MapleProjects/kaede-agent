@@ -146,9 +146,19 @@ impl LlmClient {
         let attempts_per_ep = if has_fallbacks { 2u32 } else { u32::MAX };
         let mut global_attempt = 0u32;
 
-        // Reintento infinito ante caídas de red, DNS o errores transitorios del proveedor:
-        // solo se detiene cuando hay respuesta, se cancela (`CancelSignal` / `/abort`),
-        // o todos los proveedores devuelven un error permanente (400/401/403/413...).
+        // Un reintento infinito cuelga el turno para siempre cuando el fallo es
+        // determinista y no de red: el mismo contexto vuelve a producir el mismo
+        // corte y el turno se queda "vivo" sin emitir nada. El presupuesto es por
+        // llamada, no por proveedor, y se reinicia en cada turno nuevo.
+        let started = std::time::Instant::now();
+        let mut identical_failures = 0u32;
+        let mut last_signature = String::new();
+        let mut signature = String::new();
+
+        // Reintento acotado ante caídas de red, DNS o errores transitorios del proveedor:
+        // se detiene cuando hay respuesta, se cancela (`CancelSignal` / `/abort`),
+        // cuando se agota el presupuesto, o cuando todos los proveedores devuelven
+        // un error permanente (400/401/403/413...).
         loop {
             let mut any_transient = false;
             for (ep_idx, ep) in self.endpoints.iter().enumerate() {
@@ -183,6 +193,7 @@ impl LlmClient {
                             );
                             let retry_after = parse_retry_after_secs(&err);
                             let reason: String = err.to_string().chars().take(90).collect();
+                            signature = reason.clone();
                             last_err = Some(err);
                             if !transient {
                                 break;
@@ -226,6 +237,29 @@ impl LlmClient {
             if !any_transient {
                 break;
             }
+            // Un fallo que se repite idéntico no es transitorio: reintentarlo solo
+            // alarga el cuelgue. Tres veces el mismo corte con el mismo contexto
+            // significa que el proveedor no va a responder a este turno.
+            if last_signature == signature {
+                identical_failures = identical_failures.saturating_add(1);
+            } else {
+                last_signature = signature.clone();
+                identical_failures = 1;
+            }
+            if identical_failures >= MAX_IDENTICAL_FAILURES {
+                tracing::warn!(
+                    failures = identical_failures,
+                    "LLM provider keeps failing identically; giving up on this turn"
+                );
+                break;
+            }
+            if started.elapsed() >= LLM_RETRY_BUDGET {
+                tracing::warn!(
+                    elapsed_secs = started.elapsed().as_secs(),
+                    "LLM retry budget exhausted; giving up on this turn"
+                );
+                break;
+            }
         }
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("all LLM providers failed")))
     }
@@ -244,6 +278,7 @@ impl LlmClient {
             tools: Vec::new(),
             temperature,
             max_tokens,
+            reasoning_effort: None,
         };
         self.stream_chat(&req, None).await
     }
@@ -257,7 +292,14 @@ impl LlmClient {
         cancel: Option<&CancelSignal>,
     ) -> anyhow::Result<StreamOutcome> {
         let url = format!("{}/chat/completions", ep.base_url);
-        let payload = build_payload(model, &req.messages, &req.tools, req.temperature, req.max_tokens);
+        let payload = build_payload_with_reasoning(
+            model,
+            &req.messages,
+            &req.tools,
+            req.temperature,
+            req.max_tokens,
+            req.reasoning_effort.as_deref(),
+        );
 
         let mut builder = self
             .client
@@ -298,7 +340,7 @@ impl LlmClient {
         let mut result = CompletionResult::default();
         let mut tool_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
 
-        loop {
+        'sse: loop {
             let next_chunk = if let Some(sig) = cancel {
                 tokio::select! {
                     biased;
@@ -328,10 +370,13 @@ impl LlmClient {
                 };
                 let data = data.trim();
                 if data == "[DONE]" {
-                    break;
+                    break 'sse;
                 }
                 if let Ok(val) = serde_json::from_str::<Value>(data) {
                     apply_sse_frame(&val, &mut result, &mut tool_acc, observer);
+                    if result.finish_reason == "degenerate_reasoning" {
+                        break 'sse;
+                    }
                 }
             }
         }
@@ -357,6 +402,12 @@ impl LlmClient {
         Ok(StreamOutcome::Completed(result))
     }
 }
+
+/// How long one completion may keep retrying before the turn is abandoned.
+const LLM_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// How many times the same error may repeat before it is treated as permanent.
+const MAX_IDENTICAL_FAILURES: u32 = 3;
 
 fn parse_retry_after_secs(err: &anyhow::Error) -> Option<u64> {
     let s = err.to_string();
@@ -411,12 +462,34 @@ fn is_transient_llm_error(err: &anyhow::Error) -> bool {
         || s.contains("stream chunk error")
 }
 
+pub fn normalized_reasoning_effort(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "minimal" => Some("minimal"),
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" => Some("xhigh"),
+        _ => None,
+    }
+}
+
 pub fn build_payload(
     model: &str,
     messages: &[ChatMessage],
     tools: &[ToolDefinition],
     temperature: f32,
     max_tokens: u32,
+) -> Value {
+    build_payload_with_reasoning(model, messages, tools, temperature, max_tokens, None)
+}
+
+pub fn build_payload_with_reasoning(
+    model: &str,
+    messages: &[ChatMessage],
+    tools: &[ToolDefinition],
+    temperature: f32,
+    max_tokens: u32,
+    reasoning_effort: Option<&str>,
 ) -> Value {
     let mut body = json!({
         "model": model,
@@ -426,6 +499,9 @@ pub fn build_payload(
         "stream": true,
         "stream_options": { "include_usage": true }
     });
+    if let Some(effort) = reasoning_effort.and_then(normalized_reasoning_effort) {
+        body["reasoning"] = json!({ "effort": effort });
+    }
     if !tools.is_empty() {
         body["tools"] = json!(tools);
         body["tool_choice"] = json!("auto");
@@ -626,6 +702,12 @@ mod tests {
         // Sin tools no se declara nada de tool calling.
         let bare = build_payload("m", &[], &[], 0.2, 1000);
         assert!(bare.get("parallel_tool_calls").is_none());
+        assert!(bare.get("reasoning").is_none());
+
+        let hi = build_payload_with_reasoning("m", &[], &[], 0.2, 1000, Some("HIGH"));
+        assert_eq!(hi["reasoning"], json!({"effort": "high"}));
+        let invalid = build_payload_with_reasoning("m", &[], &[], 0.2, 1000, Some("turbo"));
+        assert!(invalid.get("reasoning").is_none());
     }
 
     #[test]
@@ -745,6 +827,7 @@ mod tests {
             tools: Vec::new(),
             temperature: 0.0,
             max_tokens: 128,
+            reasoning_effort: None,
         };
 
         let cancel = CancelSignal::new();

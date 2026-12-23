@@ -1,4 +1,4 @@
-use crate::agent_guard::{LoopBreak, TurnProgressMonitor, build_loop_break_message, build_turn_memory_gate};
+use crate::agent_guard::{TurnProgressMonitor, build_loop_break_message, build_turn_memory_gate};
 use crate::channels::{
     clip_inline_preview, discord, extract_tool_command_preview, short_tool_name, telegram,
     whatsapp,
@@ -19,8 +19,9 @@ use kaede_core::steps::{NormalizedSteps, StepCommand, TreeRenderOpts};
 use kaede_core::store::{ScheduledJob, StateStore};
 use kaede_llm::{
     ApiToolCall, ApiToolFunction, CancelSignal, ChatMessage, CompletionRequest, CompletionResult,
-    ContentPart, LlmClient, MessageContent, StreamObserver, StreamOutcome, build_payload,
-    encode_image_attachment, types::ImageUrlRef,
+    ContentPart, LlmClient, MessageContent, StreamObserver, StreamOutcome,
+    build_payload_with_reasoning, encode_image_attachment, normalized_reasoning_effort,
+    types::ImageUrlRef,
 };
 use kaede_memory::{KaedeMemory, WorkflowSaveRequest, WriteRequest};
 use kaede_tools::{
@@ -1869,11 +1870,6 @@ impl DaemonApp {
         let mut empty_retries = 0usize;
         let mut completion_audit_nudges = 0usize;
         let mut last_interim_step_text = String::new();
-        // Loop detector gate: when set, the task is cut and the agent must
-        // answer what it will do differently before any tool runs again.
-        let mut loop_gate: Option<LoopBreak> = None;
-        let mut loop_block_retries = 0usize;
-        const MAX_LOOP_BLOCK_RETRIES: usize = 3;
 
         loop {
             if self.cfg.daemon.max_turns > 0 && step >= self.cfg.daemon.max_turns {
@@ -1887,6 +1883,14 @@ impl DaemonApp {
             if abort.load(Ordering::SeqCst) {
                 final_text = "[Aborted by user]".to_string();
                 break;
+            }
+
+            let ctx_limit = (self.cfg.prompt.context_window_tokens as f32
+                * self.cfg.prompt.compact_threshold_ratio) as u64;
+            if ctx_limit > 0 && turn_usage.active_context_tokens() > ctx_limit {
+                ctrl.compacting.store(true, Ordering::SeqCst);
+                let _ = self.compact_session(session_id).await;
+                ctrl.compacting.store(false, Ordering::SeqCst);
             }
 
             let pre_items = ctrl.drain_steer();
@@ -1987,14 +1991,35 @@ impl DaemonApp {
                 ctrl.compacting.store(false, Ordering::SeqCst);
 
                 let fresh_hist = self.store.get_messages(session_id, None)?;
-                let api_messages =
+                let mut api_messages =
                     self.build_api_messages_with_image_limit(&system_prompt, &fresh_hist, 0);
+                let effort = self.configured_reasoning_effort();
+                let (before, after, clips) = fit_messages_to_payload_budget(
+                    &mut api_messages,
+                    &model_name,
+                    &tools,
+                    self.cfg.provider.temperature,
+                    self.cfg.provider.max_tokens,
+                    effort.as_deref(),
+                    RETRY_HTTP_PAYLOAD_BYTES,
+                );
+                if clips > 0 {
+                    tracing::warn!(
+                        session_id,
+                        before_bytes = before,
+                        after_bytes = after,
+                        budget_bytes = RETRY_HTTP_PAYLOAD_BYTES,
+                        clips,
+                        "truncated oversized message text on 413 retry"
+                    );
+                }
                 req = CompletionRequest {
                     model: model_name.clone(),
                     messages: api_messages,
                     tools: tools.clone(),
                     temperature: self.cfg.provider.temperature,
                     max_tokens: self.cfg.provider.max_tokens,
+                    reasoning_effort: effort,
                 };
                 outcome = self
                     .llm
@@ -2049,76 +2074,6 @@ impl DaemonApp {
                 self.emit(ServerEvent::SessionUpdated { session: updated });
             }
 
-            // Loop gate: a repeated call cut the task. Tools stay blocked until
-            // the agent answers with a plan (text only); that answer unblocks it.
-            if let Some(lb) = loop_gate.clone() {
-                let answered = completion.tool_calls.is_empty()
-                    && !completion.content.trim().is_empty();
-                if answered {
-                    loop_gate = None;
-                    loop_block_retries = 0;
-                    monitor.reset_loop_counters();
-                    self.store.append_message(
-                        session_id,
-                        "assistant",
-                        &completion.content,
-                        &completion.reasoning,
-                        &[],
-                        None,
-                        None,
-                        &[],
-                        None,
-                        active_channel,
-                    )?;
-                    let _ = self.store.append_message(
-                        session_id,
-                        "system",
-                        "[System Loop Detector] Plan accepted; tools unblocked. Continue the task with a different approach.",
-                        "",
-                        &[],
-                        None,
-                        None,
-                        &[],
-                        None,
-                        ChannelKind::System,
-                    );
-                    self.emit(ServerEvent::Notice {
-                        session_id: session_id.to_string(),
-                        level: "info".into(),
-                        message: "Bucle cortado: plan aceptado, herramientas desbloqueadas.".into(),
-                    });
-                    continue;
-                }
-                // Still trying to call tools: discard the attempt (no dangling
-                // tool_calls in history) and insist on the answer.
-                loop_block_retries += 1;
-                if loop_block_retries > MAX_LOOP_BLOCK_RETRIES {
-                    final_text = format!(
-                        "Bucle detectado en '{}' ({} repeticiones). El agente no propuso un plan alternativo tras {} intentos; turno detenido.",
-                        lb.signature, lb.repeats, MAX_LOOP_BLOCK_RETRIES
-                    );
-                    break;
-                }
-                let _ = self.store.append_message(
-                    session_id,
-                    "system",
-                    &format!(
-                        "[System Loop Detector] Tools are still blocked: the {kind} '{sig}' was repeated {repeats} times. \
-                         Do not call any tool. Answer in text what you will do differently next and why it will work.",
-                        kind = lb.kind,
-                        sig = lb.signature,
-                        repeats = lb.repeats
-                    ),
-                    "",
-                    &[],
-                    None,
-                    None,
-                    &[],
-                    None,
-                    ChannelKind::System,
-                );
-                continue;
-            }
             self.store.append_message(
                 session_id,
                 "assistant",
@@ -2419,6 +2374,28 @@ impl DaemonApp {
                             );
                             continue;
                         }
+                    } else if !matches!(channel, ChannelKind::System | ChannelKind::Subagent) {
+                        let current_steps = self
+                            .store
+                            .get_session(session_id)
+                            .ok()
+                            .flatten()
+                            .map(|s| s.steps)
+                            .unwrap_or_default();
+                        let pending_nodes = kaede_core::steps::collect_pending_nodes(&current_steps);
+                        if !pending_nodes.is_empty() {
+                            let preview: Vec<String> = pending_nodes
+                                .iter()
+                                .take(8)
+                                .map(|n| format!("[{}] {}", n.id, n.title))
+                                .collect();
+                            final_text = format!(
+                                "{} (turno cerrado con {} tarea(s) pendiente(s): {})",
+                                final_text.trim(),
+                                pending_nodes.len(),
+                                preview.join(" | ")
+                            );
+                        }
                     }
                 }
 
@@ -2666,6 +2643,7 @@ impl DaemonApp {
                 } else {
                     None
                 };
+                let mut skipped_dup = false;
                 let mut out = if let Some(msg) = sequential_block {
                     kaede_tools::ToolOutput {
                         text: msg,
@@ -2687,6 +2665,7 @@ impl DaemonApp {
                 } else if let Some(pre) = precomputed[idx].take() {
                     pre
                 } else if !skip_dedup && !seen_tool_calls.insert(sig) {
+                    skipped_dup = true;
                     kaede_tools::ToolOutput {
                         text: format!(
                             "Skipped duplicate identical call to '{}'. Use prior tool output or vary parameters.",
@@ -2717,7 +2696,6 @@ impl DaemonApp {
                     if is_work_tool {
                         if active_leaf_id.is_some() {
                             work_tools_on_active_leaf += 1;
-                            progress_epoch += 1;
                         } else {
                             work_tools_before_plan += 1;
                         }
@@ -2794,7 +2772,9 @@ impl DaemonApp {
                         _ => {}
                     }
                 }
-                if is_human_turn
+                if skipped_dup {
+                    monitor.observe_skipped_duplicate(&tc.name, &tc.arguments);
+                } else if is_human_turn
                     && let Some(hint) = monitor.observe_tool(&tc.name, &tc.arguments, out.ok, &out.text)
                 {
                     batch_hints.push(hint);
@@ -2907,13 +2887,12 @@ impl DaemonApp {
                 );
             }
 
-            // Loop detector: a repeated call cuts the task and blocks tools
-            // until the agent answers what it will do differently.
+            // Hard loop break: interrupt the turn immediately without auto-continuing.
             if let Some(lb) = monitor.take_loop_break() {
                 let msg = build_loop_break_message(&lb);
                 let _ = self.store.append_message(
                     session_id,
-                    "system",
+                    "assistant",
                     &msg,
                     "",
                     &[],
@@ -2921,18 +2900,18 @@ impl DaemonApp {
                     None,
                     &[],
                     None,
-                    ChannelKind::System,
+                    active_channel,
                 );
                 self.emit(ServerEvent::Notice {
                     session_id: session_id.to_string(),
                     level: "warn".into(),
                     message: format!(
-                        "Bucle detectado: '{}' repetido {} veces. Tarea cortada hasta que el agente explique qué hará distinto.",
-                        lb.signature, lb.repeats
+                        "Bucle detectado ({}): '{}' repetido {} veces. Turno interrumpido.",
+                        lb.kind, lb.signature, lb.repeats
                     ),
                 });
-                loop_gate = Some(lb);
-                loop_block_retries = 0;
+                final_text = msg;
+                break;
             }
 
             if !abort.load(Ordering::SeqCst) {
@@ -3109,6 +3088,13 @@ impl DaemonApp {
         MessageContent::Parts(parts)
     }
 
+    fn configured_reasoning_effort(&self) -> Option<String> {
+        if !self.cfg.provider.supports_reasoning {
+            return None;
+        }
+        normalized_reasoning_effort(&self.cfg.provider.reasoning_effort).map(str::to_string)
+    }
+
     async fn prepare_bounded_request(
         &self,
         session_id: &str,
@@ -3117,7 +3103,7 @@ impl DaemonApp {
         tools: &[kaede_llm::ToolDefinition],
         history: &[StoredMessage],
     ) -> anyhow::Result<CompletionRequest> {
-        const MAX_HTTP_PAYLOAD_BYTES: usize = 3_200_000;
+        let effort = self.configured_reasoning_effort();
         for max_imgs in [2usize, 1usize, 0usize] {
             let msgs = self.build_api_messages_with_image_limit(system_prompt, history, max_imgs);
             let bytes = measure_payload_bytes(
@@ -3126,6 +3112,7 @@ impl DaemonApp {
                 tools,
                 self.cfg.provider.temperature,
                 self.cfg.provider.max_tokens,
+                effort.as_deref(),
             );
             if bytes <= MAX_HTTP_PAYLOAD_BYTES {
                 return Ok(CompletionRequest {
@@ -3134,6 +3121,7 @@ impl DaemonApp {
                     tools: tools.to_vec(),
                     temperature: self.cfg.provider.temperature,
                     max_tokens: self.cfg.provider.max_tokens,
+                    reasoning_effort: effort,
                 });
             }
         }
@@ -3141,7 +3129,7 @@ impl DaemonApp {
         let _ = self.compact_session(session_id).await;
         let fresh_hist = self.store.get_messages(session_id, None)?;
         for max_imgs in [1usize, 0usize] {
-            let msgs =
+            let mut msgs =
                 self.build_api_messages_with_image_limit(system_prompt, &fresh_hist, max_imgs);
             let bytes = measure_payload_bytes(
                 model,
@@ -3149,14 +3137,45 @@ impl DaemonApp {
                 tools,
                 self.cfg.provider.temperature,
                 self.cfg.provider.max_tokens,
+                effort.as_deref(),
             );
-            if bytes <= MAX_HTTP_PAYLOAD_BYTES || max_imgs == 0 {
+            if bytes <= MAX_HTTP_PAYLOAD_BYTES {
                 return Ok(CompletionRequest {
                     model: model.to_string(),
                     messages: msgs,
                     tools: tools.to_vec(),
                     temperature: self.cfg.provider.temperature,
                     max_tokens: self.cfg.provider.max_tokens,
+                    reasoning_effort: effort,
+                });
+            }
+            if max_imgs == 0 {
+                let (before, after, clips) = fit_messages_to_payload_budget(
+                    &mut msgs,
+                    model,
+                    tools,
+                    self.cfg.provider.temperature,
+                    self.cfg.provider.max_tokens,
+                    effort.as_deref(),
+                    MAX_HTTP_PAYLOAD_BYTES,
+                );
+                if clips > 0 {
+                    tracing::warn!(
+                        session_id,
+                        before_bytes = before,
+                        after_bytes = after,
+                        budget_bytes = MAX_HTTP_PAYLOAD_BYTES,
+                        clips,
+                        "truncated oversized message text to fit HTTP payload budget"
+                    );
+                }
+                return Ok(CompletionRequest {
+                    model: model.to_string(),
+                    messages: msgs,
+                    tools: tools.to_vec(),
+                    temperature: self.cfg.provider.temperature,
+                    max_tokens: self.cfg.provider.max_tokens,
+                    reasoning_effort: effort,
                 });
             }
         }
@@ -3202,9 +3221,18 @@ impl DaemonApp {
                     .as_deref()
                     .is_some_and(|c| !c.trim().is_empty())
         });
+        let latest_monitor_idx = history.iter().rposition(|m| {
+            m.role == "system" && m.content.starts_with("[System Progress Monitor]")
+        });
 
         let mut pending_tool_images: Vec<(String, ImageAttachment)> = Vec::new();
         for (idx, msg) in history.iter().enumerate() {
+            if msg.role == "system"
+                && msg.content.starts_with("[System Progress Monitor]")
+                && Some(idx) != latest_monitor_idx
+            {
+                continue;
+            }
             if msg.role == "tool" {
                 let mut text_body = msg.content.clone();
                 let raster: Vec<&ImageAttachment> =
@@ -3790,13 +3818,23 @@ impl DaemonApp {
                 final_output = "[Subagent terminated]".to_string();
                 break;
             }
-            let msgs_snapshot = {
+            let mut msgs_snapshot = {
                 let guard = self.subagent_records.lock().await;
                 guard
                     .get(sub_id)
                     .map(|r| r.messages.clone())
                     .context("subagent removed during execution")?
             };
+            let effort = self.configured_reasoning_effort();
+            fit_messages_to_payload_budget(
+                &mut msgs_snapshot,
+                &model,
+                &tools,
+                self.cfg.provider.temperature,
+                self.cfg.provider.max_tokens.min(4096),
+                effort.as_deref(),
+                MAX_HTTP_PAYLOAD_BYTES,
+            );
 
             let res = self
                 .llm
@@ -3807,6 +3845,7 @@ impl DaemonApp {
                         tools: tools.clone(),
                         temperature: self.cfg.provider.temperature,
                         max_tokens: self.cfg.provider.max_tokens.min(4096),
+                        reasoning_effort: effort,
                     },
                     None,
                 )
@@ -3832,11 +3871,7 @@ impl DaemonApp {
             let assistant_msg = ChatMessage {
                 role: "assistant".into(),
                 content: Some(MessageContent::Text(res.content.clone())),
-                reasoning_content: if res.reasoning.is_empty() {
-                    None
-                } else {
-                    Some(res.reasoning.clone())
-                },
+                reasoning_content: None,
                 tool_calls: api_calls,
                 tool_call_id: None,
                 name: None,
@@ -4747,14 +4782,127 @@ fn format_question_answers(
     }
 }
 
+const MAX_HTTP_PAYLOAD_BYTES: usize = 3_200_000;
+const RETRY_HTTP_PAYLOAD_BYTES: usize = 2_400_000;
+
+fn clip_middle_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let omitted = s.len().saturating_sub(max_bytes);
+    let note = format!(
+        "\n\n[... output truncated to fit HTTP payload budget: omitted {omitted} of {} bytes ...]\n\n",
+        s.len()
+    );
+    if max_bytes <= note.len() + 64 {
+        let mut end = max_bytes.min(s.len());
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        return s[..end].to_string();
+    }
+    let keep = max_bytes - note.len();
+    let head_target = keep / 3;
+    let tail_target = keep - head_target;
+    let mut head_end = head_target.min(s.len());
+    while !s.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = s.len().saturating_sub(tail_target);
+    while tail_start < s.len() && !s.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    format!("{}{note}{}", &s[..head_end], &s[tail_start..])
+}
+
+fn cap_message_text(msg: &mut ChatMessage, max_bytes: usize) -> bool {
+    let mut changed = false;
+    match &mut msg.content {
+        Some(MessageContent::Text(text)) if text.len() > max_bytes => {
+            *text = clip_middle_utf8(text, max_bytes);
+            changed = true;
+        }
+        Some(MessageContent::Parts(parts)) => {
+            for part in parts {
+                if let ContentPart::Text { text } = part
+                    && text.len() > max_bytes
+                {
+                    *text = clip_middle_utf8(text, max_bytes);
+                    changed = true;
+                }
+            }
+        }
+        _ => {}
+    }
+    changed
+}
+
+fn fit_messages_to_payload_budget(
+    messages: &mut [ChatMessage],
+    model: &str,
+    tools: &[kaede_llm::ToolDefinition],
+    temperature: f32,
+    max_tokens: u32,
+    reasoning_effort: Option<&str>,
+    budget_bytes: usize,
+) -> (usize, usize, usize) {
+    let before = measure_payload_bytes(model, messages, tools, temperature, max_tokens, reasoning_effort);
+    if before <= budget_bytes {
+        return (before, before, 0);
+    }
+    let mut clips = 0usize;
+    let mut current = before;
+    for cap in [512_000usize, 128_000, 32_000, 8_000, 2_000, 512] {
+        let mut any = false;
+        for msg in messages.iter_mut() {
+            if msg.role == "tool" && cap_message_text(msg, cap) {
+                any = true;
+                clips += 1;
+            }
+        }
+        if any {
+            current =
+                measure_payload_bytes(model, messages, tools, temperature, max_tokens, reasoning_effort);
+            if current <= budget_bytes {
+                return (before, current, clips);
+            }
+        }
+    }
+    for cap in [512_000usize, 128_000, 32_000, 8_000, 2_000, 512] {
+        let mut any = false;
+        for msg in messages.iter_mut() {
+            if msg.role != "system" && msg.role != "tool" && cap_message_text(msg, cap) {
+                any = true;
+                clips += 1;
+            }
+        }
+        if any {
+            current =
+                measure_payload_bytes(model, messages, tools, temperature, max_tokens, reasoning_effort);
+            if current <= budget_bytes {
+                return (before, current, clips);
+            }
+        }
+    }
+    (before, current, clips)
+}
+
 fn measure_payload_bytes(
     model: &str,
     messages: &[ChatMessage],
     tools: &[kaede_llm::ToolDefinition],
     temperature: f32,
     max_tokens: u32,
+    reasoning_effort: Option<&str>,
 ) -> usize {
-    let payload = build_payload(model, messages, tools, temperature, max_tokens);
+    let payload = build_payload_with_reasoning(
+        model,
+        messages,
+        tools,
+        temperature,
+        max_tokens,
+        reasoning_effort,
+    );
     serde_json::to_vec(&payload).map(|v| v.len()).unwrap_or(0)
 }
 
@@ -5436,6 +5584,60 @@ mod tests {
         );
         assert!(is_payload_too_large_error(&err));
         assert!(!is_payload_too_large_error(&anyhow::anyhow!("503 Service Unavailable")));
+    }
+
+    #[test]
+    fn fit_messages_truncates_oversized_tool_output_with_utf8_safety() {
+        let huge_tool = "línea logcat áéíóú\n".repeat(250_000);
+        let small_tool = "dumpsys ok".repeat(10_000);
+        let mut msgs = vec![
+            ChatMessage {
+                role: "system".to_string(),
+                content: Some(MessageContent::Text("sys prompt".to_string())),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            ChatMessage {
+                role: "tool".to_string(),
+                content: Some(MessageContent::Text(huge_tool)),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: Some("call_1".to_string()),
+                name: Some("tool_call_mcp".to_string()),
+            },
+            ChatMessage {
+                role: "tool".to_string(),
+                content: Some(MessageContent::Text(small_tool.clone())),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: Some("call_2".to_string()),
+                name: Some("tool_call_mcp".to_string()),
+            },
+        ];
+        let (before, after, clips) = fit_messages_to_payload_budget(
+            &mut msgs,
+            "deepseek-v4.1-flash",
+            &[],
+            0.2,
+            1024,
+            None,
+            MAX_HTTP_PAYLOAD_BYTES,
+        );
+        assert!(before > MAX_HTTP_PAYLOAD_BYTES);
+        assert!(after <= MAX_HTTP_PAYLOAD_BYTES);
+        assert_eq!(clips, 1);
+        match &msgs[1].content {
+            Some(MessageContent::Text(t)) => {
+                assert!(t.contains("output truncated to fit HTTP payload budget"));
+            }
+            _ => panic!("expected text tool content"),
+        }
+        match &msgs[2].content {
+            Some(MessageContent::Text(t)) => assert_eq!(t, &small_tool),
+            _ => panic!("expected untouched small tool content"),
+        }
     }
 
     #[test]

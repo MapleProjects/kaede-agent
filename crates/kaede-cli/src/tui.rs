@@ -2,7 +2,7 @@ use crate::markdown::{render_diff, render_markdown};
 use anyhow::{Context, bail};
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
-    EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind,
+    EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -17,14 +17,15 @@ use kaede_core::protocol::{
     PendingQuestion, RouteTarget, ServerEvent, SessionMode, SessionSummary, StepItem, StepStatus,
     SubagentInfo, SubagentStatus,
 };
-use std::collections::HashSet;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::buffer::Buffer;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
+};
 use std::io::{self, Write as _};
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
@@ -213,6 +214,162 @@ struct QuestionModalState {
     custom_text: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MouseAction {
+    SwitchSession(String),
+    AbortSession(String),
+    KillTask { kind: &'static str, id: String },
+    OpenTasksModal,
+    OpenSessionPicker,
+    OpenContextModal,
+    ToggleTasksPanel,
+    ToggleReasoning,
+    ToggleMode,
+    CloseModal,
+    SelectQuestionOption(usize),
+}
+
+#[derive(Debug, Clone)]
+struct MouseZone {
+    rect: Rect,
+    action: MouseAction,
+}
+
+/// Interactive hit-map rebuilt on every frame so mouse clicks always match rendered pixels.
+#[derive(Debug, Default)]
+struct MouseHitMap {
+    /// Background zones (header, active bar, panel, statusline). Ignored while a modal is open.
+    base_zones: Vec<MouseZone>,
+    /// Modal-local zones evaluated only while `modal_rect` is set.
+    modal_zones: Vec<MouseZone>,
+    modal_rect: Option<Rect>,
+    dismiss_on_outside_click: bool,
+}
+
+impl MouseHitMap {
+    fn clear(&mut self) {
+        self.base_zones.clear();
+        self.modal_zones.clear();
+        self.modal_rect = None;
+        self.dismiss_on_outside_click = false;
+    }
+
+    fn set_modal(&mut self, rect: Rect, dismiss_on_outside_click: bool) {
+        self.modal_rect = Some(rect);
+        self.dismiss_on_outside_click = dismiss_on_outside_click;
+        self.modal_zones.clear();
+    }
+
+    fn push_base(&mut self, rect: Rect, action: MouseAction) {
+        if rect.width > 0 && rect.height > 0 {
+            self.base_zones.push(MouseZone { rect, action });
+        }
+    }
+
+    fn push_modal(&mut self, rect: Rect, action: MouseAction) {
+        if rect.width > 0 && rect.height > 0 {
+            self.modal_zones.push(MouseZone { rect, action });
+        }
+    }
+
+    fn hit(&self, col: u16, row: u16) -> Option<MouseAction> {
+        let pos = Position { x: col, y: row };
+        if let Some(modal_rect) = self.modal_rect {
+            if let Some(z) = self.modal_zones.iter().rev().find(|z| z.rect.contains(pos)) {
+                return Some(z.action.clone());
+            }
+            if !modal_rect.contains(pos) && self.dismiss_on_outside_click {
+                return Some(MouseAction::CloseModal);
+            }
+            return None;
+        }
+        self.base_zones
+            .iter()
+            .rev()
+            .find(|z| z.rect.contains(pos))
+            .map(|z| z.action.clone())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SessionTab {
+    session_id: String,
+    title: String,
+    channel: ChannelKind,
+    is_running: bool,
+    is_current: bool,
+    done_steps: usize,
+    total_steps: usize,
+}
+
+fn channel_badge(ch: ChannelKind) -> (&'static str, Color, Color) {
+    match ch {
+        ChannelKind::Telegram => ("TG", Color::Rgb(24, 118, 180), Color::LightCyan),
+        ChannelKind::Discord => ("DC", Color::Rgb(88, 101, 242), Color::LightBlue),
+        ChannelKind::WhatsApp => ("WA", Color::Rgb(24, 138, 72), Color::LightGreen),
+        ChannelKind::Cron => ("CRON", Color::Rgb(120, 72, 150), Color::LightMagenta),
+        ChannelKind::System | ChannelKind::Subagent => {
+            ("SYS", Color::Rgb(95, 70, 40), Color::Yellow)
+        }
+        ChannelKind::Tui | ChannelKind::Cli => ("CLI", Color::Rgb(42, 48, 60), Color::White),
+    }
+}
+
+fn channel_from_session_id(id: &str) -> ChannelKind {
+    if id.starts_with("tg-") {
+        ChannelKind::Telegram
+    } else if id.starts_with("dc-") {
+        ChannelKind::Discord
+    } else if id.starts_with("wa-") {
+        ChannelKind::WhatsApp
+    } else if id.starts_with("cron-") {
+        ChannelKind::Cron
+    } else if id.starts_with("sub-") {
+        ChannelKind::Subagent
+    } else {
+        ChannelKind::Cli
+    }
+}
+
+fn clip_cells(s: &str, max_cells: usize) -> String {
+    if max_cells == 0 {
+        return String::new();
+    }
+    let clean: String = s.chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }).collect();
+    let total_w: usize = clean.chars().map(char_cell_width).sum();
+    if total_w <= max_cells {
+        return clean;
+    }
+    if max_cells == 1 {
+        return "…".to_string();
+    }
+    let limit = max_cells - 1;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in clean.chars() {
+        let w = char_cell_width(ch);
+        if used + w > limit {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+fn span_cell_width(s: &str) -> u16 {
+    Span::raw(s).width() as u16
+}
+
+fn picker_scroll_offset(selected: usize, total: usize, viewport_h: usize) -> usize {
+    if viewport_h == 0 || total <= viewport_h {
+        return 0;
+    }
+    let half = viewport_h / 2;
+    selected.saturating_sub(half).min(total - viewport_h)
+}
+
 struct TuiState {
     session: Option<SessionSummary>,
     connected: bool,
@@ -233,7 +390,8 @@ struct TuiState {
     active_runs: Vec<ActiveRunInfo>,
     /// Tareas programadas activas, refrescadas por `SchedulesUpdated`.
     schedules: Vec<kaede_core::store::ScheduledJob>,
-    known_sessions: HashSet<String>,
+    /// Sesiones visitadas recientemente en este TUI para volver con un clic.
+    visited_sessions: Vec<(String, String, ChannelKind)>,
     input: String,
     cursor: usize,
     /// Adjuntos pendientes de enviar (imagenes pegadas o documentos).
@@ -272,7 +430,7 @@ impl TuiState {
             background_tasks: Vec::new(),
             active_runs: Vec::new(),
             schedules: Vec::new(),
-            known_sessions: HashSet::new(),
+            visited_sessions: Vec::new(),
             input: String::new(),
             cursor: 0,
             attachments: Vec::new(),
@@ -291,16 +449,104 @@ impl TuiState {
         }
     }
 
-    /// Background running sessions initiated in console or previously opened/resumed in this TUI.
+    /// All live background sessions running in the daemon except the currently open one.
     fn visible_background_runs(&self, active_session: &str) -> Vec<&ActiveRunInfo> {
         self.active_runs
             .iter()
-            .filter(|r| {
-                r.session_id != active_session
-                    && (self.known_sessions.contains(&r.session_id)
-                        || matches!(r.origin_channel, ChannelKind::Cli | ChannelKind::Tui))
-            })
+            .filter(|r| r.session_id != active_session)
             .collect()
+    }
+
+    fn record_visited_session(&mut self, id: &str, title: &str, channel: ChannelKind) {
+        if id.is_empty() {
+            return;
+        }
+        let clean_title = if title.trim().is_empty() {
+            id.to_string()
+        } else {
+            title.trim().to_string()
+        };
+        self.visited_sessions.retain(|(existing, _, _)| existing != id);
+        self.visited_sessions.insert(0, (id.to_string(), clean_title, channel));
+        self.visited_sessions.truncate(6);
+    }
+
+    fn record_current_session(&mut self, active_session: &str) {
+        if active_session.is_empty() {
+            return;
+        }
+        let (title, ch) = if let Some(ref s) = self.session {
+            if s.id == active_session {
+                (s.title.clone(), channel_from_session_id(&s.id))
+            } else {
+                (active_session.to_string(), channel_from_session_id(active_session))
+            }
+        } else {
+            (active_session.to_string(), channel_from_session_id(active_session))
+        };
+        self.record_visited_session(active_session, &title, ch);
+    }
+
+    fn active_switch_tabs(&self, active_session: &str) -> Vec<SessionTab> {
+        let mut tabs: Vec<SessionTab> = Vec::new();
+        for run in &self.active_runs {
+            tabs.push(SessionTab {
+                session_id: run.session_id.clone(),
+                title: if run.title.trim().is_empty() {
+                    run.session_id.clone()
+                } else {
+                    run.title.clone()
+                },
+                channel: run.origin_channel,
+                is_running: true,
+                is_current: run.session_id == active_session,
+                done_steps: run.done_steps,
+                total_steps: run.total_steps,
+            });
+        }
+        if !active_session.is_empty() && !tabs.iter().any(|t| t.session_id == active_session) {
+            let (title, done_steps, total_steps) = if let Some(ref s) = self.session {
+                if s.id == active_session {
+                    let stats = kaede_core::steps::tree_stats(&self.steps);
+                    (s.title.clone(), stats.done, stats.total)
+                } else {
+                    (active_session.to_string(), 0, 0)
+                }
+            } else {
+                (active_session.to_string(), 0, 0)
+            };
+            tabs.push(SessionTab {
+                session_id: active_session.to_string(),
+                title,
+                channel: channel_from_session_id(active_session),
+                is_running: self.running,
+                is_current: true,
+                done_steps,
+                total_steps,
+            });
+        }
+        for (id, title, ch) in &self.visited_sessions {
+            if !tabs.iter().any(|t| &t.session_id == id) {
+                tabs.push(SessionTab {
+                    session_id: id.clone(),
+                    title: title.clone(),
+                    channel: *ch,
+                    is_running: false,
+                    is_current: id == active_session,
+                    done_steps: 0,
+                    total_steps: 0,
+                });
+            }
+        }
+        tabs
+    }
+
+    fn should_show_active_bar(&self, active_session: &str) -> bool {
+        !self.active_runs.is_empty()
+            || self
+                .visited_sessions
+                .iter()
+                .any(|(id, _, _)| id != active_session)
     }
 
     fn insert_char(&mut self, c: char) {
@@ -483,7 +729,14 @@ impl TuiState {
                 active_run,
                 active_runs,
             } => {
-                self.known_sessions.insert(session.id.clone());
+                if let Some((_, cached_title, _)) = self
+                    .visited_sessions
+                    .iter_mut()
+                    .find(|(id, _, _)| id == &session.id)
+                    && !session.title.trim().is_empty()
+                {
+                    *cached_title = session.title.clone();
+                }
                 *current_session = session.id.clone();
                 self.steps = session.steps.clone();
                 self.session = Some(session);
@@ -622,7 +875,14 @@ impl TuiState {
                     self.steps = steps;
                     self.subagents = subagents;
                     self.background_tasks = background_tasks;
-                    self.tasks_modal = Some(TasksModalState { cursor: 0 });
+                    if let Some(ref mut tm) = self.tasks_modal {
+                        let total = self.active_runs.len()
+                            + self.subagents.len()
+                            + self.background_tasks.len();
+                        tm.cursor = tm.cursor.min(total.saturating_sub(1));
+                    } else {
+                        self.tasks_modal = Some(TasksModalState { cursor: 0 });
+                    }
                 }
             }
             ServerEvent::BtwReply {
@@ -660,13 +920,12 @@ impl TuiState {
                 }
             }
             ServerEvent::TurnStart {
-                session_id,
+                session_id: _,
                 channel,
                 user_text,
                 images,
                 ..
             } => {
-                self.known_sessions.insert(session_id);
                 self.running = true;
                 self.active_tool = None;
                 self.live_reasoning.clear();
@@ -1280,6 +1539,27 @@ pub async fn run_tui(cfg: &AgentConfig, paths: &KaedePaths, opts: TuiOptions) ->
     res
 }
 
+fn switch_to_session(
+    state: &mut TuiState,
+    current_session: &mut String,
+    tx_out: &mpsc::UnboundedSender<ClientFrame>,
+    target_id: String,
+) {
+    if target_id.is_empty() || target_id == *current_session {
+        state.picker = None;
+        state.tasks_modal = None;
+        return;
+    }
+    state.record_current_session(current_session);
+    *current_session = target_id.clone();
+    state.scroll_from_bottom = 0;
+    state.picker = None;
+    state.tasks_modal = None;
+    let _ = tx_out.send(ClientFrame::Subscribe {
+        session_id: target_id,
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn tui_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
@@ -1297,9 +1577,10 @@ async fn tui_loop(
     let mut term_events = EventStream::new();
     let mut spinner_interval = tokio::time::interval(Duration::from_millis(90));
     let mut open_picker_next = false;
+    let mut mouse_hits = MouseHitMap::default();
 
     loop {
-        terminal.draw(|f| render_ui(f, &state, &current_session))?;
+        terminal.draw(|f| render_ui(f, &state, &current_session, &mut mouse_hits))?;
 
         tokio::select! {
             _ = spinner_interval.tick() => {
@@ -1308,7 +1589,7 @@ async fn tui_loop(
                     || state.steps.iter().any(|s| s.status == StepStatus::InProgress)
                     || state.subagents.iter().any(|s| s.status == SubagentStatus::Running)
                     || state.background_tasks.iter().any(|j| j.running)
-                    || !state.visible_background_runs(&current_session).is_empty()
+                    || !state.active_runs.is_empty()
                 {
                     state.spinner_tick = state.spinner_tick.wrapping_add(1);
                 }
@@ -1346,19 +1627,161 @@ async fn tui_loop(
                 let Some(Ok(term_ev)) = maybe_term else {
                     break;
                 };
-                // Rueda del mouse: desplaza el chat, nunca el historial de
-                // comandos. Sin captura de mouse el terminal traduce la rueda
-                // a flechas arriba/abajo, que el composer interpretaba como
-                // navegacion de historial.
+                // Eventos de mouse: rueda (chat o modal activo) y clic izquierdo
+                // para cambiar entre sesiones activas, abrir paneles y cerrar modales.
                 if let Event::Mouse(m) = term_ev {
                     match m.kind {
                         MouseEventKind::ScrollUp => {
-                            state.scroll_from_bottom =
-                                state.scroll_from_bottom.saturating_add(3);
+                            if let Some(ref mut dm) = state.diff_modal {
+                                dm.scroll = dm.scroll.saturating_sub(3);
+                            } else if let Some(ref mut picker) = state.picker {
+                                picker.selected = picker.selected.saturating_sub(1);
+                            } else if let Some(ref mut tm) = state.tasks_modal {
+                                tm.cursor = tm.cursor.saturating_sub(1);
+                            } else if let Some(ref mut qm) = state.question_modal {
+                                qm.cursor = qm.cursor.saturating_sub(1);
+                            } else if state.context_modal.is_none() {
+                                state.scroll_from_bottom =
+                                    state.scroll_from_bottom.saturating_add(3);
+                            }
                         }
                         MouseEventKind::ScrollDown => {
-                            state.scroll_from_bottom =
-                                state.scroll_from_bottom.saturating_sub(3);
+                            if let Some(ref mut dm) = state.diff_modal {
+                                dm.scroll = dm.scroll.saturating_add(3);
+                            } else if let Some(ref mut picker) = state.picker {
+                                let len = picker.filtered().len();
+                                if picker.selected + 1 < len {
+                                    picker.selected += 1;
+                                }
+                            } else if state.tasks_modal.is_some() {
+                                let total = state.active_runs.len()
+                                    + state.subagents.len()
+                                    + state.background_tasks.len();
+                                if let Some(ref mut tm) = state.tasks_modal
+                                    && tm.cursor + 1 < total
+                                {
+                                    tm.cursor += 1;
+                                }
+                            } else if let Some(ref mut qm) = state.question_modal {
+                                let opts_len = qm.question.questions[qm.q_idx].options.len();
+                                if qm.cursor + 1 < opts_len {
+                                    qm.cursor += 1;
+                                }
+                            } else if state.context_modal.is_none() {
+                                state.scroll_from_bottom =
+                                    state.scroll_from_bottom.saturating_sub(3);
+                            }
+                        }
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            if let Some(action) = mouse_hits.hit(m.column, m.row) {
+                                match action {
+                                    MouseAction::SwitchSession(target_id) => {
+                                        if state.connected {
+                                            switch_to_session(
+                                                &mut state,
+                                                &mut current_session,
+                                                tx_out,
+                                                target_id,
+                                            );
+                                        }
+                                    }
+                                    MouseAction::AbortSession(sid) => {
+                                        if state.connected {
+                                            let _ = tx_out.send(ClientFrame::Command {
+                                                session_id: sid,
+                                                command: ControlCommand::Abort,
+                                                channel: ChannelKind::Tui,
+                                            });
+                                        }
+                                    }
+                                    MouseAction::KillTask { kind, id } => {
+                                        if state.connected && !current_session.is_empty() {
+                                            let _ = tx_out.send(ClientFrame::KillTask {
+                                                session_id: current_session.clone(),
+                                                kind: kind.to_string(),
+                                                id,
+                                            });
+                                        }
+                                    }
+                                    MouseAction::OpenTasksModal => {
+                                        state.tasks_modal = Some(TasksModalState { cursor: 0 });
+                                        if state.connected && !current_session.is_empty() {
+                                            let _ = tx_out.send(ClientFrame::ListTasks {
+                                                session_id: current_session.clone(),
+                                            });
+                                        }
+                                    }
+                                    MouseAction::OpenSessionPicker => {
+                                        if state.connected {
+                                            open_picker_next = true;
+                                            let _ = tx_out.send(ClientFrame::ListSessions);
+                                        }
+                                    }
+                                    MouseAction::OpenContextModal => {
+                                        state.context_modal = Some(ContextModalState);
+                                        if state.connected {
+                                            let _ = tx_out.send(ClientFrame::Status);
+                                        }
+                                    }
+                                    MouseAction::ToggleTasksPanel => {
+                                        state.show_tasks_panel = !state.show_tasks_panel;
+                                    }
+                                    MouseAction::ToggleReasoning => {
+                                        state.show_reasoning = !state.show_reasoning;
+                                    }
+                                    MouseAction::ToggleMode => {
+                                        if state.connected && !current_session.is_empty() {
+                                            let next_mode =
+                                                match state.session.as_ref().map(|s| s.mode) {
+                                                    Some(SessionMode::Plan) => SessionMode::Build,
+                                                    _ => SessionMode::Plan,
+                                                };
+                                            let _ = tx_out.send(ClientFrame::Command {
+                                                session_id: current_session.clone(),
+                                                command: ControlCommand::SetMode {
+                                                    mode: next_mode,
+                                                },
+                                                channel: ChannelKind::Tui,
+                                            });
+                                        }
+                                    }
+                                    MouseAction::CloseModal => {
+                                        if state.picker.is_some() {
+                                            state.picker = None;
+                                        } else if state.tasks_modal.is_some() {
+                                            state.tasks_modal = None;
+                                        } else if state.diff_modal.is_some() {
+                                            state.diff_modal = None;
+                                        } else if state.context_modal.is_some() {
+                                            state.context_modal = None;
+                                        }
+                                    }
+                                    MouseAction::SelectQuestionOption(opt_idx) => {
+                                        if let Some(ref mut qm) = state.question_modal {
+                                            let opts_len =
+                                                qm.question.questions[qm.q_idx].options.len();
+                                            let multi =
+                                                qm.question.questions[qm.q_idx].is_multi_select;
+                                            if opt_idx < opts_len {
+                                                qm.custom_mode = false;
+                                                qm.cursor = opt_idx;
+                                                let sel = &mut qm.selected[qm.q_idx];
+                                                if multi {
+                                                    if let Some(pos) =
+                                                        sel.iter().position(|&x| x == opt_idx)
+                                                    {
+                                                        sel.remove(pos);
+                                                    } else {
+                                                        sel.push(opt_idx);
+                                                    }
+                                                } else {
+                                                    *sel = vec![opt_idx];
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                         _ => {}
                     }
@@ -1540,15 +1963,16 @@ async fn tui_loop(
 
                     // Tasks & Agents Manager modal handling
                     if state.tasks_modal.is_some() {
-                        let bg_run_ids: Vec<String> = state
-                            .visible_background_runs(&current_session)
-                            .into_iter()
+                        let run_ids: Vec<String> = state
+                            .active_runs
+                            .iter()
                             .map(|r| r.session_id.clone())
                             .collect();
-                        let bg_len = bg_run_ids.len();
+                        let run_len = run_ids.len();
                         let total_items =
-                            bg_len + state.subagents.len() + state.background_tasks.len();
+                            run_len + state.subagents.len() + state.background_tasks.len();
                         let mut close_modal = false;
+                        let mut switch_target: Option<String> = None;
                         if let Some(ref mut tm) = state.tasks_modal {
                             match key.code {
                                 KeyCode::Esc | KeyCode::Char('q') => close_modal = true,
@@ -1559,24 +1983,21 @@ async fn tui_loop(
                                     }
                                 }
                                 KeyCode::Enter => {
-                                    if let Some(target_id) = bg_run_ids.get(tm.cursor).cloned() {
-                                        current_session = target_id.clone();
+                                    if let Some(target_id) = run_ids.get(tm.cursor).cloned() {
+                                        switch_target = Some(target_id);
                                         close_modal = true;
-                                        let _ = tx_out.send(ClientFrame::Subscribe {
-                                            session_id: target_id,
-                                        });
                                     }
                                 }
                                 KeyCode::Char('k') | KeyCode::Char('K') => {
                                     let idx = tm.cursor;
-                                    if let Some(sid) = bg_run_ids.get(idx).cloned() {
+                                    if let Some(sid) = run_ids.get(idx).cloned() {
                                         let _ = tx_out.send(ClientFrame::Command {
                                             session_id: sid,
                                             command: ControlCommand::Abort,
                                             channel: ChannelKind::Tui,
                                         });
                                     } else {
-                                        let sub_idx = idx.saturating_sub(bg_len);
+                                        let sub_idx = idx.saturating_sub(run_len);
                                         if sub_idx < state.subagents.len() {
                                             let sub_id = state.subagents[sub_idx].id.clone();
                                             let _ = tx_out.send(ClientFrame::KillTask {
@@ -1602,54 +2023,67 @@ async fn tui_loop(
                                 _ => {}
                             }
                         }
-                        if close_modal {
+                        if let Some(target_id) = switch_target {
+                            switch_to_session(&mut state, &mut current_session, tx_out, target_id);
+                        } else if close_modal {
                             state.tasks_modal = None;
                         }
                         continue;
                     }
 
                     // `/resume` Session Picker modal handling
-                    if let Some(ref mut picker) = state.picker {
-                        let filtered_ids: Vec<String> = picker
-                            .filtered()
-                            .into_iter()
-                            .map(|s| s.id.clone())
-                            .collect();
-                        match key.code {
-                            KeyCode::Esc => state.picker = None,
-                            KeyCode::Up => picker.selected = picker.selected.saturating_sub(1),
-                            KeyCode::Down => {
-                                if picker.selected + 1 < filtered_ids.len() {
-                                    picker.selected += 1;
+                    if state.picker.is_some() {
+                        let filtered_ids: Vec<String> = state
+                            .picker
+                            .as_ref()
+                            .map(|p| p.filtered().into_iter().map(|s| s.id.clone()).collect())
+                            .unwrap_or_default();
+                        let mut create_new = false;
+                        let mut switch_target: Option<String> = None;
+                        if let Some(ref mut picker) = state.picker {
+                            match key.code {
+                                KeyCode::Esc => state.picker = None,
+                                KeyCode::Up => picker.selected = picker.selected.saturating_sub(1),
+                                KeyCode::Down => {
+                                    if picker.selected + 1 < filtered_ids.len() {
+                                        picker.selected += 1;
+                                    }
                                 }
-                            }
-                            KeyCode::Backspace => {
-                                picker.filter.pop();
-                                picker.selected = 0;
-                            }
-                            KeyCode::Char('n') | KeyCode::Char('N') if picker.filter.is_empty() => {
-                                state.picker = None;
-                                let _ = tx_out.send(ClientFrame::CreateSession {
-                                    title: None,
-                                    cwd: Some(cwd.clone()),
-                                    model: None,
-                                    channel: Some(ChannelKind::Tui),
-                                });
-                            }
-                            KeyCode::Enter => {
-                                if let Some(target_id) = filtered_ids.get(picker.selected).cloned() {
-                                    current_session = target_id.clone();
-                                    state.picker = None;
-                                    let _ = tx_out.send(ClientFrame::Subscribe {
-                                        session_id: target_id,
-                                    });
+                                KeyCode::Backspace => {
+                                    picker.filter.pop();
+                                    picker.selected = 0;
                                 }
+                                KeyCode::Char('n') | KeyCode::Char('N')
+                                    if picker.filter.is_empty() =>
+                                {
+                                    create_new = true;
+                                }
+                                KeyCode::Enter => {
+                                    if let Some(target_id) =
+                                        filtered_ids.get(picker.selected).cloned()
+                                    {
+                                        switch_target = Some(target_id);
+                                    }
+                                }
+                                KeyCode::Char(c) => {
+                                    picker.filter.push(c);
+                                    picker.selected = 0;
+                                }
+                                _ => {}
                             }
-                            KeyCode::Char(c) => {
-                                picker.filter.push(c);
-                                picker.selected = 0;
-                            }
-                            _ => {}
+                        }
+                        if create_new {
+                            state.record_current_session(&current_session);
+                            state.scroll_from_bottom = 0;
+                            state.picker = None;
+                            let _ = tx_out.send(ClientFrame::CreateSession {
+                                title: None,
+                                cwd: Some(cwd.clone()),
+                                model: None,
+                                channel: Some(ChannelKind::Tui),
+                            });
+                        } else if let Some(target_id) = switch_target {
+                            switch_to_session(&mut state, &mut current_session, tx_out, target_id);
                         }
                         continue;
                     }
@@ -1699,6 +2133,8 @@ async fn tui_loop(
                             let _ = tx_out.send(ClientFrame::ListSessions);
                         }
                         (KeyCode::Char('n'), KeyModifiers::CONTROL) => {
+                            state.record_current_session(&current_session);
+                            state.scroll_from_bottom = 0;
                             let _ = tx_out.send(ClientFrame::CreateSession {
                                 title: None,
                                 cwd: Some(cwd.clone()),
@@ -2818,7 +3254,13 @@ fn char_cell_width(c: char) -> usize {
     }
 }
 
-fn render_ui(f: &mut ratatui::Frame, state: &TuiState, active_session: &str) {
+fn render_ui(
+    f: &mut ratatui::Frame,
+    state: &TuiState,
+    active_session: &str,
+    hits: &mut MouseHitMap,
+) {
+    hits.clear();
     let area = f.area();
     let slash_matches = if state.picker.is_none()
         && state.question_modal.is_none()
@@ -2830,21 +3272,28 @@ fn render_ui(f: &mut ratatui::Frame, state: &TuiState, active_session: &str) {
         Vec::new()
     };
 
+    let show_active_bar = state.should_show_active_bar(active_session);
+    let active_bar_h = u16::from(show_active_bar);
     let input_lines = composer_visual_lines(&state.input, area.width);
     let attach_h = if state.attachments.is_empty() {
         0
     } else {
         ATTACH_CARD_H + 2
     };
-    let avail_composer = area.height.saturating_sub(attach_h + 9).max(3);
+    let avail_composer = area.height.saturating_sub(attach_h + active_bar_h + 9).max(3);
     let composer_h = (input_lines + 2).min(avail_composer);
     let has_bg_runs = !state.visible_background_runs(active_session).is_empty();
     let show_active_strip = !state.effective_steps().is_empty()
         || !state.subagents.is_empty()
         || !state.background_tasks.is_empty()
-        || has_bg_runs;
+        || has_bg_runs
+        || !state.active_runs.is_empty();
 
-    let mut root_constraints = vec![Constraint::Length(2), Constraint::Min(6)];
+    let mut root_constraints = vec![Constraint::Length(2)];
+    if show_active_bar {
+        root_constraints.push(Constraint::Length(1));
+    }
+    root_constraints.push(Constraint::Min(6));
     if !slash_matches.is_empty() {
         root_constraints.push(Constraint::Length((slash_matches.len() + 2) as u16));
     }
@@ -2859,9 +3308,17 @@ fn render_ui(f: &mut ratatui::Frame, state: &TuiState, active_session: &str) {
         .constraints(root_constraints)
         .split(area);
 
-    render_header(f, root[0], state, active_session);
+    render_header(f, root[0], state, active_session, hits);
 
-    let body_area = root[1];
+    let mut next_slot = 1usize;
+    if show_active_bar {
+        let tabs = state.active_switch_tabs(active_session);
+        render_active_bar(f, root[next_slot], state, &tabs, hits);
+        next_slot += 1;
+    }
+
+    let body_area = root[next_slot];
+    next_slot += 1;
     let show_side_panel = state.show_tasks_panel && (show_active_strip || body_area.width >= 104);
 
     if show_side_panel && body_area.width >= 96 {
@@ -2870,19 +3327,18 @@ fn render_ui(f: &mut ratatui::Frame, state: &TuiState, active_session: &str) {
             .constraints([Constraint::Min(54), Constraint::Length(38)])
             .split(body_area);
         render_feed(f, cols[0], state);
-        render_tasks_panel(f, cols[1], state, active_session);
+        render_tasks_panel(f, cols[1], state, active_session, hits);
     } else if show_side_panel && show_active_strip {
         let rows = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(8), Constraint::Min(5)])
             .split(body_area);
-        render_tasks_panel(f, rows[0], state, active_session);
+        render_tasks_panel(f, rows[0], state, active_session, hits);
         render_feed(f, rows[1], state);
     } else {
         render_feed(f, body_area, state);
     }
 
-    let mut next_slot = 2usize;
     if !slash_matches.is_empty() {
         let items: Vec<ListItem> = slash_matches
             .iter()
@@ -2923,26 +3379,55 @@ fn render_ui(f: &mut ratatui::Frame, state: &TuiState, active_session: &str) {
 
     render_composer(f, root[next_slot], state);
     next_slot += 1;
-    render_bottom_statusline(f, root[next_slot], state, active_session);
+    render_bottom_statusline(f, root[next_slot], state, active_session, hits);
 
     if state.context_modal.is_some() {
-        render_context_modal(f, area, state);
+        render_context_modal(f, area, state, hits);
     }
     if let Some(ref picker) = state.picker {
-        render_session_picker(f, area, picker, &state.active_runs, active_session);
+        render_session_picker(f, area, picker, &state.active_runs, active_session, hits);
     }
     if let Some(ref dm) = state.diff_modal {
-        render_diff_modal(f, area, dm);
+        render_diff_modal(f, area, dm, hits);
     }
     if let Some(ref tm) = state.tasks_modal {
-        render_tasks_modal(f, area, state, tm, active_session);
+        render_tasks_modal(f, area, state, tm, active_session, hits);
     }
     if let Some(ref qm) = state.question_modal {
-        render_question_modal(f, area, qm);
+        render_question_modal(f, area, qm, hits);
     }
 }
 
-fn render_header(f: &mut ratatui::Frame, area: Rect, state: &TuiState, active_session: &str) {
+fn render_close_button(f: &mut ratatui::Frame, popup_area: Rect, hits: &mut MouseHitMap) {
+    if popup_area.width < 6 || popup_area.height < 2 {
+        return;
+    }
+    let btn = Rect {
+        x: popup_area.right().saturating_sub(4),
+        y: popup_area.y,
+        width: 3,
+        height: 1,
+    };
+    f.render_widget(
+        Paragraph::new(Span::styled(
+            "×",
+            Style::default()
+                .fg(Color::LightRed)
+                .add_modifier(Modifier::BOLD),
+        ))
+        .alignment(ratatui::layout::Alignment::Center),
+        btn,
+    );
+    hits.push_modal(btn, MouseAction::CloseModal);
+}
+
+fn render_header(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    state: &TuiState,
+    active_session: &str,
+    hits: &mut MouseHitMap,
+) {
     let spin = SPINNER[state.spinner_tick % SPINNER.len()];
     let (mode_label, mode_color, cwd, model, title) = if let Some(ref s) = state.session {
         let m = match s.mode {
@@ -3001,60 +3486,237 @@ fn render_header(f: &mut ratatui::Frame, area: Rect, state: &TuiState, active_se
         "session".to_string()
     };
 
-    let mut spans = vec![
-        Span::styled(
-            " ✦ Kaede ",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
+    let mut spans: Vec<(Span<'static>, Option<MouseAction>)> = vec![
+        (
+            Span::styled(
+                " ✦ Kaede ",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            None,
         ),
-        Span::styled("│ ", Style::default().fg(Color::DarkGray)),
-        Span::styled(
-            dir_short,
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
+        (Span::styled("│ ", Style::default().fg(Color::DarkGray)), None),
+        (
+            Span::styled(
+                dir_short.to_string(),
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            None,
         ),
-        Span::styled(" │ ", Style::default().fg(Color::DarkGray)),
-        Span::styled(model, Style::default().fg(Color::Gray)),
-        Span::styled(" │ ", Style::default().fg(Color::DarkGray)),
-        Span::styled(
-            format!("[{mode_label}]"),
-            Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
+        (Span::styled(" │ ", Style::default().fg(Color::DarkGray)), None),
+        (Span::styled(model.to_string(), Style::default().fg(Color::Gray)), None),
+        (Span::styled(" │ ", Style::default().fg(Color::DarkGray)), None),
+        (
+            Span::styled(
+                format!("[{mode_label}]"),
+                Style::default().fg(mode_color).add_modifier(Modifier::BOLD),
+            ),
+            Some(MouseAction::ToggleMode),
         ),
-        Span::styled(" │ ", Style::default().fg(Color::DarkGray)),
-        status_span,
+        (Span::styled(" │ ", Style::default().fg(Color::DarkGray)), None),
+        (status_span, None),
     ];
     if !session_label.is_empty() && session_label != dir_short {
-        spans.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
-        spans.push(Span::styled(
-            session_label,
-            Style::default().fg(Color::LightCyan),
+        spans.push((Span::styled(" │ ", Style::default().fg(Color::DarkGray)), None));
+        let clipped_sess = clip_cells(&session_label, 34);
+        spans.push((
+            Span::styled(clipped_sess, Style::default().fg(Color::LightCyan)),
+            Some(MouseAction::OpenSessionPicker),
         ));
     }
     let bg_runs = state.visible_background_runs(active_session);
     if !bg_runs.is_empty() {
         let bg_label = if bg_runs.len() == 1 && bg_runs[0].total_steps > 0 {
             let pct = (bg_runs[0].done_steps * 100) / bg_runs[0].total_steps.max(1);
-            format!("bg: {}/{} ({pct}%)", bg_runs[0].done_steps, bg_runs[0].total_steps)
+            format!(
+                " bg: {}/{} ({pct}%) ",
+                bg_runs[0].done_steps, bg_runs[0].total_steps
+            )
         } else {
-            format!("bg: {} active", bg_runs.len())
+            format!(" bg: {} active ", bg_runs.len())
         };
-        spans.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
-        spans.push(Span::styled(
-            bg_label,
-            Style::default()
-                .fg(Color::Magenta)
-                .add_modifier(Modifier::BOLD),
+        spans.push((Span::styled(" │ ", Style::default().fg(Color::DarkGray)), None));
+        spans.push((
+            Span::styled(
+                bg_label,
+                Style::default()
+                    .fg(Color::White)
+                    .bg(Color::Rgb(118, 42, 128))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Some(MouseAction::OpenTasksModal),
         ));
     }
 
-    let hdr = Paragraph::new(Line::from(spans)).block(
+    let mut x = area.x;
+    let mut rendered_spans: Vec<Span<'static>> = Vec::with_capacity(spans.len());
+    for (span, action) in spans {
+        let w = span.width() as u16;
+        if let Some(act) = action
+            && x < area.right()
+            && w > 0
+        {
+            hits.push_base(
+                Rect {
+                    x,
+                    y: area.y,
+                    width: w.min(area.right().saturating_sub(x)),
+                    height: 1,
+                },
+                act,
+            );
+        }
+        x = x.saturating_add(w);
+        rendered_spans.push(span);
+    }
+
+    let hdr = Paragraph::new(Line::from(rendered_spans)).block(
         Block::default()
             .borders(Borders::BOTTOM)
             .border_style(Style::default().fg(Color::DarkGray)),
     );
     f.render_widget(hdr, area);
+}
+
+fn render_active_bar(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    state: &TuiState,
+    tabs: &[SessionTab],
+    hits: &mut MouseHitMap,
+) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let spin = SPINNER[state.spinner_tick % SPINNER.len()];
+    let bar_bg = Color::Rgb(20, 24, 32);
+    f.render_widget(
+        Paragraph::new("").style(Style::default().bg(bar_bg)),
+        area,
+    );
+
+    let all_label = " ≡ All ";
+    let all_w = span_cell_width(all_label);
+    let right_reserve = if area.width > all_w + 18 { all_w + 1 } else { 0 };
+    let usable_right = area.right().saturating_sub(right_reserve);
+
+    let mut x = area.x;
+    let prefix = " Active ";
+    let prefix_w = span_cell_width(prefix);
+    if x + prefix_w < usable_right {
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                prefix,
+                Style::default()
+                    .fg(Color::DarkGray)
+                    .bg(bar_bg)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Rect {
+                x,
+                y: area.y,
+                width: prefix_w,
+                height: 1,
+            },
+        );
+        x = x.saturating_add(prefix_w);
+    }
+
+    let mut hidden = 0usize;
+    for (idx, tab) in tabs.iter().enumerate() {
+        let (badge, ch_bg, _) = channel_badge(tab.channel);
+        let mark = if tab.is_running {
+            spin
+        } else if tab.is_current {
+            "●"
+        } else {
+            "○"
+        };
+        let progress = if tab.total_steps > 0 {
+            format!(" {}/{}", tab.done_steps, tab.total_steps)
+        } else {
+            String::new()
+        };
+        let avail = usable_right.saturating_sub(x);
+        // Reserve room for `[+N]` when there are more tabs after this one.
+        let overflow_reserve = if idx + 1 < tabs.len() { 6 } else { 0 };
+        let fixed_w = span_cell_width(&format!(" {mark} {badge} {progress} "));
+        if avail <= fixed_w + 4 + overflow_reserve {
+            hidden = tabs.len() - idx;
+            break;
+        }
+        let max_title = (avail - fixed_w - overflow_reserve).min(22) as usize;
+        let title_clip = clip_cells(&tab.title, max_title);
+        let (bg, fg) = if tab.is_current {
+            (Color::Rgb(34, 62, 82), Color::White)
+        } else if tab.is_running {
+            (ch_bg, Color::White)
+        } else {
+            (Color::Rgb(32, 36, 46), Color::Gray)
+        };
+        let pill_text = format!(" {mark} {badge} {title_clip}{progress} ");
+        let pill_w = span_cell_width(&pill_text).min(usable_right.saturating_sub(x));
+        let pill_rect = Rect {
+            x,
+            y: area.y,
+            width: pill_w,
+            height: 1,
+        };
+        let style = Style::default().fg(fg).bg(bg);
+        let style = if tab.is_current || tab.is_running {
+            style.add_modifier(Modifier::BOLD)
+        } else {
+            style
+        };
+        f.render_widget(Paragraph::new(Span::styled(pill_text, style)), pill_rect);
+        hits.push_base(pill_rect, MouseAction::SwitchSession(tab.session_id.clone()));
+        x = x.saturating_add(pill_w + 1);
+    }
+
+    if hidden > 0 && x < usable_right {
+        let more_label = format!(" +{hidden} ");
+        let more_w = span_cell_width(&more_label).min(usable_right.saturating_sub(x));
+        let more_rect = Rect {
+            x,
+            y: area.y,
+            width: more_w,
+            height: 1,
+        };
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                more_label,
+                Style::default()
+                    .fg(Color::Yellow)
+                    .bg(Color::Rgb(45, 40, 56))
+                    .add_modifier(Modifier::BOLD),
+            )),
+            more_rect,
+        );
+        hits.push_base(more_rect, MouseAction::OpenTasksModal);
+    }
+
+    if right_reserve > 0 {
+        let all_rect = Rect {
+            x: area.right().saturating_sub(all_w),
+            y: area.y,
+            width: all_w,
+            height: 1,
+        };
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                all_label,
+                Style::default()
+                    .fg(Color::LightCyan)
+                    .bg(Color::Rgb(32, 40, 54))
+                    .add_modifier(Modifier::BOLD),
+            )),
+            all_rect,
+        );
+        hits.push_base(all_rect, MouseAction::OpenSessionPicker);
+    }
 }
 
 fn render_feed(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
@@ -3449,68 +4111,229 @@ fn render_tasks_panel(
     area: Rect,
     state: &TuiState,
     active_session: &str,
+    hits: &mut MouseHitMap,
 ) {
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    let spin = SPINNER[state.spinner_tick % SPINNER.len()];
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::DarkGray))
+        .title(" Active Tasks & Sessions ");
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
 
-    // Titulo vivo de la tarea: se actualiza con el primer tool del turno y
-    // refleja lo que el agente esta haciendo ahora mismo.
-    if let Some(ref title) = state.live_task_title {
-        let clip: String = title.chars().take(area.width.saturating_sub(6) as usize).collect();
-        lines.push(Line::from(vec![
-            Span::styled(format!(" {spin} "), Style::default().fg(Color::Yellow)),
-            Span::styled(
-                clip,
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]));
-        lines.push(Line::from(""));
+    let spin = SPINNER[state.spinner_tick % SPINNER.len()];
+    let mut y = inner.y;
+    let max_y = inner.bottom();
+
+    let push_row = |f: &mut ratatui::Frame, y: &mut u16, line: Line<'static>| -> Option<Rect> {
+        if *y >= max_y {
+            return None;
+        }
+        let rect = Rect {
+            x: inner.x,
+            y: *y,
+            width: inner.width,
+            height: 1,
+        };
+        f.render_widget(Paragraph::new(line), rect);
+        *y = y.saturating_add(1);
+        Some(rect)
+    };
+
+    // Active daemon runs first so background TG/DC/CLI sessions are always one click away.
+    if !state.active_runs.is_empty() && y < max_y {
+        let header_line = Line::from(Span::styled(
+            "Active Runs (click to switch)",
+            Style::default()
+                .fg(Color::Magenta)
+                .add_modifier(Modifier::BOLD),
+        ));
+        if let Some(r) = push_row(f, &mut y, header_line) {
+            hits.push_base(r, MouseAction::OpenTasksModal);
+        }
+
+        let max_runs = if inner.height <= 8 { 3 } else { 8 };
+        let shown = state.active_runs.len().min(max_runs);
+        for run in state.active_runs.iter().take(shown) {
+            if y >= max_y {
+                break;
+            }
+            let is_cur = run.session_id == active_session;
+            let (badge, ch_bg, _) = channel_badge(run.origin_channel);
+            let progress = if run.total_steps > 0 {
+                let pct = (run.done_steps * 100) / run.total_steps.max(1);
+                format!("{}/{} ({pct}%)", run.done_steps, run.total_steps)
+            } else if let Some(ref tool) = run.active_tool {
+                short_tool_name(tool)
+            } else {
+                "running".to_string()
+            };
+            let prefix_w = badge.len() + progress.len() + 7;
+            let max_title = (inner.width as usize).saturating_sub(prefix_w).max(6);
+            let title_clip = clip_cells(&run.title, max_title);
+            let marker = if is_cur { "▸" } else { spin };
+            let row_bg = if is_cur {
+                Color::Rgb(30, 52, 70)
+            } else {
+                Color::Reset
+            };
+            let row_line = Line::from(vec![
+                Span::styled(
+                    format!(" {marker} "),
+                    Style::default()
+                        .fg(if is_cur { Color::Cyan } else { Color::Magenta })
+                        .bg(row_bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(" {badge} "),
+                    Style::default()
+                        .fg(Color::White)
+                        .bg(ch_bg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(" {title_clip}"),
+                    Style::default()
+                        .fg(Color::White)
+                        .bg(row_bg)
+                        .add_modifier(if is_cur {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                ),
+                Span::styled(
+                    format!(" [{progress}]"),
+                    Style::default().fg(Color::Yellow).bg(row_bg),
+                ),
+            ]);
+            if let Some(r) = push_row(f, &mut y, row_line) {
+                hits.push_base(r, MouseAction::SwitchSession(run.session_id.clone()));
+            }
+            if y < max_y {
+                let sub_txt = run
+                    .active_step_title
+                    .as_deref()
+                    .or(run.active_tool.as_deref());
+                if let Some(sub) = sub_txt {
+                    let sub_clip = clip_cells(sub, (inner.width as usize).saturating_sub(4));
+                    let sub_line = Line::from(Span::styled(
+                        format!("    {sub_clip}"),
+                        Style::default().fg(Color::DarkGray).bg(row_bg),
+                    ));
+                    if let Some(r) = push_row(f, &mut y, sub_line) {
+                        hits.push_base(r, MouseAction::SwitchSession(run.session_id.clone()));
+                    }
+                }
+            }
+        }
+        if state.active_runs.len() > shown && y < max_y {
+            let more = state.active_runs.len() - shown;
+            if let Some(r) = push_row(
+                f,
+                &mut y,
+                Line::from(Span::styled(
+                    format!("  … +{more} more (click for /tasks)"),
+                    Style::default().fg(Color::LightMagenta),
+                )),
+            ) {
+                hits.push_base(r, MouseAction::OpenTasksModal);
+            }
+        }
+        if y < max_y {
+            let _ = push_row(f, &mut y, Line::from(""));
+        }
+    }
+
+    // Live task title for the currently viewed session.
+    if let Some(ref title) = state.live_task_title
+        && y < max_y
+    {
+        let clip = clip_cells(title, (inner.width as usize).saturating_sub(4));
+        let _ = push_row(
+            f,
+            &mut y,
+            Line::from(vec![
+                Span::styled(format!(" {spin} "), Style::default().fg(Color::Yellow)),
+                Span::styled(
+                    clip,
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]),
+        );
+        if y < max_y {
+            let _ = push_row(f, &mut y, Line::from(""));
+        }
     }
 
     let steps = state.effective_steps();
-    if !steps.is_empty() {
+    if !steps.is_empty() && y < max_y {
         let stats = kaede_core::steps::tree_stats(steps);
         let total = stats.total;
         let done = stats.done;
         let pct = (done * 100) / total.max(1);
-        let bar_w = area.width.saturating_sub(14).clamp(6, 22) as usize;
+        let bar_w = inner.width.saturating_sub(14).clamp(6, 22) as usize;
         let filled = (done * bar_w) / total.max(1);
         let bar = format!("{}{}", "█".repeat(filled), "░".repeat(bar_w - filled));
 
-        lines.push(Line::from(vec![
-            Span::styled("[", Style::default().fg(Color::DarkGray)),
-            Span::styled(bar, Style::default().fg(Color::Cyan)),
-            Span::styled(
-                format!("] {done}/{total} ({pct}%)"),
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]));
-        if stats.subtask_total > 0 {
-            lines.push(Line::from(Span::styled(
-                format!(
-                    " {}/{} principales · {}/{} subtareas",
-                    stats.root_done, stats.root_total, stats.subtask_done, stats.subtask_total
+        let _ = push_row(
+            f,
+            &mut y,
+            Line::from(vec![
+                Span::styled("[", Style::default().fg(Color::DarkGray)),
+                Span::styled(bar, Style::default().fg(Color::Cyan)),
+                Span::styled(
+                    format!("] {done}/{total} ({pct}%)"),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
                 ),
-                Style::default().fg(Color::DarkGray),
-            )));
+            ]),
+        );
+        if stats.subtask_total > 0 && y < max_y {
+            let _ = push_row(
+                f,
+                &mut y,
+                Line::from(Span::styled(
+                    format!(
+                        " {}/{} principales · {}/{} subtareas",
+                        stats.root_done, stats.root_total, stats.subtask_done, stats.subtask_total
+                    ),
+                    Style::default().fg(Color::DarkGray),
+                )),
+            );
         }
-        lines.push(Line::from(""));
+        if y < max_y {
+            let _ = push_row(f, &mut y, Line::from(""));
+        }
 
         let flat_rows = flatten_tui_tree_rows(steps);
-        let dyn_window = ((area.height as usize).saturating_sub(8)).max(STEP_WINDOW);
+        let dyn_window = (max_y.saturating_sub(y) as usize)
+            .saturating_sub(2)
+            .max(1)
+            .min(STEP_WINDOW);
         let (window, hidden_before, hidden_after) =
             slice_window_by_status(&flat_rows, dyn_window, |r| r.status);
-        if hidden_before > 0 {
-            lines.push(Line::from(Span::styled(
-                format!("  … {hidden_before} nodo(s) anteriores"),
-                Style::default().fg(Color::DarkGray),
-            )));
+        if hidden_before > 0 && y < max_y {
+            let _ = push_row(
+                f,
+                &mut y,
+                Line::from(Span::styled(
+                    format!("  … {hidden_before} nodo(s) anteriores"),
+                    Style::default().fg(Color::DarkGray),
+                )),
+            );
         }
         for row in window {
+            if y >= max_y {
+                break;
+            }
             let (icon, col, txt_style) = match row.status {
                 StepStatus::Done => (
                     "✓".to_string(),
@@ -3533,7 +4356,11 @@ fn render_tasks_panel(
                 StepStatus::Pending => (
                     "○".to_string(),
                     Color::DarkGray,
-                    Style::default().fg(if row.depth == 0 { Color::Gray } else { Color::DarkGray }),
+                    Style::default().fg(if row.depth == 0 {
+                        Color::Gray
+                    } else {
+                        Color::DarkGray
+                    }),
                 ),
                 StepStatus::Skipped => (
                     "–".to_string(),
@@ -3546,34 +4373,56 @@ fn render_tasks_panel(
                     Style::default().fg(Color::Red),
                 ),
             };
-            lines.push(Line::from(vec![
-                Span::styled(row.indent_prefix.clone(), Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    format!("{icon} "),
-                    Style::default().fg(col).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(row.title.clone(), txt_style),
-            ]));
+            let title_room = (inner.width as usize)
+                .saturating_sub(span_cell_width(&row.indent_prefix) as usize + 2)
+                .max(4);
+            let _ = push_row(
+                f,
+                &mut y,
+                Line::from(vec![
+                    Span::styled(row.indent_prefix.clone(), Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        format!("{icon} "),
+                        Style::default().fg(col).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(clip_cells(&row.title, title_room), txt_style),
+                ]),
+            );
         }
-        if hidden_after > 0 {
-            lines.push(Line::from(Span::styled(
-                format!("  … {hidden_after} nodo(s) siguientes (/tasks)"),
-                Style::default().fg(Color::DarkGray),
-            )));
+        if hidden_after > 0 && y < max_y {
+            if let Some(r) = push_row(
+                f,
+                &mut y,
+                Line::from(Span::styled(
+                    format!("  … {hidden_after} nodo(s) siguientes (/tasks)"),
+                    Style::default().fg(Color::DarkGray),
+                )),
+            ) {
+                hits.push_base(r, MouseAction::OpenTasksModal);
+            }
         }
     }
 
-    if !state.subagents.is_empty() {
-        if !lines.is_empty() {
-            lines.push(Line::from(""));
+    if !state.subagents.is_empty() && y < max_y {
+        if y > inner.y {
+            let _ = push_row(f, &mut y, Line::from(""));
         }
-        lines.push(Line::from(Span::styled(
-            "Subagents",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )));
+        if let Some(r) = push_row(
+            f,
+            &mut y,
+            Line::from(Span::styled(
+                "Subagents",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )),
+        ) {
+            hits.push_base(r, MouseAction::OpenTasksModal);
+        }
         for sub in state.subagents.iter().take(6) {
+            if y >= max_y {
+                break;
+            }
             let (sym, col) = match sub.status {
                 SubagentStatus::Running => (spin, Color::Yellow),
                 SubagentStatus::Waiting | SubagentStatus::Completed => ("✓", Color::Green),
@@ -3584,28 +4433,43 @@ fn render_tasks_panel(
             } else {
                 ""
             };
-            lines.push(Line::from(vec![
-                Span::styled(format!(" {sym} "), Style::default().fg(col)),
-                Span::styled(sub.role.clone(), Style::default().fg(Color::White)),
-                Span::styled(
-                    format!(" ({}){wt}", sub.type_name),
-                    Style::default().fg(Color::DarkGray),
-                ),
-            ]));
+            let label = clip_cells(
+                &format!("{} ({}){wt}", sub.role, sub.type_name),
+                (inner.width as usize).saturating_sub(3),
+            );
+            if let Some(r) = push_row(
+                f,
+                &mut y,
+                Line::from(vec![
+                    Span::styled(format!(" {sym} "), Style::default().fg(col)),
+                    Span::styled(label, Style::default().fg(Color::White)),
+                ]),
+            ) {
+                hits.push_base(r, MouseAction::OpenTasksModal);
+            }
         }
     }
 
-    if !state.background_tasks.is_empty() {
-        if !lines.is_empty() {
-            lines.push(Line::from(""));
+    if !state.background_tasks.is_empty() && y < max_y {
+        if y > inner.y {
+            let _ = push_row(f, &mut y, Line::from(""));
         }
-        lines.push(Line::from(Span::styled(
-            "Background Jobs",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )));
+        if let Some(r) = push_row(
+            f,
+            &mut y,
+            Line::from(Span::styled(
+                "Background Jobs",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )),
+        ) {
+            hits.push_base(r, MouseAction::OpenTasksModal);
+        }
         for job in state.background_tasks.iter().take(6) {
+            if y >= max_y {
+                break;
+            }
             let (sym, col, tag) = if job.running {
                 (spin, Color::Yellow, format!("{}s", job.elapsed_secs))
             } else {
@@ -3616,73 +4480,45 @@ fn render_tasks_panel(
                     format!("exit={code}"),
                 )
             };
-            let cmd_preview: String = job.command.chars().take(24).collect();
-            lines.push(Line::from(vec![
-                Span::styled(format!(" {sym} "), Style::default().fg(col)),
-                Span::styled(cmd_preview, Style::default().fg(Color::White)),
-                Span::styled(format!(" ({tag})"), Style::default().fg(Color::DarkGray)),
-            ]));
-        }
-    }
-
-    let bg_runs = state.visible_background_runs(active_session);
-    if !bg_runs.is_empty() {
-        if !lines.is_empty() {
-            lines.push(Line::from(""));
-        }
-        lines.push(Line::from(Span::styled(
-            "Background Sessions (/tasks)",
-            Style::default()
-                .fg(Color::Magenta)
-                .add_modifier(Modifier::BOLD),
-        )));
-        for run in bg_runs.iter().take(5) {
-            let progress = if run.total_steps > 0 {
-                let pct = (run.done_steps * 100) / run.total_steps.max(1);
-                format!("{}/{} ({pct}%)", run.done_steps, run.total_steps)
-            } else if let Some(ref tool) = run.active_tool {
-                short_tool_name(tool)
-            } else {
-                "running".to_string()
-            };
-            let title_clip: String = run.title.chars().take(18).collect();
-            lines.push(Line::from(vec![
-                Span::styled(format!(" {spin} "), Style::default().fg(Color::Magenta)),
-                Span::styled(title_clip, Style::default().fg(Color::White)),
-                Span::styled(format!(" [{progress}]"), Style::default().fg(Color::Yellow)),
-            ]));
-            if let Some(ref step) = run.active_step_title {
-                let st_clip: String = step.chars().take(28).collect();
-                lines.push(Line::from(Span::styled(
-                    format!("   {st_clip}"),
-                    Style::default().fg(Color::DarkGray),
-                )));
+            let cmd_preview = clip_cells(
+                &job.command,
+                (inner.width as usize).saturating_sub(tag.len() + 7).max(6),
+            );
+            if let Some(r) = push_row(
+                f,
+                &mut y,
+                Line::from(vec![
+                    Span::styled(format!(" {sym} "), Style::default().fg(col)),
+                    Span::styled(cmd_preview, Style::default().fg(Color::White)),
+                    Span::styled(format!(" ({tag})"), Style::default().fg(Color::DarkGray)),
+                ]),
+            ) {
+                hits.push_base(r, MouseAction::OpenTasksModal);
             }
         }
     }
 
-    if lines.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "No active steps or background jobs.",
-            Style::default().fg(Color::DarkGray),
-        )));
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "/tasks manager • /diff changes • /resume switch",
-            Style::default().fg(Color::DarkGray),
-        )));
-    }
-
-    let panel = Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(Color::DarkGray))
-                .title(" Active Tasks & Progress "),
+    if y == inner.y {
+        let _ = push_row(
+            f,
+            &mut y,
+            Line::from(Span::styled(
+                "No active steps or background jobs.",
+                Style::default().fg(Color::DarkGray),
+            )),
         );
-    f.render_widget(panel, area);
+        let _ = push_row(f, &mut y, Line::from(""));
+        if let Some(r) = push_row(
+            f,
+            &mut y,
+            Line::from(Span::styled(
+                "/tasks manager • /resume switch",
+                Style::default().fg(Color::DarkGray),
+            )),
+        ) {
+            hits.push_base(r, MouseAction::OpenSessionPicker);
+        }
+    }
 }
 
 /// Pinta la tira de adjuntos pendientes: una tarjeta por archivo con preview
@@ -3898,14 +4734,18 @@ fn render_bottom_statusline(
     area: Rect,
     state: &TuiState,
     active_session: &str,
+    hits: &mut MouseHitMap,
 ) {
     let spin = SPINNER[state.spinner_tick % SPINNER.len()];
-    let mut parts: Vec<Span<'static>> = vec![Span::raw(" ")];
+    let mut parts: Vec<(Span<'static>, Option<MouseAction>)> = vec![(Span::raw(" "), None)];
 
     if !state.connected {
-        parts.push(Span::styled(
-            format!("{spin} RECONNECTING"),
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        parts.push((
+            Span::styled(
+                format!("{spin} RECONNECTING"),
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            ),
+            None,
         ));
     } else if state.running {
         let what = state
@@ -3913,14 +4753,20 @@ fn render_bottom_statusline(
             .as_deref()
             .map(|t| format!("{spin} {}", short_tool_name(t)))
             .unwrap_or_else(|| format!("{spin} WORKING"));
-        parts.push(Span::styled(
-            what,
-            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        parts.push((
+            Span::styled(
+                what,
+                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            ),
+            None,
         ));
     } else {
-        parts.push(Span::styled(
-            "● READY",
-            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+        parts.push((
+            Span::styled(
+                "● READY",
+                Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+            ),
+            None,
         ));
     }
 
@@ -3929,14 +4775,17 @@ fn render_bottom_statusline(
         let cache_pct = s.usage.last_cache_hit_ratio() * 100.0;
         let is_legacy = s.usage.last_context_tokens == 0 && s.usage.total_prompt_tokens() > 0;
 
-        parts.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
+        parts.push((Span::styled(" │ ", Style::default().fg(Color::DarkGray)), None));
         if is_legacy {
-            parts.push(Span::styled(
-                format!(
-                    "prompt {} (cache {cache_pct:.1}%)",
-                    format_tokens(s.usage.total_prompt_tokens())
+            parts.push((
+                Span::styled(
+                    format!(
+                        "prompt {} (cache {cache_pct:.1}%)",
+                        format_tokens(s.usage.total_prompt_tokens())
+                    ),
+                    Style::default().fg(Color::LightCyan),
                 ),
-                Style::default().fg(Color::LightCyan),
+                Some(MouseAction::OpenContextModal),
             ));
         } else {
             let active_ctx = s.usage.last_context_tokens;
@@ -3955,13 +4804,16 @@ fn render_bottom_statusline(
             } else {
                 String::new()
             };
-            parts.push(Span::styled(
-                format!(
-                    "[{bar}] {}/{} ({ctx_pct:.1}%{cache_note})",
-                    format_tokens(active_ctx),
-                    format_tokens(max_ctx)
+            parts.push((
+                Span::styled(
+                    format!(
+                        "[{bar}] {}/{} ({ctx_pct:.1}%{cache_note})",
+                        format_tokens(active_ctx),
+                        format_tokens(max_ctx)
+                    ),
+                    Style::default().fg(if ctx_pct > 75.0 { Color::Yellow } else { Color::LightCyan }),
                 ),
-                Style::default().fg(if ctx_pct > 75.0 { Color::Yellow } else { Color::LightCyan }),
+                Some(MouseAction::OpenContextModal),
             ));
         }
     }
@@ -3969,10 +4821,13 @@ fn render_bottom_statusline(
     let steps = state.effective_steps();
     if !steps.is_empty() {
         let stats = kaede_core::steps::tree_stats(steps);
-        parts.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
-        parts.push(Span::styled(
-            format!("steps {}/{}", stats.done, stats.total),
-            Style::default().fg(Color::Cyan),
+        parts.push((Span::styled(" │ ", Style::default().fg(Color::DarkGray)), None));
+        parts.push((
+            Span::styled(
+                format!("steps {}/{}", stats.done, stats.total),
+                Style::default().fg(Color::Cyan),
+            ),
+            Some(MouseAction::OpenTasksModal),
         ));
     }
     let running_subs = state
@@ -3981,10 +4836,13 @@ fn render_bottom_statusline(
         .filter(|s| s.status == SubagentStatus::Running)
         .count();
     if running_subs > 0 {
-        parts.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
-        parts.push(Span::styled(
-            format!("{running_subs} subagent"),
-            Style::default().fg(Color::Yellow),
+        parts.push((Span::styled(" │ ", Style::default().fg(Color::DarkGray)), None));
+        parts.push((
+            Span::styled(
+                format!("{running_subs} subagent"),
+                Style::default().fg(Color::Yellow),
+            ),
+            Some(MouseAction::OpenTasksModal),
         ));
     }
     let running_jobs = state
@@ -3993,23 +4851,29 @@ fn render_bottom_statusline(
         .filter(|j| j.running)
         .count();
     if running_jobs > 0 {
-        parts.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
-        parts.push(Span::styled(
-            format!("{running_jobs} bg"),
-            Style::default().fg(Color::Green),
+        parts.push((Span::styled(" │ ", Style::default().fg(Color::DarkGray)), None));
+        parts.push((
+            Span::styled(
+                format!("{running_jobs} bg"),
+                Style::default().fg(Color::Green),
+            ),
+            Some(MouseAction::OpenTasksModal),
         ));
     }
     let bg_sessions = state.visible_background_runs(active_session).len();
     if bg_sessions > 0 {
-        parts.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
-        parts.push(Span::styled(
-            format!(
-                "{bg_sessions} bg session{}",
-                if bg_sessions == 1 { "" } else { "s" }
+        parts.push((Span::styled(" │ ", Style::default().fg(Color::DarkGray)), None));
+        parts.push((
+            Span::styled(
+                format!(
+                    "{bg_sessions} bg session{}",
+                    if bg_sessions == 1 { "" } else { "s" }
+                ),
+                Style::default()
+                    .fg(Color::Magenta)
+                    .add_modifier(Modifier::BOLD),
             ),
-            Style::default()
-                .fg(Color::Magenta)
-                .add_modifier(Modifier::BOLD),
+            Some(MouseAction::OpenTasksModal),
         ));
     }
 
@@ -4018,12 +4882,45 @@ fn render_bottom_statusline(
     } else {
         "^O details"
     };
-    parts.push(Span::styled(
-        format!(" │ /context · {traj_hint} · ^T"),
-        Style::default().fg(Color::DarkGray),
+    parts.push((Span::styled(" │ ", Style::default().fg(Color::DarkGray)), None));
+    parts.push((
+        Span::styled("/context", Style::default().fg(Color::DarkGray)),
+        Some(MouseAction::OpenContextModal),
+    ));
+    parts.push((Span::styled(" · ", Style::default().fg(Color::DarkGray)), None));
+    parts.push((
+        Span::styled(traj_hint, Style::default().fg(Color::DarkGray)),
+        Some(MouseAction::ToggleReasoning),
+    ));
+    parts.push((Span::styled(" · ", Style::default().fg(Color::DarkGray)), None));
+    parts.push((
+        Span::styled("^T", Style::default().fg(Color::DarkGray)),
+        Some(MouseAction::ToggleTasksPanel),
     ));
 
-    f.render_widget(Paragraph::new(Line::from(parts)), area);
+    let mut x = area.x;
+    let mut rendered: Vec<Span<'static>> = Vec::with_capacity(parts.len());
+    for (span, action) in parts {
+        let w = span.width() as u16;
+        if let Some(act) = action
+            && x < area.right()
+            && w > 0
+        {
+            hits.push_base(
+                Rect {
+                    x,
+                    y: area.y,
+                    width: w.min(area.right().saturating_sub(x)),
+                    height: 1,
+                },
+                act,
+            );
+        }
+        x = x.saturating_add(w);
+        rendered.push(span);
+    }
+
+    f.render_widget(Paragraph::new(Line::from(rendered)), area);
 }
 
 fn short_tool_name(name: &str) -> String {
@@ -4440,9 +5337,15 @@ fn render_expanded_trajectory(lines: &mut Vec<Line<'static>>, slice: &[UiEntry])
     }
 }
 
-fn render_context_modal(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
+fn render_context_modal(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    state: &TuiState,
+    hits: &mut MouseHitMap,
+) {
     let popup_area = centered_rect(76, 62, area);
     f.render_widget(Clear, popup_area);
+    hits.set_modal(popup_area, true);
 
     let max_ctx = state.context_window_tokens.max(1);
     let mut lines = Vec::new();
@@ -4547,6 +5450,7 @@ fn render_context_modal(f: &mut ratatui::Frame, area: Rect, state: &TuiState) {
                 .title(" Context & Cache Telemetry (/context • q/Esc close) "),
         );
     f.render_widget(modal, popup_area);
+    render_close_button(f, popup_area, hits);
 }
 
 fn render_session_picker(
@@ -4555,9 +5459,11 @@ fn render_session_picker(
     picker: &SessionPickerState,
     active_runs: &[ActiveRunInfo],
     active_session: &str,
+    hits: &mut MouseHitMap,
 ) {
     let popup_area = centered_rect(80, 68, area);
     f.render_widget(Clear, popup_area);
+    hits.set_modal(popup_area, true);
 
     let rows = Layout::default()
         .direction(Direction::Vertical)
@@ -4578,11 +5484,20 @@ fn render_session_picker(
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(Color::Cyan))
-            .title(" Resume Session — live attach without interrupting (Enter resume • N new • Esc close) "),
+            .title(" Resume Session — click or Enter to switch (N new • Esc close) "),
     );
     f.render_widget(filter_box, rows[0]);
+    render_close_button(f, rows[0], hits);
 
     let filtered = picker.filtered();
+    let list_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::DarkGray));
+    let list_inner = list_block.inner(rows[1]);
+    let viewport_h = list_inner.height as usize;
+    let offset = picker_scroll_offset(picker.selected, filtered.len(), viewport_h);
+
     let items: Vec<ListItem> = filtered
         .iter()
         .enumerate()
@@ -4590,7 +5505,18 @@ fn render_session_picker(
             let is_sel = idx == picker.selected;
             let live_run = active_runs.iter().find(|r| r.session_id == s.id);
             let active_mark = if s.id == active_session { "* " } else { "  " };
-            let run_tag = if live_run.is_some() { "[RUN] " } else { "      " };
+            let run_span = if let Some(r) = live_run {
+                let (badge, bg, _) = channel_badge(r.origin_channel);
+                Span::styled(
+                    format!(" {badge} "),
+                    Style::default()
+                        .fg(Color::White)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::raw("    ")
+            };
             let task_tag = if s.steps.is_empty() {
                 "-".to_string()
             } else {
@@ -4608,27 +5534,43 @@ fn render_session_picker(
             } else {
                 Style::default().fg(Color::Gray)
             };
-            ListItem::new(Line::from(Span::styled(
-                format!(
-                    "{active_mark}{run_tag}{:<18} │ msgs={:<3} │ tasks={:<10} │ [{}] │ {}",
-                    s.id,
-                    s.message_count,
-                    task_tag,
-                    s.mode.as_str(),
-                    s.title
+            ListItem::new(Line::from(vec![
+                Span::styled(active_mark, style),
+                run_span,
+                Span::styled(
+                    format!(
+                        " {:<18} │ msgs={:<3} │ tasks={:<10} │ [{}] │ {}",
+                        s.id,
+                        s.message_count,
+                        task_tag,
+                        s.mode.as_str(),
+                        s.title
+                    ),
+                    style,
                 ),
-                style,
-            )))
+            ]))
         })
         .collect();
 
-    let modal = List::new(items).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(Color::DarkGray)),
-    );
-    f.render_widget(modal, rows[1]);
+    let mut list_state = ListState::default()
+        .with_offset(offset)
+        .with_selected(if filtered.is_empty() {
+            None
+        } else {
+            Some(picker.selected.min(filtered.len() - 1))
+        });
+    let modal = List::new(items).block(list_block);
+    f.render_stateful_widget(modal, rows[1], &mut list_state);
+
+    for (vis_idx, s) in filtered.iter().skip(offset).take(viewport_h).enumerate() {
+        let row_rect = Rect {
+            x: list_inner.x,
+            y: list_inner.y + vis_idx as u16,
+            width: list_inner.width,
+            height: 1,
+        };
+        hits.push_modal(row_rect, MouseAction::SwitchSession(s.id.clone()));
+    }
 
     let preview_lines = if let Some(sel) = filtered.get(picker.selected) {
         let live_note = active_runs
@@ -4644,7 +5586,7 @@ fn render_session_picker(
             })
             .unwrap_or_default();
         let task_line = if sel.steps.is_empty() {
-            "Tasks: none — Enter attaches to this view cleanly.".to_string()
+            "Tasks: none — Click or Enter attaches to this view cleanly.".to_string()
         } else {
             let summary: Vec<String> = sel
                 .steps
@@ -4677,9 +5619,15 @@ fn render_session_picker(
     f.render_widget(preview, rows[2]);
 }
 
-fn render_diff_modal(f: &mut ratatui::Frame, area: Rect, dm: &DiffModalState) {
+fn render_diff_modal(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    dm: &DiffModalState,
+    hits: &mut MouseHitMap,
+) {
     let popup_area = centered_rect(86, 80, area);
     f.render_widget(Clear, popup_area);
+    hits.set_modal(popup_area, true);
     let lines = render_diff(&dm.diff_text);
     let view = Paragraph::new(lines)
         .scroll((dm.scroll, 0))
@@ -4689,9 +5637,10 @@ fn render_diff_modal(f: &mut ratatui::Frame, area: Rect, dm: &DiffModalState) {
                 .borders(Borders::ALL)
                 .border_type(BorderType::Rounded)
                 .border_style(Style::default().fg(Color::Cyan))
-                .title(" Workspace Diff (/diff • ↑/↓ scroll • q/Esc close) "),
+                .title(" Workspace Diff (/diff • wheel/↑↓ scroll • q/Esc close) "),
         );
     f.render_widget(view, popup_area);
+    render_close_button(f, popup_area, hits);
 }
 
 fn render_tasks_modal(
@@ -4700,30 +5649,79 @@ fn render_tasks_modal(
     state: &TuiState,
     tm: &TasksModalState,
     active_session: &str,
+    hits: &mut MouseHitMap,
 ) {
-    let popup_area = centered_rect(78, 66, area);
+    let popup_area = centered_rect(82, 70, area);
     f.render_widget(Clear, popup_area);
-    let mut lines = Vec::new();
+    hits.set_modal(popup_area, true);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Cyan))
+        .title(" Tasks & Active Sessions (click row switch • [Stop/Kill] • q/Esc close) ");
+    let inner = block.inner(popup_area);
+    f.render_widget(block, popup_area);
+    render_close_button(f, popup_area, hits);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let spin = SPINNER[state.spinner_tick % SPINNER.len()];
+    let mut y = inner.y;
+    let max_y = inner.bottom();
     let mut idx = 0usize;
 
-    let bg_runs = state.visible_background_runs(active_session);
-    if !bg_runs.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "Background Active Sessions (Enter switch • K abort)",
+    let push_row = |f: &mut ratatui::Frame, y: &mut u16, line: Line<'static>| -> Option<Rect> {
+        if *y >= max_y {
+            return None;
+        }
+        let rect = Rect {
+            x: inner.x,
+            y: *y,
+            width: inner.width,
+            height: 1,
+        };
+        f.render_widget(Paragraph::new(line), rect);
+        *y = y.saturating_add(1);
+        Some(rect)
+    };
+
+    let _ = push_row(
+        f,
+        &mut y,
+        Line::from(Span::styled(
+            "Active Sessions Across All Channels (click to switch • [Stop] abort)",
             Style::default()
                 .fg(Color::Magenta)
                 .add_modifier(Modifier::BOLD),
-        )));
-        for run in bg_runs {
+        )),
+    );
+    if state.active_runs.is_empty() {
+        let _ = push_row(
+            f,
+            &mut y,
+            Line::from(Span::styled(
+                "  (no live runs right now)",
+                Style::default().fg(Color::DarkGray),
+            )),
+        );
+    } else {
+        for run in &state.active_runs {
+            if y >= max_y {
+                break;
+            }
             let sel = idx == tm.cursor;
-            let style = if sel {
-                Style::default()
-                    .bg(Color::Rgb(35, 58, 74))
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD)
+            let is_cur = run.session_id == active_session;
+            let (badge, ch_bg, _) = channel_badge(run.origin_channel);
+            let bg = if sel {
+                Color::Rgb(35, 58, 74)
+            } else if is_cur {
+                Color::Rgb(26, 40, 52)
             } else {
-                Style::default().fg(Color::Gray)
+                Color::Reset
             };
+            let fg = if sel { Color::White } else { Color::Gray };
             let pct_str = if run.total_steps > 0 {
                 let pct = (run.done_steps * 100) / run.total_steps.max(1);
                 format!("{}/{} ({pct}%)", run.done_steps, run.total_steps)
@@ -4735,39 +5733,271 @@ fn render_tasks_modal(
                 .as_deref()
                 .or(run.active_tool.as_deref())
                 .unwrap_or("working");
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "  [session] {} ({}) • {pct_str} • {step_str}",
-                    run.title, run.session_id
-                ),
-                style,
-            )));
+            let stop_label = " ■ Stop ";
+            let stop_w = span_cell_width(stop_label);
+            let body_w = inner.width.saturating_sub(stop_w + 1);
+            let mark = if is_cur { "▸" } else { spin };
+            let body_text = clip_cells(
+                &format!("{} ({}) • {pct_str} • {step_str}", run.title, run.session_id),
+                body_w.saturating_sub(badge.len() as u16 + 6) as usize,
+            );
+            let row_rect = Rect {
+                x: inner.x,
+                y,
+                width: body_w,
+                height: 1,
+            };
+            f.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(
+                        format!(" {mark} "),
+                        Style::default()
+                            .fg(if is_cur { Color::Cyan } else { Color::Magenta })
+                            .bg(bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(" {badge} "),
+                        Style::default()
+                            .fg(Color::White)
+                            .bg(ch_bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(" {body_text}"),
+                        Style::default().fg(fg).bg(bg).add_modifier(if sel {
+                            Modifier::BOLD
+                        } else {
+                            Modifier::empty()
+                        }),
+                    ),
+                ]))
+                .style(Style::default().bg(bg)),
+                row_rect,
+            );
+            hits.push_modal(row_rect, MouseAction::SwitchSession(run.session_id.clone()));
+
+            if inner.width > stop_w + 12 {
+                let stop_rect = Rect {
+                    x: inner.right().saturating_sub(stop_w),
+                    y,
+                    width: stop_w,
+                    height: 1,
+                };
+                f.render_widget(
+                    Paragraph::new(Span::styled(
+                        stop_label,
+                        Style::default()
+                            .fg(Color::White)
+                            .bg(Color::Rgb(145, 42, 48))
+                            .add_modifier(Modifier::BOLD),
+                    )),
+                    stop_rect,
+                );
+                hits.push_modal(stop_rect, MouseAction::AbortSession(run.session_id.clone()));
+            }
+            y = y.saturating_add(1);
             idx += 1;
         }
-        lines.push(Line::from(""));
     }
 
-    lines.push(Line::from(Span::styled(
-        "Checklist Steps",
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD),
-    )));
+    if y < max_y {
+        let _ = push_row(f, &mut y, Line::from(""));
+    }
+    if y < max_y {
+        let _ = push_row(
+            f,
+            &mut y,
+            Line::from(Span::styled(
+                "Subagents & Background Jobs (click [Kill] or press K)",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )),
+        );
+    }
+    if state.subagents.is_empty() && state.background_tasks.is_empty() {
+        let _ = push_row(
+            f,
+            &mut y,
+            Line::from(Span::styled(
+                "  (none in current session)",
+                Style::default().fg(Color::DarkGray),
+            )),
+        );
+    }
+    for sub in &state.subagents {
+        if y >= max_y {
+            break;
+        }
+        let sel = idx == tm.cursor;
+        let bg = if sel {
+            Color::Rgb(35, 58, 74)
+        } else {
+            Color::Reset
+        };
+        let kill_label = " × Kill ";
+        let kill_w = span_cell_width(kill_label);
+        let body_w = inner.width.saturating_sub(kill_w + 1);
+        let label = clip_cells(
+            &format!(
+                "  [subagent] {} ({}) • {:?} • {} [{}]",
+                sub.id, sub.role, sub.status, sub.workdir, sub.workspace
+            ),
+            body_w as usize,
+        );
+        let row_rect = Rect {
+            x: inner.x,
+            y,
+            width: body_w,
+            height: 1,
+        };
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                label,
+                Style::default()
+                    .fg(if sel { Color::White } else { Color::Gray })
+                    .bg(bg),
+            ))
+            .style(Style::default().bg(bg)),
+            row_rect,
+        );
+        if inner.width > kill_w + 12 {
+            let kill_rect = Rect {
+                x: inner.right().saturating_sub(kill_w),
+                y,
+                width: kill_w,
+                height: 1,
+            };
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    kill_label,
+                    Style::default()
+                        .fg(Color::White)
+                        .bg(Color::Rgb(145, 42, 48))
+                        .add_modifier(Modifier::BOLD),
+                )),
+                kill_rect,
+            );
+            hits.push_modal(
+                kill_rect,
+                MouseAction::KillTask {
+                    kind: "subagent",
+                    id: sub.id.clone(),
+                },
+            );
+        }
+        y = y.saturating_add(1);
+        idx += 1;
+    }
+    for job in &state.background_tasks {
+        if y >= max_y {
+            break;
+        }
+        let sel = idx == tm.cursor;
+        let bg = if sel {
+            Color::Rgb(35, 58, 74)
+        } else {
+            Color::Reset
+        };
+        let kill_label = " × Kill ";
+        let kill_w = span_cell_width(kill_label);
+        let body_w = inner.width.saturating_sub(kill_w + 1);
+        let label = clip_cells(
+            &format!(
+                "  [job] {} • running={} ({}s) • {}",
+                job.id, job.running, job.elapsed_secs, job.command
+            ),
+            body_w as usize,
+        );
+        let row_rect = Rect {
+            x: inner.x,
+            y,
+            width: body_w,
+            height: 1,
+        };
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                label,
+                Style::default()
+                    .fg(if sel { Color::White } else { Color::Gray })
+                    .bg(bg),
+            ))
+            .style(Style::default().bg(bg)),
+            row_rect,
+        );
+        if inner.width > kill_w + 12 {
+            let kill_rect = Rect {
+                x: inner.right().saturating_sub(kill_w),
+                y,
+                width: kill_w,
+                height: 1,
+            };
+            f.render_widget(
+                Paragraph::new(Span::styled(
+                    kill_label,
+                    Style::default()
+                        .fg(Color::White)
+                        .bg(Color::Rgb(145, 42, 48))
+                        .add_modifier(Modifier::BOLD),
+                )),
+                kill_rect,
+            );
+            hits.push_modal(
+                kill_rect,
+                MouseAction::KillTask {
+                    kind: "job",
+                    id: job.id.clone(),
+                },
+            );
+        }
+        y = y.saturating_add(1);
+        idx += 1;
+    }
+
+    if y < max_y {
+        let _ = push_row(f, &mut y, Line::from(""));
+    }
+    if y < max_y {
+        let _ = push_row(
+            f,
+            &mut y,
+            Line::from(Span::styled(
+                "Checklist Steps (current session)",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )),
+        );
+    }
     if state.steps.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "  (no active checklist)",
-            Style::default().fg(Color::DarkGray),
-        )));
+        let _ = push_row(
+            f,
+            &mut y,
+            Line::from(Span::styled(
+                "  (no active checklist)",
+                Style::default().fg(Color::DarkGray),
+            )),
+        );
     } else {
         let stats = kaede_core::steps::tree_stats(&state.steps);
         let pct = (stats.done * 100) / stats.total.max(1);
-        lines.push(Line::from(Span::styled(
-            format!(
-                "  Progress: {}/{} ({pct}%) — {}/{} main, {}/{} subtasks",
-                stats.done, stats.total, stats.root_done, stats.root_total, stats.subtask_done, stats.subtask_total
-            ),
-            Style::default().fg(Color::Gray),
-        )));
+        let _ = push_row(
+            f,
+            &mut y,
+            Line::from(Span::styled(
+                format!(
+                    "  Progress: {}/{} ({pct}%) — {}/{} main, {}/{} subtasks",
+                    stats.done,
+                    stats.total,
+                    stats.root_done,
+                    stats.root_total,
+                    stats.subtask_done,
+                    stats.subtask_total
+                ),
+                Style::default().fg(Color::Gray),
+            )),
+        );
         let tree = kaede_core::steps::render_tree_lines(
             &state.steps,
             &kaede_core::steps::TreeRenderOpts {
@@ -4780,87 +6010,39 @@ fn render_tasks_modal(
             },
         );
         for line in tree.lines {
-            lines.push(Line::from(format!("  {line}")));
+            if y >= max_y {
+                break;
+            }
+            let _ = push_row(
+                f,
+                &mut y,
+                Line::from(clip_cells(&format!("  {line}"), inner.width as usize)),
+            );
         }
     }
-
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "Subagents & Background Jobs (select & press K to kill)",
-        Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD),
-    )));
-    for sub in &state.subagents {
-        let sel = idx == tm.cursor;
-        let style = if sel {
-            Style::default()
-                .bg(Color::Rgb(35, 58, 74))
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(Color::Gray)
-        };
-        lines.push(Line::from(Span::styled(
-            format!(
-                "  [subagent] {} ({}) • {:?} • {} [{}]",
-                sub.id, sub.role, sub.status, sub.workdir, sub.workspace
-            ),
-            style,
-        )));
-        idx += 1;
-    }
-    for job in &state.background_tasks {
-        let sel = idx == tm.cursor;
-        let style = if sel {
-            Style::default()
-                .bg(Color::Rgb(35, 58, 74))
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(Color::Gray)
-        };
-        lines.push(Line::from(Span::styled(
-            format!(
-                "  [job] {} • running={} ({}s) • {}",
-                job.id, job.running, job.elapsed_secs, job.command
-            ),
-            style,
-        )));
-        idx += 1;
-    }
-    if idx == 0 {
-        lines.push(Line::from(Span::styled(
-            "  (none)",
-            Style::default().fg(Color::DarkGray),
-        )));
-    }
-
-    let modal = Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(Color::Cyan))
-                .title(" Tasks & Subagents Manager (Enter switch • K kill/abort • q/Esc close) "),
-        );
-    f.render_widget(modal, popup_area);
 }
 
-fn render_question_modal(f: &mut ratatui::Frame, area: Rect, qm: &QuestionModalState) {
+fn render_question_modal(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    qm: &QuestionModalState,
+    hits: &mut MouseHitMap,
+) {
     let popup_area = centered_rect(70, 55, area);
     f.render_widget(Clear, popup_area);
+    hits.set_modal(popup_area, false);
 
     let q = &qm.question.questions[qm.q_idx];
     let mut lines = Vec::new();
     if let Some(ref ctx) = qm.question.context
         && !ctx.trim().is_empty()
     {
-        lines.push(Line::from(Span::styled(
-            ctx.trim().to_string(),
-            Style::default().fg(Color::White),
-        )));
+        for l in ctx.trim().lines() {
+            lines.push(Line::from(Span::styled(
+                l.to_string(),
+                Style::default().fg(Color::White),
+            )));
+        }
         lines.push(Line::from(""));
     }
     lines.extend([
@@ -4877,6 +6059,20 @@ fn render_question_modal(f: &mut ratatui::Frame, area: Rect, qm: &QuestionModalS
         )),
         Line::from(""),
     ]);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Yellow))
+        .title(" Agent Question ");
+    let inner = block.inner(popup_area);
+    let inner_w = inner.width.max(1) as usize;
+    let mut cur_y = inner.y.saturating_add(
+        lines
+            .iter()
+            .map(|l| l.width().div_ceil(inner_w).max(1) as u16)
+            .sum::<u16>(),
+    );
 
     for (idx, opt) in q.options.iter().enumerate() {
         let is_checked = qm.selected[qm.q_idx].contains(&idx);
@@ -4898,10 +6094,24 @@ fn render_question_modal(f: &mut ratatui::Frame, area: Rect, qm: &QuestionModalS
         } else {
             Style::default().fg(Color::Gray)
         };
-        lines.push(Line::from(Span::styled(
+        let opt_line = Line::from(Span::styled(
             format!(" {marker} [{}] {opt}", idx + 1),
             style,
-        )));
+        ));
+        let h = opt_line.width().div_ceil(inner_w).max(1) as u16;
+        if cur_y < inner.bottom() {
+            hits.push_modal(
+                Rect {
+                    x: inner.x,
+                    y: cur_y,
+                    width: inner.width,
+                    height: h.min(inner.bottom().saturating_sub(cur_y)),
+                },
+                MouseAction::SelectQuestionOption(idx),
+            );
+        }
+        cur_y = cur_y.saturating_add(h);
+        lines.push(opt_line);
     }
 
     lines.push(Line::from(""));
@@ -4913,20 +6123,12 @@ fn render_question_modal(f: &mut ratatui::Frame, area: Rect, qm: &QuestionModalS
         ]));
     } else {
         lines.push(Line::from(Span::styled(
-            " ↑/↓ move • 1-9/Space toggle • Tab custom answer • Enter submit",
+            " click/↑↓ move • 1-9/Space toggle • Tab custom answer • Enter submit",
             Style::default().fg(Color::DarkGray),
         )));
     }
 
-    let modal = Paragraph::new(lines)
-        .wrap(Wrap { trim: false })
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(Color::Yellow))
-                .title(" Agent Question "),
-        );
+    let modal = Paragraph::new(lines).wrap(Wrap { trim: false }).block(block);
     f.render_widget(modal, popup_area);
 }
 
@@ -5117,7 +6319,8 @@ mod tests {
         ]);
 
         let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        term.draw(|f| render_ui(f, &state, "sess-1")).unwrap();
+        let mut hits = MouseHitMap::default();
+        term.draw(|f| render_ui(f, &state, "sess-1", &mut hits)).unwrap();
         let buf = term.backend().buffer().clone();
         let text: String = buf.content().iter().map(|c| c.symbol()).collect();
 
@@ -5348,7 +6551,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_hydrates_live_run_and_isolates_foreign_background_runs() {
+    fn snapshot_hydrates_live_run_and_shows_all_channel_background_runs() {
         use kaede_core::protocol::{ActiveRunSnapshot, UsageMetrics};
         let mut st = TuiState::new(32_000);
         let mut current = String::new();
@@ -5415,15 +6618,15 @@ mod tests {
                         started_at: "2026-01-01T00:00:00Z".into(),
                     },
                     ActiveRunInfo {
-                        session_id: "s-tg-private".into(),
+                        session_id: "tg-active-1".into(),
                         run_id: "r3".into(),
-                        title: "TG Only".into(),
+                        title: "TG Task".into(),
                         origin_channel: ChannelKind::Telegram,
                         active_channel: ChannelKind::Telegram,
-                        done_steps: 0,
-                        total_steps: 1,
-                        active_step_title: None,
-                        active_tool: None,
+                        done_steps: 3,
+                        total_steps: 4,
+                        active_step_title: Some("Fixing updater".into()),
+                        active_tool: Some("bash".into()),
                         started_at: "2026-01-01T00:00:00Z".into(),
                     },
                 ],
@@ -5439,8 +6642,159 @@ mod tests {
         assert_eq!(st.live_reasoning, "thinking");
 
         let bg = st.visible_background_runs(&current);
-        assert_eq!(bg.len(), 1);
+        assert_eq!(bg.len(), 2);
         assert_eq!(bg[0].session_id, "s-cli-bg");
+        assert_eq!(bg[1].session_id, "tg-active-1");
+        assert!(st.should_show_active_bar(&current));
+    }
+
+    #[test]
+    fn mouse_hit_map_isolates_modals_and_switches_active_runs() {
+        use kaede_core::protocol::UsageMetrics;
+        use ratatui::backend::TestBackend;
+
+        let mut st = TuiState::new(32_000);
+        st.session = Some(SessionSummary {
+            id: "cli-cur".into(),
+            title: "Current".into(),
+            cwd: "/home/maple".into(),
+            mode: SessionMode::Build,
+            model: "m".into(),
+            route: RouteTarget::All,
+            steps: vec![],
+            usage: UsageMetrics::default(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            message_count: 0,
+        });
+        st.active_runs = vec![ActiveRunInfo {
+            session_id: "tg-live-1".into(),
+            run_id: "run-tg".into(),
+            title: "Maple Shell".into(),
+            origin_channel: ChannelKind::Telegram,
+            active_channel: ChannelKind::Telegram,
+            done_steps: 2,
+            total_steps: 4,
+            active_step_title: Some("Check updater".into()),
+            active_tool: Some("bash".into()),
+            started_at: "2026-01-01T00:00:00Z".into(),
+        }];
+
+        let mut term = Terminal::new(TestBackend::new(120, 32)).unwrap();
+        let mut hits = MouseHitMap::default();
+        term.draw(|f| render_ui(f, &st, "cli-cur", &mut hits)).unwrap();
+
+        // Active bar (row 2) must expose a clickable tab for the Telegram run.
+        let tab_rect = hits
+            .base_zones
+            .iter()
+            .find(|z| {
+                z.rect.y == 2 && z.action == MouseAction::SwitchSession("tg-live-1".into())
+            })
+            .expect("expected active bar tab for tg-live-1")
+            .rect;
+        assert_eq!(
+            hits.hit(tab_rect.x, tab_rect.y),
+            Some(MouseAction::SwitchSession("tg-live-1".into()))
+        );
+
+        // Side panel must also expose a clickable row for the Telegram run.
+        let panel_rect = hits
+            .base_zones
+            .iter()
+            .find(|z| {
+                z.rect.y > 2 && z.action == MouseAction::SwitchSession("tg-live-1".into())
+            })
+            .expect("expected side panel row for tg-live-1")
+            .rect;
+        assert_eq!(
+            hits.hit(panel_rect.x, panel_rect.y),
+            Some(MouseAction::SwitchSession("tg-live-1".into()))
+        );
+
+        // Opening tasks modal isolates background zones and exposes row + Stop button.
+        st.tasks_modal = Some(TasksModalState { cursor: 0 });
+        term.draw(|f| render_ui(f, &st, "cli-cur", &mut hits)).unwrap();
+        assert_eq!(
+            hits.hit(tab_rect.x, tab_rect.y),
+            Some(MouseAction::CloseModal)
+        );
+        let stop_zone = hits
+            .modal_zones
+            .iter()
+            .find(|z| z.action == MouseAction::AbortSession("tg-live-1".into()))
+            .expect("expected Stop button inside tasks modal");
+        assert_eq!(
+            hits.hit(stop_zone.rect.x, stop_zone.rect.y),
+            Some(MouseAction::AbortSession("tg-live-1".into()))
+        );
+        let modal_switch = hits
+            .modal_zones
+            .iter()
+            .find(|z| z.action == MouseAction::SwitchSession("tg-live-1".into()))
+            .expect("expected Switch row inside tasks modal");
+        assert_eq!(
+            hits.hit(modal_switch.rect.x, modal_switch.rect.y),
+            Some(MouseAction::SwitchSession("tg-live-1".into()))
+        );
+
+        // Session picker computes scroll offset and maps clicked rows accurately.
+        st.tasks_modal = None;
+        let sessions: Vec<SessionSummary> = (0..30)
+            .map(|i| SessionSummary {
+                id: format!("s-{i:02}"),
+                title: format!("Session {i}"),
+                cwd: "/tmp".into(),
+                mode: SessionMode::Build,
+                model: "m".into(),
+                route: RouteTarget::All,
+                steps: vec![],
+                usage: UsageMetrics::default(),
+                created_at: "2026-01-01T00:00:00Z".into(),
+                updated_at: "2026-01-01T00:00:00Z".into(),
+                message_count: i,
+            })
+            .collect();
+        st.picker = Some(SessionPickerState {
+            sessions,
+            filter: String::new(),
+            selected: 20,
+        });
+        term.draw(|f| render_ui(f, &st, "cli-cur", &mut hits)).unwrap();
+        let s20_zone = hits
+            .modal_zones
+            .iter()
+            .find(|z| z.action == MouseAction::SwitchSession("s-20".into()))
+            .expect("selected session s-20 must be scrolled into view and clickable");
+        assert_eq!(
+            hits.hit(s20_zone.rect.x, s20_zone.rect.y),
+            Some(MouseAction::SwitchSession("s-20".into()))
+        );
+    }
+
+    #[test]
+    fn active_switch_tabs_retains_visited_idle_session_for_one_click_return() {
+        let mut st = TuiState::new(32_000);
+        st.active_runs = vec![ActiveRunInfo {
+            session_id: "tg-1".into(),
+            run_id: "r1".into(),
+            title: "Updater".into(),
+            origin_channel: ChannelKind::Telegram,
+            active_channel: ChannelKind::Telegram,
+            done_steps: 1,
+            total_steps: 3,
+            active_step_title: None,
+            active_tool: None,
+            started_at: "2026-01-01T00:00:00Z".into(),
+        }];
+        st.record_visited_session("cli-origin", "maple", ChannelKind::Cli);
+        let tabs = st.active_switch_tabs("tg-1");
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[0].session_id, "tg-1");
+        assert!(tabs[0].is_current && tabs[0].is_running);
+        assert_eq!(tabs[1].session_id, "cli-origin");
+        assert!(!tabs[1].is_current && !tabs[1].is_running);
+        assert!(st.should_show_active_bar("tg-1"));
     }
 
     #[test]

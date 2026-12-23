@@ -71,6 +71,7 @@ pub struct CompletionRequest {
     pub tools: Vec<ToolDefinition>,
     pub temperature: f32,
     pub max_tokens: u32,
+    pub reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
