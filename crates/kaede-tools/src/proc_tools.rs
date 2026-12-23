@@ -61,8 +61,18 @@ pub async fn call(
         .unwrap_or("list");
 
     match action {
-        "list" | "find" => list_procs(args),
-        "inspect" => inspect_proc(args),
+        "list" | "find" => {
+            let args = args.clone();
+            tokio::task::spawn_blocking(move || list_procs(&args))
+                .await
+                .context("proc_inspect list worker panicked")?
+        }
+        "inspect" => {
+            let args = args.clone();
+            tokio::task::spawn_blocking(move || inspect_proc(&args))
+                .await
+                .context("proc_inspect worker panicked")?
+        }
         "wait" => wait_proc(args, cancel).await,
         "kill" => {
             if read_only {
@@ -305,10 +315,12 @@ async fn wait_proc(args: &Value, cancel: Option<&CancelSignal>) -> Result<String
         let alive_matches: Vec<u32> = if let Some(p) = pid {
             if proc_alive(p) { vec![p] } else { Vec::new() }
         } else {
-            scan_procs(pattern.as_deref())?
-                .into_iter()
-                .map(|p| p.pid)
-                .collect()
+            let pat = pattern.clone();
+            tokio::task::spawn_blocking(move || {
+                scan_procs(pat.as_deref()).map(|list| list.into_iter().map(|p| p.pid).collect())
+            })
+            .await
+            .context("proc_inspect wait worker panicked")??
         };
 
         match state {

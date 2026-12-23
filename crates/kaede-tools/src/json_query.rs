@@ -74,6 +74,8 @@ pub fn call(args: &Value, cwd: &Path) -> Result<String> {
     render(&result, pretty, limit)
 }
 
+const MAX_JSON_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
 /// Carga el JSON desde `path` o desde `json`.
 fn load_input(args: &Value, cwd: &Path) -> Result<String> {
     if let Some(inline) = args.get("json").and_then(|v| v.as_str()) {
@@ -83,7 +85,7 @@ fn load_input(args: &Value, cwd: &Path) -> Result<String> {
         bail!("json_query requiere 'path' o 'json'");
     };
     let path = crate::native::resolve_path(raw_path, cwd);
-    std::fs::read_to_string(&path)
+    crate::native::read_text_bounded(&path, MAX_JSON_FILE_BYTES)
         .with_context(|| format!("no se pudo leer {}", path.display()))
 }
 

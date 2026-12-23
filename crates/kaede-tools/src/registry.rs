@@ -1006,9 +1006,11 @@ impl ToolRegistry {
         args: Value,
         ctx: &ToolExecutionContext,
     ) -> anyhow::Result<ToolOutput> {
+        if let Some(allowed) = allowed_args_for_tool(name) {
+            reject_unknown_args(name, &args, allowed)?;
+        }
         match name {
             "read_file" => {
-                reject_unknown_args("read_file", &args, &["path", "start_line", "end_line", "tail_lines"])?;
                 let raw_path = req_str(&args, "path")?;
                 let path = resolve_path(raw_path, &ctx.cwd);
                 if infer_image_mime(&path).is_some() && path.is_file() {
@@ -1017,10 +1019,14 @@ impl ToolRegistry {
                 let start = args.get("start_line").and_then(|v| v.as_u64()).map(|v| v as usize);
                 let end = args.get("end_line").and_then(|v| v.as_u64()).map(|v| v as usize);
                 let tail = args.get("tail_lines").and_then(|v| v.as_u64()).map(|v| v as usize);
-                Ok(ToolOutput::ok(read_file_range(&path, start, end, tail)?))
+                let text = tokio::task::spawn_blocking(move || {
+                    read_file_range(&path, start, end, tail)
+                })
+                .await
+                .context("read_file worker panicked")??;
+                Ok(ToolOutput::ok(text))
             }
             "view_image" => {
-                reject_unknown_args("view_image", &args, &["path"])?;
                 let raw_path = req_str(&args, "path")?;
                 let path = resolve_path(raw_path, &ctx.cwd);
                 load_image_tool_output(&path)
@@ -1029,7 +1035,6 @@ impl ToolRegistry {
                 if ctx.read_only {
                     bail!("write_file disabled in read-only subagent");
                 }
-                reject_unknown_args("write_file", &args, &["path", "content", "append"])?;
                 let raw_path = req_str(&args, "path")?;
                 let content = req_str(&args, "content")?;
                 let append = args.get("append").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1049,16 +1054,16 @@ impl ToolRegistry {
                 if ctx.read_only {
                     bail!("edit_file disabled in read-only subagent");
                 }
-                reject_unknown_args(
-                    "edit_file",
-                    &args,
-                    &["path", "target", "replacement", "replace_all", "edits"],
-                )?;
                 let raw_path = req_str(&args, "path")?;
                 let path = resolve_path(raw_path, &ctx.cwd);
-                let res = if let Some(arr) = args.get("edits").and_then(|v| v.as_array()) {
+                let ops = if let Some(arr) = args.get("edits").and_then(|v| v.as_array()) {
                     let mut ops = Vec::with_capacity(arr.len());
                     for item in arr {
+                        reject_unknown_args(
+                            "edit_file.edits[]",
+                            item,
+                            &["target", "replacement", "replace_all"],
+                        )?;
                         let target = req_str(item, "target")?.to_string();
                         let replacement = req_str(item, "replacement")?.to_string();
                         let replace_all = item
@@ -1071,24 +1076,30 @@ impl ToolRegistry {
                             replace_all,
                         });
                     }
-                    edit_file_multi(&path, &ops)?
+                    Some(ops)
                 } else {
-                    let target = req_str(&args, "target")?;
-                    let replacement = req_str(&args, "replacement")?;
+                    None
+                };
+                let res = if let Some(ops) = ops {
+                    tokio::task::spawn_blocking(move || edit_file_multi(&path, &ops))
+                        .await
+                        .context("edit_file worker panicked")??
+                } else {
+                    let target = req_str(&args, "target")?.to_string();
+                    let replacement = req_str(&args, "replacement")?.to_string();
                     let replace_all = args
                         .get("replace_all")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    edit_file_exact(&path, target, replacement, replace_all)?
+                    tokio::task::spawn_blocking(move || {
+                        edit_file_exact(&path, &target, &replacement, replace_all)
+                    })
+                    .await
+                    .context("edit_file worker panicked")??
                 };
                 Ok(ToolOutput::ok_with_diff(res.summary, Some(res.diff)))
             }
             "find_files" => {
-                reject_unknown_args(
-                    "find_files",
-                    &args,
-                    &["path", "pattern", "kind", "max_depth", "limit"],
-                )?;
                 let root = args
                     .get("path")
                     .and_then(|v| v.as_str())
@@ -1120,20 +1131,6 @@ impl ToolRegistry {
                 Ok(ToolOutput::ok(out))
             }
             "grep_search" => {
-                reject_unknown_args(
-                    "grep_search",
-                    &args,
-                    &[
-                        "pattern",
-                        "path",
-                        "regex",
-                        "case_insensitive",
-                        "context_lines",
-                        "file_pattern",
-                        "tail",
-                        "limit",
-                    ],
-                )?;
                 let pattern = req_str(&args, "pattern")?;
                 let root = args
                     .get("path")
@@ -1644,6 +1641,11 @@ impl ToolRegistry {
                 }
                 let mut questions = Vec::with_capacity(arr.len());
                 for q in arr {
+                    reject_unknown_args(
+                        "ask_question.questions[]",
+                        q,
+                        &["question", "options", "is_multi_select"],
+                    )?;
                     let text = req_str(q, "question")?.to_string();
                     let options = q
                         .get("options")
@@ -1789,6 +1791,11 @@ impl ToolRegistry {
                 }
                 let mut tasks = Vec::with_capacity(arr.len());
                 for item in arr {
+                    reject_unknown_args(
+                        "parallel_tasks.tasks[]",
+                        item,
+                        &["role", "type_name", "prompt", "workspace", "cwd"],
+                    )?;
                     let role = req_str(item, "role")?.to_string();
                     let type_name = item
                         .get("type_name")
@@ -1949,7 +1956,18 @@ impl ToolRegistry {
             }
             other => {
                 if other == "list_dir" {
-                    let text = crate::fs_tools::call(&args, &ctx.cwd)?;
+                    let cwd = ctx.cwd.clone();
+                    let cancel = ctx.cancel.clone();
+                    let text = tokio::task::spawn_blocking(move || {
+                        crate::fs_tools::call_with_guard(
+                            &args,
+                            &cwd,
+                            cancel.as_ref(),
+                            DEFAULT_SEARCH_TIMEOUT,
+                        )
+                    })
+                    .await
+                    .context("list_dir worker panicked")??;
                     return Ok(ToolOutput::ok(text));
                 }
                 if other == "proc_inspect" {
@@ -1959,7 +1977,10 @@ impl ToolRegistry {
                 }
                 // json_query: consulta JSON sin Python.
                 if other == "json_query" {
-                    let text = crate::json_query::call(&args, &ctx.cwd)?;
+                    let cwd = ctx.cwd.clone();
+                    let text = tokio::task::spawn_blocking(move || crate::json_query::call(&args, &cwd))
+                        .await
+                        .context("json_query worker panicked")??;
                     return Ok(ToolOutput::ok(text));
                 }
                 // Programación de energía: no ejecuta nada, devuelve el paso
@@ -2094,6 +2115,204 @@ fn tool_def(name: &str, description: &str, parameters: Value) -> ToolDefinition 
     }
 }
 
+fn allowed_args_for_tool(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        "read_file" => &["path", "start_line", "end_line", "tail_lines"],
+        "view_image" => &["path"],
+        "write_file" => &["path", "content", "append"],
+        "edit_file" => &["path", "target", "replacement", "replace_all", "edits"],
+        "find_files" => &["path", "pattern", "kind", "max_depth", "limit"],
+        "grep_search" => &[
+            "pattern",
+            "path",
+            "regex",
+            "case_insensitive",
+            "context_lines",
+            "file_pattern",
+            "tail",
+            "limit",
+        ],
+        "list_dir" => &["path", "pattern", "max_depth", "hidden", "limit"],
+        "bash" => &["command", "action", "cwd", "job_id", "input", "timeout_secs"],
+        "manage_task" => &["action", "task_id", "input"],
+        "web_fetch" => &["url", "raw", "method", "headers", "body"],
+        "web_search" => &["query", "limit"],
+        "send_media" => &["path", "kind", "caption"],
+        "memory_recall" => &[
+            "query",
+            "ids",
+            "kinds",
+            "scope",
+            "project",
+            "limit",
+            "max_chars",
+            "walk_depth",
+            "include_superseded",
+        ],
+        "memory_write" => &[
+            "kind",
+            "text",
+            "summary",
+            "scope",
+            "project",
+            "tags",
+            "entities",
+            "links",
+            "supersedes_id",
+            "source",
+        ],
+        "memory_update" => &["point_id", "text", "summary", "tags", "entities"],
+        "memory_delete" => &["point_id", "query", "limit", "score_threshold", "dry_run"],
+        "workflow" => &[
+            "action",
+            "id",
+            "query",
+            "title",
+            "trigger",
+            "steps",
+            "observations",
+            "avoid",
+            "replace_observations",
+            "replace_avoid",
+            "reason",
+            "entities",
+            "tags",
+            "scope",
+            "project",
+            "limit",
+            "exact",
+        ],
+        "rule" => &["action", "text", "workflows", "project", "scope", "limit"],
+        "credential" => &[
+            "action",
+            "id",
+            "query",
+            "category",
+            "service",
+            "label",
+            "kind",
+            "username",
+            "secret",
+            "url",
+            "notes",
+            "tags",
+            "entities",
+            "linked_ids",
+            "target_id",
+            "linked_id",
+            "limit",
+        ],
+        "index_repository" => &["path", "project", "max_files"],
+        "list_projects" => &[],
+        "get_architecture" => &["project"],
+        "search_graph" => &["query", "project", "label", "limit"],
+        "get_code_snippet" => &["qualified_name", "project"],
+        "trace_path" => &["function_name", "project", "direction", "depth"],
+        "index_status" => &["project"],
+        "sys_probe" => &["sections", "top_n"],
+        "service_ctl" => &["name", "action", "scope", "lines"],
+        "port_scan" => &["port", "protocol"],
+        "file_outline" => &["path", "filter", "limit"],
+        "json_query" => &["path", "json", "query", "pretty", "limit"],
+        "proc_inspect" => &[
+            "action",
+            "pattern",
+            "pid",
+            "filter",
+            "sections",
+            "state",
+            "timeout_secs",
+            "signal",
+            "limit",
+        ],
+        "system_power" => &["action", "reason", "after_id"],
+        "ui_mouse" => &[
+            "action",
+            "x",
+            "y",
+            "to_x",
+            "to_y",
+            "button",
+            "count",
+            "hold_ms",
+            "duration_ms",
+            "direction",
+            "amount",
+        ],
+        "ui_key" => &["action", "text", "key", "keys"],
+        "ui_screen" => &["image", "full", "windows"],
+        "ui_window" => &["action", "target", "x", "y", "width", "height"],
+        "see" => &["image", "text", "full_page", "tab"],
+        "act" => &[
+            "action",
+            "target",
+            "text",
+            "key",
+            "direction",
+            "amount",
+            "timeout",
+            "tab",
+            "image",
+        ],
+        "web" => &["action", "tab", "text", "width", "height"],
+        "tool_search" => &["query", "limit"],
+        "tool_call_mcp" => &["server", "tool", "arguments"],
+        "mcp_manage" => &[
+            "action",
+            "name",
+            "command",
+            "args",
+            "env",
+            "deferred",
+            "timeout_secs",
+        ],
+        "update_steps" => &[
+            "action",
+            "steps",
+            "subtasks",
+            "parent_id",
+            "parent",
+            "target",
+            "prepend",
+            "after_id",
+            "updates",
+            "ids",
+            "id",
+            "reason",
+            "path",
+            "title",
+            "status",
+            "note",
+            "evidence",
+            "verification",
+            "add_subtasks",
+        ],
+        "rename_session" => &["title"],
+        "ask_question" => &["context", "questions"],
+        "define_subagent" => &[
+            "name",
+            "description",
+            "system_prompt",
+            "enable_write",
+            "enable_mcp",
+            "enable_subagents",
+        ],
+        "invoke_subagent" => &["type_name", "role", "prompt", "workspace", "cwd", "model"],
+        "manage_subagents" => &["action", "conversation_ids"],
+        "parallel_tasks" => &["tasks"],
+        "schedule" => &[
+            "action",
+            "prompt",
+            "delay_secs",
+            "interval_secs",
+            "cron_expr",
+            "id",
+        ],
+        "send_message" => &["recipient", "message"],
+        _ => return None,
+    })
+}
+
 fn reject_unknown_args(tool: &str, val: &Value, allowed: &[&str]) -> anyhow::Result<()> {
     let Some(obj) = val.as_object() else {
         bail!("arguments for '{tool}' must be a JSON object");
@@ -2199,5 +2418,48 @@ mod tests {
         let ok = json!({ "pattern": "9222", "path": "/tmp/file.md" });
         assert!(reject_unknown_args("grep_search", &ok, &["pattern", "path"]).is_ok());
         assert!(reject_unknown_args("grep_search", &json!(["not-an-object"]), &["pattern"]).is_err());
+    }
+
+    #[test]
+    fn allowed_args_cover_all_external_tool_schemas() {
+        let mut defs: Vec<(&str, Value)> = Vec::new();
+        let (n, _, s) = crate::fs_tools::tool_definition();
+        defs.push((n, s));
+        let (n, _, s) = crate::proc_tools::tool_definition();
+        defs.push((n, s));
+        let (n, _, s) = crate::json_query::tool_definition();
+        defs.push((n, s));
+        let (n, _, s) = crate::workflow_tool::tool_definition();
+        defs.push((n, s));
+        let (n, _, s) = crate::rule_tool::tool_definition();
+        defs.push((n, s));
+        let (n, _, s) = crate::credential_tool::tool_definition();
+        defs.push((n, s));
+        let (n, _, s) = crate::power_tool::tool_definition();
+        defs.push((n, s));
+        for (n, _, s) in crate::codebase_tools::tool_definitions() {
+            defs.push((n, s));
+        }
+        for (n, _, s) in crate::system_tools::tool_definitions() {
+            defs.push((n, s));
+        }
+        for (n, _, s) in crate::ui_tools::tool_definitions() {
+            defs.push((n, s));
+        }
+        for (n, _, s) in crate::web_browser::tool_definitions() {
+            defs.push((n, s));
+        }
+        for (name, schema) in defs {
+            let allowed = allowed_args_for_tool(name)
+                .unwrap_or_else(|| panic!("missing allowed_args_for_tool entry for '{name}'"));
+            if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+                for key in props.keys() {
+                    assert!(
+                        allowed.contains(&key.as_str()),
+                        "schema key '{key}' of tool '{name}' missing from allowed_args_for_tool"
+                    );
+                }
+            }
+        }
     }
 }

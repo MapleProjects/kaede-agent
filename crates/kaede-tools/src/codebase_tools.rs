@@ -182,18 +182,24 @@ impl CodebaseTools {
         false
     }
 
-    /// Ejecuta una tool nativa del grafo.
+    /// Ejecuta una tool nativa del grafo sin bloquear workers de Tokio.
     pub async fn call(&self, tool: &str, args: &Value, cwd: &Path) -> Result<String> {
-        match tool {
-            "index_repository" => self.index_repository(args, cwd),
-            "list_projects" => self.list_projects(),
-            "get_architecture" => self.get_architecture(args, cwd),
-            "search_graph" => self.search_graph(args, cwd),
-            "get_code_snippet" => self.get_code_snippet(args, cwd),
-            "trace_path" => self.trace_path(args, cwd),
-            "index_status" => self.index_status(args, cwd),
+        let me = self.clone();
+        let tool = tool.to_string();
+        let args = args.clone();
+        let cwd = cwd.to_path_buf();
+        tokio::task::spawn_blocking(move || match tool.as_str() {
+            "index_repository" => me.index_repository(&args, &cwd),
+            "list_projects" => me.list_projects(),
+            "get_architecture" => me.get_architecture(&args, &cwd),
+            "search_graph" => me.search_graph(&args, &cwd),
+            "get_code_snippet" => me.get_code_snippet(&args, &cwd),
+            "trace_path" => me.trace_path(&args, &cwd),
+            "index_status" => me.index_status(&args, &cwd),
             other => bail!("tool de grafo desconocida: {other}"),
-        }
+        })
+        .await
+        .context("codebase tool worker panicked")?
     }
 
     fn index_repository(&self, args: &Value, cwd: &Path) -> Result<String> {

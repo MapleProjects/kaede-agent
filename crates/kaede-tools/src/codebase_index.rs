@@ -100,6 +100,11 @@ pub fn index_repository(
         let Ok(meta) = std::fs::metadata(abs) else {
             continue;
         };
+        // Ficheros enormes (minificados, generados) no se leen ni se hashean.
+        if !meta.is_file() || meta.len() > 2_000_000 {
+            files_skipped += 1;
+            continue;
+        }
         let mtime_ns = meta
             .modified()
             .ok()
@@ -121,14 +126,10 @@ pub fn index_repository(
             continue;
         }
 
-        let Ok(content) = std::fs::read_to_string(abs) else {
-            continue;
-        };
-        // Ficheros enormes (minificados, generados) no aportan al grafo.
-        if content.len() > 2_000_000 {
+        let Ok(content) = crate::native::read_text_bounded(abs, 2_000_000) else {
             files_skipped += 1;
             continue;
-        }
+        };
 
         let (symbols, relations) = codebase_extract::extract(abs, &rel, &content);
         engine.clear_file(&project, &rel)?;

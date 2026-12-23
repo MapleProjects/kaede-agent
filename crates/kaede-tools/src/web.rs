@@ -11,6 +11,7 @@ use std::time::Duration;
 use tokio::process::Command;
 
 const BROWSER_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const MAX_WEB_FETCH_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct WebFetchOptions {
@@ -108,7 +109,7 @@ pub async fn web_fetch_with_options(
     if let Some(ref b) = opts.body {
         req = req.body(b.clone());
     }
-    let resp = req
+    let mut resp = req
         .send()
         .await
         .with_context(|| format!("failed to fetch {url}"))?;
@@ -119,7 +120,25 @@ pub async fn web_fetch_with_options(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let body = resp.text().await?;
+    if let Some(len) = resp.content_length()
+        && len > MAX_WEB_FETCH_BYTES as u64
+    {
+        bail!(
+            "HTTP response from {url} is {len} bytes (exceeds {} MiB web_fetch cap); use web(action='download') to stream large files to disk.",
+            MAX_WEB_FETCH_BYTES / (1024 * 1024)
+        );
+    }
+    let mut raw_bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if raw_bytes.len() + chunk.len() > MAX_WEB_FETCH_BYTES {
+            bail!(
+                "HTTP response from {url} exceeded {} MiB web_fetch cap; use web(action='download') to stream large files to disk.",
+                MAX_WEB_FETCH_BYTES / (1024 * 1024)
+            );
+        }
+        raw_bytes.extend_from_slice(&chunk);
+    }
+    let body = String::from_utf8_lossy(&raw_bytes).into_owned();
     if !status.is_success() {
         bail!("HTTP {status} fetching {url}: {body}");
     }

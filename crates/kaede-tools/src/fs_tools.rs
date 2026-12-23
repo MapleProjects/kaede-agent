@@ -3,14 +3,22 @@
 //! Replaces multi-step `ls`, `stat`, and shallow `find` shell calls with structured metadata
 //! (entry type, human size, permissions mode, symlink target, modified timestamp).
 
-use crate::native::resolve_path;
-use anyhow::{Context, Result};
+use crate::native::{
+    DEFAULT_SEARCH_TIMEOUT, SearchAbort, broad_root_skip_depth, check_search_abort,
+    is_broad_root_heavy_dir, read_file_bytes_bounded, resolve_path,
+};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Local};
+use kaede_llm::CancelSignal;
 use regex::Regex;
 use serde_json::{Value, json};
 use std::fs::{self, Metadata};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
+
+const MAX_LIST_DEPTH: u64 = 20;
+const MAX_SCAN_ENTRIES: usize = 20_000;
+const MAX_SINGLE_FILE_SNIFF_BYTES: u64 = 4 * 1024 * 1024;
 
 pub fn tool_definition() -> (&'static str, &'static str, Value) {
     (
@@ -30,6 +38,15 @@ pub fn tool_definition() -> (&'static str, &'static str, Value) {
 }
 
 pub fn call(args: &Value, cwd: &Path) -> Result<String> {
+    call_with_guard(args, cwd, None, DEFAULT_SEARCH_TIMEOUT)
+}
+
+pub fn call_with_guard(
+    args: &Value,
+    cwd: &Path,
+    cancel: Option<&CancelSignal>,
+    timeout: Duration,
+) -> Result<String> {
     let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
     let target = resolve_path(raw_path, cwd);
     let meta = fs::symlink_metadata(&target)
@@ -43,7 +60,7 @@ pub fn call(args: &Value, cwd: &Path) -> Result<String> {
         .get("max_depth")
         .and_then(|v| v.as_u64())
         .unwrap_or(1)
-        .max(1) as usize;
+        .clamp(1, MAX_LIST_DEPTH) as usize;
     let hidden = args.get("hidden").and_then(|v| v.as_bool()).unwrap_or(true);
     let limit = args
         .get("limit")
@@ -56,24 +73,53 @@ pub fn call(args: &Value, cwd: &Path) -> Result<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
+    let skip_depth = broad_root_skip_depth(&target);
+    let root_is_fs_root =
+        fs::canonicalize(&target).unwrap_or_else(|_| target.clone()) == Path::new("/");
+    let deadline = Some(Instant::now() + timeout);
+
     let mut entries: Vec<EntryRow> = Vec::new();
     let mut total_seen = 0usize;
-    collect_dir(
-        &target,
-        &target,
-        1,
+    let mut scanned = 0usize;
+    let mut skipped_dirs = 0usize;
+    let mut scan_capped = false;
+    let mut aborted: Option<SearchAbort> = None;
+    let mut ctx = WalkCtx {
+        root: &target,
         max_depth,
         hidden,
         pattern,
-        &mut total_seen,
-        &mut entries,
-    )?;
+        skip_depth,
+        root_is_fs_root,
+        cancel,
+        deadline,
+        total_seen: &mut total_seen,
+        scanned: &mut scanned,
+        skipped_dirs: &mut skipped_dirs,
+        scan_capped: &mut scan_capped,
+        aborted: &mut aborted,
+        out: &mut entries,
+    };
+    collect_dir(&target, 1, &mut ctx)?;
+
+    if aborted == Some(SearchAbort::Cancelled) {
+        bail!("list_dir cancelled before completing");
+    }
 
     if entries.is_empty() {
-        return Ok(format!(
-            "{} (0 matching entries)",
-            target.display()
-        ));
+        if aborted == Some(SearchAbort::TimedOut) {
+            bail!(
+                "list_dir timed out before scanning {}; narrow `path`, `pattern`, or `max_depth`",
+                target.display()
+            );
+        }
+        let mut msg = format!("{} (0 matching entries)", target.display());
+        if skipped_dirs > 0 {
+            msg.push_str(&format!(
+                " [Skipped {skipped_dirs} heavy dir(s) under broad root; pass a narrower path to inspect them]"
+            ));
+        }
+        return Ok(msg);
     }
 
     entries.sort_by(|a, b| {
@@ -91,7 +137,7 @@ pub fn call(args: &Value, cwd: &Path) -> Result<String> {
         entries.truncate(limit);
     }
 
-    let mut out = Vec::with_capacity(entries.len() + 2);
+    let mut out = Vec::with_capacity(entries.len() + 3);
     out.push(format!(
         "{} ({} entries{}):",
         target.display(),
@@ -120,9 +166,20 @@ pub fn call(args: &Value, cwd: &Path) -> Result<String> {
             out.push(format!("[file] {} {} {} {}", size_col, e.mtime, e.mode, e.rel));
         }
     }
-    if truncated {
+    if aborted == Some(SearchAbort::TimedOut) {
+        out.push("[Search timed out before finishing; narrow `path`, `pattern`, or `max_depth`]".to_string());
+    } else if scan_capped {
+        out.push(format!(
+            "[Stopped scanning after {MAX_SCAN_ENTRIES} entries; narrow `path`, `pattern`, or `max_depth`]"
+        ));
+    } else if truncated {
         out.push(format!(
             "[Truncated at limit={limit}; narrow with `pattern` or raise `limit`]"
+        ));
+    }
+    if skipped_dirs > 0 {
+        out.push(format!(
+            "[Skipped {skipped_dirs} heavy dir(s) under broad root; pass a narrower path to inspect them]"
         ));
     }
     Ok(out.join("\n"))
@@ -137,24 +194,45 @@ struct EntryRow {
     symlink_target: Option<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_dir(
-    root: &Path,
-    dir: &Path,
-    depth: usize,
+struct WalkCtx<'a> {
+    root: &'a Path,
     max_depth: usize,
     hidden: bool,
-    pattern: Option<&str>,
-    total_seen: &mut usize,
-    out: &mut Vec<EntryRow>,
-) -> Result<()> {
+    pattern: Option<&'a str>,
+    skip_depth: Option<usize>,
+    root_is_fs_root: bool,
+    cancel: Option<&'a CancelSignal>,
+    deadline: Option<Instant>,
+    total_seen: &'a mut usize,
+    scanned: &'a mut usize,
+    skipped_dirs: &'a mut usize,
+    scan_capped: &'a mut bool,
+    aborted: &'a mut Option<SearchAbort>,
+    out: &'a mut Vec<EntryRow>,
+}
+
+fn collect_dir(dir: &Path, depth: usize, ctx: &mut WalkCtx<'_>) -> Result<()> {
+    if let Some(reason) = check_search_abort(ctx.cancel, ctx.deadline) {
+        *ctx.aborted = Some(reason);
+        return Ok(());
+    }
     let rd = fs::read_dir(dir).with_context(|| format!("failed to read {}", dir.display()))?;
     let mut subdirs: Vec<PathBuf> = Vec::new();
     for item in rd.flatten() {
+        if let Some(reason) = check_search_abort(ctx.cancel, ctx.deadline) {
+            *ctx.aborted = Some(reason);
+            return Ok(());
+        }
+        if *ctx.scanned >= MAX_SCAN_ENTRIES {
+            *ctx.scan_capped = true;
+            return Ok(());
+        }
+        *ctx.scanned += 1;
+
         let path = item.path();
         let name = item.file_name();
         let name_str = name.to_string_lossy();
-        if !hidden && name_str.starts_with('.') {
+        if !ctx.hidden && name_str.starts_with('.') {
             continue;
         }
         let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -165,11 +243,11 @@ fn collect_dir(
         let is_dir = meta.is_dir() || link_target_is_dir;
 
         let rel = path
-            .strip_prefix(root)
+            .strip_prefix(ctx.root)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| name_str.to_string());
 
-        let matched = pattern.is_none_or(|pat| {
+        let matched = ctx.pattern.is_none_or(|pat| {
             if pat.contains('/') {
                 glob_match(pat, &rel)
             } else {
@@ -178,14 +256,14 @@ fn collect_dir(
         });
 
         if matched {
-            *total_seen += 1;
-            if out.len() < 2000 {
+            *ctx.total_seen += 1;
+            if ctx.out.len() < 2000 {
                 let symlink_target = if is_link {
                     fs::read_link(&path).ok().map(|p| p.display().to_string())
                 } else {
                     None
                 };
-                out.push(EntryRow {
+                ctx.out.push(EntryRow {
                     rel,
                     is_dir,
                     size: meta.len(),
@@ -196,27 +274,26 @@ fn collect_dir(
             }
         }
 
-        if depth < max_depth && meta.is_dir() && !is_link {
+        if depth < ctx.max_depth && meta.is_dir() && !is_link {
             let skip_noise = matches!(
                 name_str.as_ref(),
                 ".git" | "target" | "node_modules" | "__pycache__"
             );
-            if !skip_noise {
+            let skip_broad = ctx
+                .skip_depth
+                .is_some_and(|max_d| depth <= max_d && is_broad_root_heavy_dir(&name_str, depth, ctx.root_is_fs_root));
+            if skip_broad {
+                *ctx.skipped_dirs += 1;
+            } else if !skip_noise {
                 subdirs.push(path);
             }
         }
     }
     for sub in subdirs {
-        collect_dir(
-            root,
-            &sub,
-            depth + 1,
-            max_depth,
-            hidden,
-            pattern,
-            total_seen,
-            out,
-        )?;
+        if ctx.aborted.is_some() || *ctx.scan_capped {
+            break;
+        }
+        collect_dir(&sub, depth + 1, ctx)?;
     }
     Ok(())
 }
@@ -239,8 +316,8 @@ fn format_single_file(path: &Path, meta: &Metadata) -> String {
     let mtime = format_mtime(meta.modified().ok());
 
     let mut extra = String::new();
-    if path.is_file() && real_len <= 4 * 1024 * 1024 {
-        if let Ok(bytes) = fs::read(path) {
+    if path.is_file() && real_len <= MAX_SINGLE_FILE_SNIFF_BYTES {
+        if let Ok(bytes) = read_file_bytes_bounded(path, MAX_SINGLE_FILE_SNIFF_BYTES) {
             if let Ok(txt) = std::str::from_utf8(&bytes) {
                 extra = format!("\nlines: {} (UTF-8 text)", txt.lines().count());
             } else {

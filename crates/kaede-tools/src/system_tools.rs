@@ -17,6 +17,10 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
+
+const MAX_OUTLINE_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const SYSTEM_CMD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Definiciones para el modelo.
 pub fn tool_definitions() -> Vec<(&'static str, &'static str, Value)> {
@@ -98,20 +102,24 @@ pub async fn call(tool: &str, args: &Value, cwd: &Path) -> Result<String> {
         "sys_probe" => sys_probe(args).await,
         "service_ctl" => service_ctl(args).await,
         "port_scan" => port_scan(args).await,
-        "file_outline" => file_outline(args, cwd),
+        "file_outline" => {
+            let args = args.clone();
+            let cwd = cwd.to_path_buf();
+            tokio::task::spawn_blocking(move || file_outline(&args, &cwd))
+                .await
+                .context("file_outline worker panicked")?
+        }
         other => bail!("tool de sistema desconocida: {other}"),
     }
 }
 
-/// Ejecuta un comando de solo lectura directamente (sin `systemd-run`).
+/// Ejecuta un comando de solo lectura directamente (sin `systemd-run`) con timeout.
 async fn run(cmd: &str, args: &[&str]) -> String {
-    let out = tokio::process::Command::new(cmd)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .await;
+    let mut command = tokio::process::Command::new(cmd);
+    command.args(args).stdin(Stdio::null()).kill_on_drop(true);
+    let out = tokio::time::timeout(SYSTEM_CMD_TIMEOUT, command.output()).await;
     match out {
-        Ok(o) => {
+        Ok(Ok(o)) => {
             let stdout = String::from_utf8_lossy(&o.stdout).trim().to_string();
             if stdout.is_empty() {
                 String::from_utf8_lossy(&o.stderr).trim().to_string()
@@ -119,19 +127,19 @@ async fn run(cmd: &str, args: &[&str]) -> String {
                 stdout
             }
         }
-        Err(e) => format!("({cmd} no disponible: {e})"),
+        Ok(Err(e)) => format!("({cmd} no disponible: {e})"),
+        Err(_) => format!("({cmd} timeout tras {}s)", SYSTEM_CMD_TIMEOUT.as_secs()),
     }
 }
 
-/// Ejecuta un comando de ciclo de vida desacoplado del cgroup del daemon.
+/// Ejecuta un comando de ciclo de vida desacoplado del cgroup del daemon con timeout.
 async fn run_detached(cmd: &str, args: &[&str]) -> String {
     let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    let out = crate::detach::program_command(cmd, &owned)
-        .stdin(Stdio::null())
-        .output()
-        .await;
+    let mut command = crate::detach::program_command(cmd, &owned);
+    command.stdin(Stdio::null()).kill_on_drop(true);
+    let out = tokio::time::timeout(SYSTEM_CMD_TIMEOUT, command.output()).await;
     match out {
-        Ok(o) => {
+        Ok(Ok(o)) => {
             let stdout = String::from_utf8_lossy(&o.stdout).trim().to_string();
             if stdout.is_empty() {
                 String::from_utf8_lossy(&o.stderr).trim().to_string()
@@ -139,7 +147,8 @@ async fn run_detached(cmd: &str, args: &[&str]) -> String {
                 stdout
             }
         }
-        Err(e) => format!("({cmd} no disponible: {e})"),
+        Ok(Err(e)) => format!("({cmd} no disponible: {e})"),
+        Err(_) => format!("({cmd} timeout tras {}s)", SYSTEM_CMD_TIMEOUT.as_secs()),
     }
 }
 
@@ -333,7 +342,7 @@ fn file_outline(args: &Value, cwd: &Path) -> Result<String> {
         .and_then(|v| v.as_str())
         .context("file_outline requiere 'path'")?;
     let path = crate::native::resolve_path(raw, cwd);
-    let content = std::fs::read_to_string(&path)
+    let content = crate::native::read_text_bounded(&path, MAX_OUTLINE_FILE_BYTES)
         .with_context(|| format!("no se pudo leer {}", path.display()))?;
 
     let (symbols, relations) = crate::codebase_extract::extract(&path, raw, &content);

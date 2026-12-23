@@ -676,6 +676,20 @@ fn parse_step_item_json(item: &Value, depth: usize) -> Result<StepItem, String> 
     let obj = item
         .as_object()
         .ok_or_else(|| "each step must be a JSON object".to_string())?;
+    reject_unknown_step_keys(
+        "step",
+        obj,
+        &[
+            "id",
+            "title",
+            "status",
+            "note",
+            "evidence",
+            "verification",
+            "subtasks",
+            "children",
+        ],
+    )?;
     let title = obj
         .get("title")
         .and_then(|v| v.as_str())
@@ -710,6 +724,27 @@ fn parse_step_item_json(item: &Value, depth: usize) -> Result<StepItem, String> 
         note,
         subtasks,
     })
+}
+
+fn reject_unknown_step_keys(
+    kind: &str,
+    obj: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+) -> Result<(), String> {
+    let mut unknown: Vec<&str> = obj
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !allowed.contains(k))
+        .collect();
+    if !unknown.is_empty() {
+        unknown.sort_unstable();
+        return Err(format!(
+            "unknown parameter(s) in update_steps {kind} entry: {}. Allowed: {}.",
+            unknown.join(", "),
+            allowed.join(", ")
+        ));
+    }
+    Ok(())
 }
 
 fn parse_step_array_json(arr: &[Value], depth: usize) -> Result<Vec<StepItem>, String> {
@@ -822,6 +857,24 @@ impl StepCommand {
                     let obj = item
                         .as_object()
                         .ok_or_else(|| "each update entry must be a JSON object".to_string())?;
+                    reject_unknown_step_keys(
+                        "update",
+                        obj,
+                        &[
+                            "action",
+                            "id",
+                            "target",
+                            "path",
+                            "title",
+                            "status",
+                            "note",
+                            "evidence",
+                            "verification",
+                            "subtasks",
+                            "add_subtasks",
+                            "prepend",
+                        ],
+                    )?;
                     let target = obj
                         .get("id")
                         .or_else(|| obj.get("target"))

@@ -965,7 +965,7 @@ pub fn read_file_range(
     if !path.exists() {
         bail!("file not found: {}", path.display());
     }
-    let bytes = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let bytes = read_file_bytes_bounded(path, MAX_READ_FILE_BYTES)?;
     let raw = match std::str::from_utf8(&bytes) {
         Ok(s) => s,
         Err(_) => {
@@ -1099,8 +1099,7 @@ pub fn edit_file_multi(path: &Path, edits: &[EditOp]) -> anyhow::Result<EditResu
     if edits.is_empty() {
         bail!("edits list cannot be empty");
     }
-    let raw = fs::read_to_string(path)
-        .with_context(|| format!("failed to read {}", path.display()))?;
+    let raw = read_text_bounded(path, MAX_EDIT_FILE_BYTES)?;
 
     let mut spans: Vec<(usize, usize, &str)> = Vec::new();
     let mut total_replaced = 0usize;
@@ -1444,10 +1443,70 @@ pub fn find_files_in_dir(root: &Path, pattern: Option<&str>, limit: usize) -> an
 }
 
 const MAX_GREP_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_READ_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_EDIT_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const READ_CHUNK_BYTES: usize = 64 * 1024;
 pub const DEFAULT_SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn broad_root_skip_depth(root: &Path) -> Option<usize> {
+/// Read a regular file into memory up to `max_bytes` without loading oversized files or special devices.
+pub(crate) fn read_file_bytes_bounded(path: &Path, max_bytes: u64) -> anyhow::Result<Vec<u8>> {
+    let meta = fs::metadata(path).with_context(|| format!("failed to stat {}", path.display()))?;
+    if !meta.is_file() {
+        bail!("'{}' is not a regular file", path.display());
+    }
+    if meta.len() > max_bytes {
+        bail!(
+            "refusing to read file larger than {} MiB ({} bytes): {}",
+            max_bytes / (1024 * 1024),
+            meta.len(),
+            path.display()
+        );
+    }
+    let file = fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let open_meta = file
+        .metadata()
+        .with_context(|| format!("failed to stat {}", path.display()))?;
+    if !open_meta.is_file() {
+        bail!("'{}' is not a regular file", path.display());
+    }
+    if open_meta.len() > max_bytes {
+        bail!(
+            "refusing to read file larger than {} MiB ({} bytes): {}",
+            max_bytes / (1024 * 1024),
+            open_meta.len(),
+            path.display()
+        );
+    }
+    let mut reader = file.take(max_bytes + 1);
+    let mut buf = Vec::with_capacity((open_meta.len() as usize).min(READ_CHUNK_BYTES));
+    let mut chunk = [0u8; READ_CHUNK_BYTES];
+    loop {
+        let n = reader
+            .read(&mut chunk)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        if (buf.len() + n) as u64 > max_bytes {
+            bail!(
+                "refusing to read file larger than {} MiB: {}",
+                max_bytes / (1024 * 1024),
+                path.display()
+            );
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Ok(buf)
+}
+
+/// Read a regular UTF-8 text file up to `max_bytes`.
+pub(crate) fn read_text_bounded(path: &Path, max_bytes: u64) -> anyhow::Result<String> {
+    let bytes = read_file_bytes_bounded(path, max_bytes)?;
+    String::from_utf8(bytes)
+        .with_context(|| format!("file is not valid UTF-8: {}", path.display()))
+}
+
+pub(crate) fn broad_root_skip_depth(root: &Path) -> Option<usize> {
     let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     if canon == Path::new("/") {
         return Some(3);
@@ -1467,7 +1526,7 @@ fn broad_root_skip_depth(root: &Path) -> Option<usize> {
     None
 }
 
-fn is_broad_root_heavy_dir(name: &str, depth: usize, root_is_fs_root: bool) -> bool {
+pub(crate) fn is_broad_root_heavy_dir(name: &str, depth: usize, root_is_fs_root: bool) -> bool {
     if root_is_fs_root
         && depth == 1
         && matches!(name, "proc" | "sys" | "dev" | "run" | "mnt" | "media")
@@ -1505,12 +1564,12 @@ fn is_broad_root_heavy_dir(name: &str, depth: usize, root_is_fs_root: bool) -> b
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SearchAbort {
+pub(crate) enum SearchAbort {
     Cancelled,
     TimedOut,
 }
 
-fn check_search_abort(
+pub(crate) fn check_search_abort(
     cancel: Option<&CancelSignal>,
     deadline: Option<Instant>,
 ) -> Option<SearchAbort> {

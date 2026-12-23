@@ -497,19 +497,48 @@ async fn web(a: &Value) -> Result<String> {
             return Ok(out);
         }
         "download" => {
+            use std::io::Write;
+            const MAX_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
             let url = opt_str(a, "text").ok_or_else(|| anyhow!("download needs text=<url>"))?;
-            let dest = std::env::temp_dir().join(
-                url.rsplit('/')
-                    .next()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("download.bin"),
-            );
+            let filename = safe_download_filename(url);
+            let dest = std::env::temp_dir().join(filename);
             let client = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(120))
                 .build()?;
-            let bytes = client.get(url).send().await?.bytes().await?;
-            std::fs::write(&dest, &bytes)?;
-            return Ok(format!("saved {} ({} KB)", dest.display(), bytes.len() / 1024));
+            let mut resp = client.get(url).send().await?;
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(anyhow!("download failed with HTTP {status} for {url}"));
+            }
+            if let Some(len) = resp.content_length()
+                && len > MAX_DOWNLOAD_BYTES
+            {
+                return Err(anyhow!(
+                    "download size {len} bytes exceeds {} GiB safety cap",
+                    MAX_DOWNLOAD_BYTES / (1024 * 1024 * 1024)
+                ));
+            }
+            let file = std::fs::File::create(&dest)?;
+            let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+            let mut written = 0u64;
+            while let Some(chunk) = resp.chunk().await? {
+                written += chunk.len() as u64;
+                if written > MAX_DOWNLOAD_BYTES {
+                    drop(writer);
+                    let _ = std::fs::remove_file(&dest);
+                    return Err(anyhow!(
+                        "download exceeded {} GiB safety cap",
+                        MAX_DOWNLOAD_BYTES / (1024 * 1024 * 1024)
+                    ));
+                }
+                if let Err(err) = writer.write_all(&chunk) {
+                    drop(writer);
+                    let _ = std::fs::remove_file(&dest);
+                    return Err(err.into());
+                }
+            }
+            writer.flush()?;
+            return Ok(format!("saved {} ({} KB)", dest.display(), written / 1024));
         }
         _ => {}
     }
@@ -566,10 +595,10 @@ async fn web(a: &Value) -> Result<String> {
         }
         "html" => {
             let sel = opt_str(a, "text").unwrap_or("body");
-            let escaped = sel.replace('\'', "\\'");
+            let sel_json = serde_json::to_string(sel)?;
             let js = format!(
-                "(() => {{ const el = document.querySelector('{escaped}'); \
-                 return el ? el.outerHTML.slice(0, 20000) : 'no element matches {escaped}'; }})()"
+                "(() => {{ const sel = {sel_json}; const el = document.querySelector(sel); \
+                 return el ? el.outerHTML.slice(0, 20000) : 'no element matches ' + sel; }})()"
             );
             cdp.eval_str(&js).await?
         }
@@ -685,6 +714,27 @@ async fn web(a: &Value) -> Result<String> {
     Ok(format!("{label}\n{}\n{out}", header(&cdp).await))
 }
 
+fn safe_download_filename(url: &str) -> String {
+    let without_query = url.split(['?', '#']).next().unwrap_or(url);
+    let raw_tail = without_query.rsplit('/').next().unwrap_or("");
+    let cleaned: String = raw_tail
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('.');
+    if trimmed.is_empty() {
+        "download.bin".to_string()
+    } else {
+        trimmed.chars().take(120).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -721,5 +771,15 @@ mod tests {
         let s = short_url(&long);
         assert!(s.chars().count() < 100, "{s}");
         assert_eq!(short_url("https://a.b/c?token=xyz"), "https://a.b/c");
+    }
+
+    #[test]
+    fn download_filenames_are_sanitized() {
+        assert_eq!(
+            safe_download_filename("https://example.com/files/cv.pdf?token=123#page=1"),
+            "cv.pdf"
+        );
+        assert_eq!(safe_download_filename("https://example.com/.."), "download.bin");
+        assert_eq!(safe_download_filename("https://example.com/"), "download.bin");
     }
 }
