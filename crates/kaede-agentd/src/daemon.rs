@@ -2197,6 +2197,41 @@ impl DaemonApp {
                     }
                 }
 
+                // A scheduled power step runs here, at the end of the turn, so
+                // the plan is already saved: a reboot is closed on the next
+                // boot, and a shutdown is closed by the runtime, never by the
+                // agent. Both are detached, so the request outlives this
+                // process and the turn is not killed mid-sentence.
+                if !abort.load(Ordering::SeqCst) && !ctrl.has_pending_steer()
+                    && let Ok(Some(sess_now)) = self.store.get_session(session_id)
+                    && let Some((action, title, _id)) = due_power_step(&sess_now.steps, wrote_memory_this_turn)
+                {
+                    let verb = match action {
+                        kaede_tools::power_tool::PowerAction::Reboot => "reboot",
+                        kaede_tools::power_tool::PowerAction::Shutdown => "poweroff",
+                    };
+                    // Record the intent before dispatching, so a reboot that
+                    // kills the process still leaves the evidence behind.
+                    let mut patched = sess_now.steps.clone();
+                    for step in &mut patched {
+                        if step.title == title
+                            && matches!(step.status, StepStatus::Pending | StepStatus::InProgress)
+                        {
+                            step.note = Some(format!(
+                                "Solicitado: systemctl {verb} --no-block; se cierra al arrancar."
+                            ));
+                        }
+                    }
+                    let _ = self.persist_steps(session_id, &patched);
+                    self.emit(ServerEvent::Notice {
+                        session_id: session_id.to_string(),
+                        level: "info".into(),
+                        message: format!("Ejecutando el paso programado: {title}"),
+                    });
+                    let outcome = run_power_step(action, verb).await;
+                    final_text = format!("{final_text}\n\n[system_power] {outcome}");
+                }
+
                 // Auto-mark the checklist memory step if memory was persisted during this turn
                 // and all non-memory tasks/subtasks are already completed, then perform a
                 // bounded completion/memory audit before closing cleanly.
@@ -3484,6 +3519,50 @@ impl DaemonApp {
                 tracing::info!(session = %info.session_id, "session already running; skipping resume");
                 continue;
             }
+            // A reboot step requested before the restart is complete once the
+            // machine is back: close it here, from the persisted intent, so the
+            // agent never has to remember it or mark it by hand.
+            if let Ok(Some(sess)) = self.store.get_session(&info.session_id)
+                && sess.steps.iter().any(|step| {
+                    kaede_tools::power_tool::power_step(&step.title)
+                        == Some(kaede_tools::power_tool::PowerAction::Reboot)
+                        && step
+                            .note
+                            .as_deref()
+                            .is_some_and(|n| n.starts_with("Solicitado:"))
+                        && matches!(step.status, StepStatus::Pending | StepStatus::InProgress)
+                })
+            {
+                let mut patched = sess.steps.clone();
+                for step in &mut patched {
+                    let is_reboot = kaede_tools::power_tool::power_step(&step.title)
+                        == Some(kaede_tools::power_tool::PowerAction::Reboot);
+                    let was_requested = step
+                        .note
+                        .as_deref()
+                        .is_some_and(|n| n.starts_with("Solicitado:"));
+                    if is_reboot
+                        && was_requested
+                        && matches!(step.status, StepStatus::Pending | StepStatus::InProgress)
+                    {
+                        step.status = StepStatus::Done;
+                        step.note = Some(
+                            "Reinicio completado: el equipo arrancó y el plan continuó.".to_string(),
+                        );
+                    }
+                }
+                match self.persist_steps(&info.session_id, &patched) {
+                    Ok(()) => tracing::info!(
+                        session = %info.session_id,
+                        "reboot step closed after the machine came back"
+                    ),
+                    Err(err) => tracing::warn!(
+                        session = %info.session_id,
+                        error = %err,
+                        "could not close the reboot step"
+                    ),
+                }
+            }
             if let Ok(repaired) = self.store.repair_dangling_tool_calls(&info.session_id)
                 && repaired > 0
             {
@@ -4226,12 +4305,27 @@ impl AgentCallbacks for DaemonApp {
             .iter()
             .map(|s| kaede_core::protocol::StepItem::new(s.clone(), kaede_core::protocol::StepStatus::Pending))
             .collect();
-        let normalized = kaede_core::steps::apply_step_command(
-            existing,
-            StepCommand::Set { steps: items },
-            &policy,
-        )
-        .map_err(|err| anyhow::anyhow!(err))?;
+
+        // A workflow is a procedure for ONE step, not a replacement for the
+        // whole plan. When a checklist already exists, its steps are nested
+        // under the active task, so "step 4 is compiling this app" expands into
+        // the compile sublist while the rest of the plan stays intact.
+        let has_plan = kaede_core::steps::has_open_non_memory_nodes(&existing);
+        let command = if has_plan {
+            match kaede_core::steps::active_node_info(&existing) {
+                Some(active) => StepCommand::AddSubtasks {
+                    parent_id: Some(active.id),
+                    steps: items,
+                    prepend: false,
+                },
+                None => StepCommand::Set { steps: items },
+            }
+        } else {
+            StepCommand::Set { steps: items }
+        };
+        let nested = matches!(command, StepCommand::AddSubtasks { .. });
+        let normalized = kaede_core::steps::apply_step_command(existing, command, &policy)
+            .map_err(|err| anyhow::anyhow!(err))?;
         self.persist_steps(session_id, &normalized.steps)?;
         let node_ids: Vec<String> = normalized
             .steps
@@ -4245,11 +4339,16 @@ impl AgentCallbacks for DaemonApp {
         entry.applied_revision = Some(wf.revision);
         entry.applied_nodes = node_ids;
         Ok(format!(
-            "Applied workflow '{}' (id={}, rev={}): {} steps materialized into the checklist.\n{}",
+            "Applied workflow '{}' (id={}, rev={}): {} steps materialized {} into the checklist.\n{}",
             wf.title,
             wf.id,
             wf.revision,
             steps.len(),
+            if nested {
+                "as subtasks of the active task"
+            } else {
+                "as the checklist"
+            },
             normalized.format_summary()
         ))
     }
@@ -5492,6 +5591,72 @@ fn check_leaf_work_gate(
         ));
     }
     Ok(true)
+}
+
+/// Fire a scheduled power step, once the plan has reached it.
+///
+/// The command is detached from the daemon's cgroup with `--no-block`, so the
+/// turn is not killed by its own shutdown request and systemd keeps the job
+/// after this process dies. The step is deliberately NOT marked done here: a
+/// reboot step is closed on the next boot, and a shutdown step is closed by the
+/// runtime that ran it, never by the agent.
+async fn run_power_step(action: kaede_tools::power_tool::PowerAction, verb: &str) -> String {
+    let args: Vec<String> = vec![format!("{verb}"), "--no-block".to_string()];
+    let mut cmd = kaede_tools::detach::program_command("systemctl", &args);
+    let result = cmd.stdin(std::process::Stdio::null()).output().await;
+    match result {
+        Ok(out) if out.status.success() => format!("systemctl {verb} --no-block dispatched"),
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            tracing::warn!(action = action.verb(), error = %err, "power step failed");
+            format!("systemctl {verb} failed: {err}")
+        }
+        Err(err) => {
+            tracing::warn!(action = action.verb(), error = %err, "power step could not run");
+            format!("systemctl {verb} could not run: {err}")
+        }
+    }
+}
+
+/// The power step the plan has reached, if any.
+///
+/// A reboot runs as soon as it becomes the active step; a shutdown runs only
+/// when nothing else is open, because it ends the machine.
+fn due_power_step(
+    steps: &[StepItem],
+    memory_written: bool,
+) -> Option<(kaede_tools::power_tool::PowerAction, String, Option<String>)> {
+    // Work left open means the plan is not finished; close it before cutting
+    // the machine's power, or the last tasks vanish with no trace.
+    let all_closed = !kaede_core::steps::has_open_non_memory_nodes(steps);
+    // The final memory step must have run: a shutdown is the last thing the
+    // system does, so nothing can be persisted afterwards.
+    let memory_ok = memory_written || !kaede_core::steps::has_pending_memory_step(steps);
+    for step in steps {
+        let Some(action) = kaede_tools::power_tool::power_step(&step.title) else {
+            continue;
+        };
+        let open = matches!(step.status, StepStatus::Pending | StepStatus::InProgress);
+        if !open {
+            continue;
+        }
+        match action {
+            kaede_tools::power_tool::PowerAction::Shutdown => {
+                if all_closed && memory_ok {
+                    return Some((action, step.title.clone(), step.id.clone()));
+                }
+            }
+            kaede_tools::power_tool::PowerAction::Reboot => {
+                let ready = kaede_core::steps::active_node_info(steps)
+                    .map(|a| a.title.contains(kaede_tools::power_tool::POWER_MARKER))
+                    .unwrap_or(false);
+                if ready {
+                    return Some((action, step.title.clone(), step.id.clone()));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Whether every task in the plan is closed, so the checklist can be retired.

@@ -1780,11 +1780,39 @@ fn auto_advance_sequential_focus(steps: &mut [StepItem]) {
     }
 }
 
+/// Marker a power step carries in its title (see kaede_tools::power_tool).
+const POWER_MARKER: &str = "[power]";
+
+/// Refuse a shutdown that would leave work behind.
+///
+/// A scheduled shutdown ends the machine, so anything ordered after it never
+/// runs. It is only accepted as the final entry, after the memory evaluation:
+/// otherwise the plan silently loses whatever followed.
+fn validate_power_placement(steps: &[StepItem]) -> Result<(), String> {
+    let flat: Vec<&StepItem> = steps.iter().collect();
+    let shutdown_at = flat
+        .iter()
+        .position(|s| s.title.contains(POWER_MARKER) && s.title.to_lowercase().contains("apagar"));
+    let Some(index) = shutdown_at else {
+        return Ok(());
+    };
+    let after = flat.len() - index - 1;
+    if after > 0 {
+        return Err(format!(
+            "a shutdown step must be the LAST entry in the checklist: {after} step(s) are still \
+             ordered after it and would never run. Move it to the end (after the memory step) or \
+             use a reboot step, which resumes the plan when the machine comes back."
+        ));
+    }
+    Ok(())
+}
+
 fn finish_mutation(
     existing: &[StepItem],
     mut norm: NormalizedSteps,
     policy: &StepPolicy,
 ) -> Result<NormalizedSteps, String> {
+    validate_power_placement(&norm.steps)?;
     if policy.strict_sequential {
         validate_sequential_invariants(existing, &norm.steps)?;
         auto_advance_sequential_focus(&mut norm.steps);
@@ -3066,5 +3094,108 @@ mod tests {
         )
         .unwrap_err();
         assert!(skip_err.contains("requires a brief `note`"), "got: {skip_err}");
+    }
+}
+
+#[cfg(test)]
+mod power_placement_tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_must_be_last() {
+        let ok = vec![
+            StepItem::new("Compilar", StepStatus::Pending),
+            StepItem::new("[power] Apagar el equipo al terminar", StepStatus::Pending),
+        ];
+        assert!(validate_power_placement(&ok).is_ok());
+
+        let bad = vec![
+            StepItem::new("[power] Apagar el equipo al terminar", StepStatus::Pending),
+            StepItem::new("Compilar", StepStatus::Pending),
+        ];
+        let err = validate_power_placement(&bad).unwrap_err();
+        assert!(err.contains("LAST entry"), "{err}");
+    }
+
+    #[test]
+    fn reboot_may_sit_anywhere() {
+        let steps = vec![
+            StepItem::new("[power] Reiniciar el equipo y continuar", StepStatus::Pending),
+            StepItem::new("Compilar", StepStatus::Pending),
+            StepItem::new("Guardar memoria y evaluar workflows", StepStatus::Pending),
+        ];
+        assert!(validate_power_placement(&steps).is_ok());
+    }
+
+    #[test]
+    fn a_plan_without_power_steps_is_untouched() {
+        let steps = vec![StepItem::new("Compilar", StepStatus::Pending)];
+        assert!(validate_power_placement(&steps).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod workflow_nesting_tests {
+    use super::*;
+
+    fn policy() -> StepPolicy {
+        StepPolicy::default()
+    }
+
+    #[test]
+    fn workflow_steps_nest_under_the_active_task() {
+        // A plan with step 4 still open: the workflow must expand INSIDE it,
+        // not replace the whole list.
+        let plan = vec![
+            StepItem::new("Preparar el entorno", StepStatus::Done),
+            StepItem::new("Compilar la app", StepStatus::InProgress),
+            StepItem::new("Publicar", StepStatus::Pending),
+        ];
+        let active = active_node_info(&plan).expect("an active task exists");
+        let children = vec![
+            StepItem::new("Ejecutar gradle assembleDebug", StepStatus::Pending),
+            StepItem::new("Instalar el APK", StepStatus::Pending),
+        ];
+        let out = apply_step_command(
+            plan,
+            StepCommand::AddSubtasks {
+                parent_id: Some(active.id),
+                steps: children,
+                prepend: false,
+            },
+            &policy(),
+        )
+        .expect("nesting must be accepted");
+
+        // The three original steps survive, plus the auto-appended memory step.
+        assert_eq!(out.steps.len(), 4, "{:?}", out.steps);
+        assert!(
+            out.steps.iter().any(|s| is_memory_step(&s.title)),
+            "the memory step is still appended last"
+        );
+        let compile = out
+            .steps
+            .iter()
+            .find(|s| s.title.contains("Compilar"))
+            .expect("the compile step still exists");
+        assert!(
+            compile.subtasks.iter().any(|s| s.title.contains("gradle")),
+            "the workflow steps expanded inside the compile step: {:?}",
+            compile.subtasks
+        );
+    }
+
+    #[test]
+    fn a_workflow_on_an_empty_plan_becomes_the_plan() {
+        let children = vec![StepItem::new("Paso uno", StepStatus::Pending)];
+        let out = apply_step_command(
+            Vec::new(),
+            StepCommand::Set { steps: children },
+            &policy(),
+        )
+        .expect("set on an empty plan is fine");
+        // The plan keeps its own step and gains the trailing memory step.
+        assert_eq!(out.steps.len(), 2, "{:?}", out.steps);
+        assert_eq!(out.steps[0].title, "Paso uno");
     }
 }

@@ -12,6 +12,8 @@ pub mod fs_tools;
 pub mod json_query;
 pub mod mcp;
 pub mod native;
+pub mod power_guard;
+pub mod power_tool;
 pub mod proc_tools;
 pub mod registry;
 pub mod system_tools;

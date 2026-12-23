@@ -626,6 +626,12 @@ impl ToolRegistry {
             defs.push(tool_def(name, desc, params));
         }
 
+        // Programación de reinicio/apagado como paso del checklist.
+        {
+            let (name, desc, params) = crate::power_tool::tool_definition();
+            defs.push(tool_def(name, desc, params));
+        }
+
         // Control nativo de la interfaz (ratón, teclado, pantalla, ventanas).
         // Solo tiene sentido cuando hay sesión gráfica; si no la hay, las tools
         // se anuncian igual y responden con un error claro al invocarlas.
@@ -1136,6 +1142,20 @@ impl ToolRegistry {
             "bash" => {
                 if ctx.read_only {
                     bail!("bash disabled in read-only subagent");
+                }
+                // Powering the machine off or rebooting from a shell kills the
+                // turn mid-flight and leaves the checklist in an unknown state.
+                // The native `system_power` tool schedules it as a checklist
+                // step instead, so the plan survives the restart.
+                if let Some(cmd) = args.get("command").and_then(|v| v.as_str())
+                    && let Some(verb) = crate::power_guard::forbidden_power_command(cmd)
+                {
+                    bail!(
+                        "`{verb}` is blocked: a direct power command kills the turn and loses the \
+                         checklist. Use the native `system_power` tool to schedule a reboot or a \
+                         shutdown as a checklist step; it runs at the right point and the plan \
+                         resumes after the machine comes back."
+                    );
                 }
                 let effective_cwd = match args.get("cwd").and_then(|v| v.as_str()) {
                     Some(raw) if !raw.trim().is_empty() => {
@@ -1906,6 +1926,33 @@ impl ToolRegistry {
                 if other == "json_query" {
                     let text = crate::json_query::call(&args, &ctx.cwd)?;
                     return Ok(ToolOutput::ok(text));
+                }
+                // Programación de energía: no ejecuta nada, devuelve el paso
+                // que el daemon debe insertar en el checklist.
+                if other == "system_power" {
+                    if ctx.read_only {
+                        bail!("'system_power' no está permitido en un subagente de solo lectura");
+                    }
+                    let action = crate::power_tool::PowerAction::parse(
+                        args.get("action").and_then(|v| v.as_str()).unwrap_or(""),
+                    )?;
+                    let reason = args
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let title = if reason.is_empty() {
+                        action.step_title()
+                    } else {
+                        format!("{} — {reason}", action.step_title())
+                    };
+                    return Ok(ToolOutput::ok(format!(
+                        "scheduled {} as a checklist step: \"{title}\". \
+                         Insert it with update_steps (action=\"add_tasks\" for a reboot at any \
+                         position, or at the very end for a shutdown). Do NOT mark it done: the \
+                         runtime closes it when it actually runs.",
+                        action.verb()
+                    )));
                 }
                 // Tools de sistema nativas.
                 if crate::system_tools::is_system_tool(other) {
