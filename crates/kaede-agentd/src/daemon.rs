@@ -1,4 +1,7 @@
-use crate::agent_guard::{TurnProgressMonitor, build_loop_break_message, build_turn_memory_gate};
+use crate::agent_guard::{
+    TurnProgressMonitor, build_correction_directive, build_loop_break_message,
+    build_turn_memory_gate,
+};
 use crate::channels::{
     clip_inline_preview, discord, extract_tool_command_preview, short_tool_name, telegram,
     whatsapp,
@@ -1597,6 +1600,24 @@ impl DaemonApp {
                 None => preflight_ctx = Some(guard_note),
             }
         }
+        // Several corrections can arrive back to back while the user remembers
+        // extra points. They are already merged into one message above, so the
+        // directive is built once for the whole batch: one checklist edit, no
+        // extra turn per fragment.
+        if let Ok(Some(sess_now)) = self.store.get_session(session_id)
+            && let Some(correction) = build_correction_directive(
+                &combined_text,
+                kaede_core::steps::has_open_non_memory_nodes(&sess_now.steps),
+            )
+        {
+            match &mut preflight_ctx {
+                Some(ctx) => {
+                    ctx.push('\n');
+                    ctx.push_str(&correction);
+                }
+                None => preflight_ctx = Some(correction),
+            }
+        }
         if let Some(ref pf) = preflight {
             self.emit(ServerEvent::MemoryPreflight {
                 session_id: session_id.to_string(),
@@ -1792,6 +1813,22 @@ impl DaemonApp {
                     ctx.push_str(&guard_note);
                 }
                 None => preflight_ctx = Some(guard_note),
+            }
+        }
+        // A correction must become a checklist entry, not a paragraph. Without
+        // this the agent acknowledges the fix and keeps executing the old plan.
+        if is_human_turn
+            && let Some(correction) = build_correction_directive(
+                user_text,
+                kaede_core::steps::has_open_non_memory_nodes(&session.steps),
+            )
+        {
+            match &mut preflight_ctx {
+                Some(ctx) => {
+                    ctx.push('\n');
+                    ctx.push_str(&correction);
+                }
+                None => preflight_ctx = Some(correction),
             }
         }
         if let Some(ref pf) = preflight {
@@ -4020,6 +4057,14 @@ fn count_non_memory_subtree(subtasks: &[StepItem]) -> usize {
 
 impl DaemonApp {
     fn persist_steps(&self, session_id: &str, steps: &[StepItem]) -> anyhow::Result<()> {
+        // A finished plan is retired instead of being kept forever: leaving it
+        // in place makes every later turn append to a list that no longer
+        // describes the work, and the checklist grows without meaning.
+        let steps = if plan_is_finished(steps) {
+            &[][..]
+        } else {
+            steps
+        };
         self.store.update_session_steps(session_id, steps)?;
         self.emit(ServerEvent::StepsUpdated {
             session_id: session_id.to_string(),
@@ -5435,6 +5480,14 @@ fn check_leaf_work_gate(
         ));
     }
     Ok(true)
+}
+
+/// Whether every task in the plan is closed, so the checklist can be retired.
+///
+/// An empty plan is not "finished": it is simply absent, and clearing it again
+/// would emit a pointless update on every turn.
+fn plan_is_finished(steps: &[StepItem]) -> bool {
+    !steps.is_empty() && !kaede_core::steps::has_open_non_memory_nodes(steps)
 }
 
 fn format_active_plan_guard(steps: &[StepItem], is_steer: bool) -> Option<String> {

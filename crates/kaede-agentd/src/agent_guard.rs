@@ -754,6 +754,59 @@ pub fn build_turn_memory_gate(
     None
 }
 
+/// Whether a user message redirects or corrects work already in flight.
+///
+/// A correction is not a new request: it changes what the current plan must
+/// do. Treating it as a fresh prompt is how a fix gets acknowledged in prose
+/// and then never executed, so the same defect survives the turn.
+pub fn is_correction_prompt(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let trimmed = lower.trim();
+    if trimmed.chars().count() < 4 {
+        return false;
+    }
+    const MARKERS: &[&str] = &[
+        "no, ", "no ", "en realidad", "mejor ", "cambia", "cambialo", "cámbialo",
+        "corrige", "corregir", "corrección", "correccion", "arregla", "arreglar",
+        "falta", "faltó", "olvidaste", "olvidé", "olvide", "se te pasó", "se te paso",
+        "también", "tambien", "además", "ademas", "pero ", "espera", "para ",
+        "incorrecto", "mal ", "está mal", "esta mal", "no funciona", "no sirve",
+        "revisa", "revisar", "verifica", "comprueba", "en vez de", "en lugar de",
+        "instead", "actually", "wrong", "fix ", "also ", "wait", "missing",
+    ];
+    MARKERS.iter().any(|m| trimmed.contains(m))
+}
+
+/// Directive that forces a correction into the running checklist, ordered by
+/// how much it blocks the rest of the plan.
+///
+/// The agent can hold many tasks at once and must close them one by one, so a
+/// correction has to land in the tree instead of in prose. Priority is decided
+/// by blast radius: something that breaks the architecture or invalidates a
+/// later step goes to the front, cosmetic or unrelated work goes to the end.
+pub fn build_correction_directive(user_text: &str, has_open_plan: bool) -> Option<String> {
+    if !is_correction_prompt(user_text) {
+        return None;
+    }
+    let preview: String = user_text.trim().chars().take(200).collect();
+    let placement = if has_open_plan {
+        "The checklist already has open work, so this correction MUST be inserted into it before you continue:\n\
+         - Blocks later steps, breaks the architecture, or invalidates work already done -> `update_steps(action=\"add_subtasks\", prepend=true)` on the affected task, or `action=\"add_tasks\"` with `after_id` pointing at the task it must precede.\n\
+         - Independent but required for the current objective -> `action=\"add_tasks\"` at the position where it belongs.\n\
+         - Cosmetic, optional, or unrelated to the objective -> `action=\"add_tasks\"` at the end.\n\
+         Then close it like any other leaf, with a concrete verification note."
+    } else {
+        "There is no open checklist yet, so create one with `update_steps(action=\"set\")` that starts with this correction and continues with the rest of the request."
+    };
+    Some(format!(
+        "<kaede_correction_directive>\n\
+         The user just corrected or redirected the work: \"{preview}\"\n\
+         {placement}\n\
+         Do NOT answer this correction in prose alone and do NOT leave it out of the checklist: an acknowledged fix that never becomes a task is a fix that never happens.\n\
+         </kaede_correction_directive>"
+    ))
+}
+
 fn is_actionable_prompt(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.chars().count() < 10 {
@@ -975,6 +1028,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn correction_directive_forces_a_checklist_entry() {
+        // A plain request is not a correction.
+        assert!(build_correction_directive("hazme un script que ordene archivos", true).is_none());
+
+        // A correction with an open plan must be inserted, not answered in prose.
+        let d = build_correction_directive("no, corrige el orden: primero el build", true)
+            .expect("correction must produce a directive");
+        assert!(d.contains("add_subtasks"), "{d}");
+        assert!(d.contains("prepend=true"), "{d}");
+        assert!(d.contains("Do NOT answer this correction in prose"), "{d}");
+
+        // Without a plan it must create one instead of appending to nothing.
+        let d2 = build_correction_directive("falta el paso de instalación", false)
+            .expect("correction without a plan must still be directed");
+        assert!(d2.contains("action=\"set\""), "{d2}");
+    }
+
+    #[test]
+    fn batched_corrections_produce_one_directive() {
+        // Several fragments merged into one message, as inject_steer_batch does.
+        let merged = "no, corrige el orden\n\n[Mensaje adicional]\nademás falta el test\n\n[Mensaje adicional]\nrevisa el log";
+        let d = build_correction_directive(merged, true).expect("batch must be directed");
+        assert_eq!(d.matches("<kaede_correction_directive>").count(), 1, "{d}");
+        assert!(d.contains("corrige el orden"), "{d}");
     }
 
     #[test]
