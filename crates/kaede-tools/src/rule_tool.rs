@@ -46,6 +46,16 @@ pub fn tool_definition() -> (&'static str, &'static str, Value) {
                     "type": "string",
                     "description": "Scope, default 'global'."
                 },
+                "commands": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Shell command patterns this rule gates (substring match on the command line, e.g. 'parec', 'ffplay'). When a bash command matches one, the rule is enforced before the command runs. Omit for an advisory-only rule."
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": ["deny", "confirm"],
+                    "description": "What happens when a command matches: 'deny' blocks it outright and it can never run; 'confirm' asks the user first and only runs it if they approve. Default 'confirm'."
+                },
                 "limit": {
                     "type": "integer",
                     "description": "Max items for list."
@@ -106,12 +116,33 @@ pub async fn call(memory: &KaedeMemory, args: &Value) -> anyhow::Result<ToolOutp
                 .get("scope")
                 .and_then(|v| v.as_str())
                 .unwrap_or("global");
+            let commands = str_list(args, "commands");
+            let kind = match args.get("kind").and_then(|v| v.as_str()) {
+                Some(raw) => kaede_memory::RuleKind::parse(raw).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "unknown rule kind '{raw}'; expected 'deny' or 'confirm'"
+                    )
+                })?,
+                None => kaede_memory::RuleKind::Confirm,
+            };
             let id = memory
-                .save_rule(&text, &workflows, project, scope)
+                .save_rule_with_commands(&text, &workflows, project, scope, &commands, kind)
                 .await?;
+            let gate = if commands.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "\nIt {} shell commands matching: {}",
+                    match kind {
+                        kaede_memory::RuleKind::Deny => "BLOCKS",
+                        kaede_memory::RuleKind::Confirm => "ASKS YOU BEFORE RUNNING",
+                    },
+                    commands.join(", ")
+                )
+            };
             Ok(ToolOutput::ok(format!(
                 "Saved rule id={id} linked to {} workflow(s): {}\n\
-                 It will be injected into the prompt when one of those workflows is applied.",
+                 It will be injected into the prompt when one of those workflows is applied.{gate}",
                 workflows.len(),
                 workflows.join(", ")
             )))

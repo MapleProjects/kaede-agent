@@ -811,8 +811,11 @@ pub async fn scroll(cdp: &Cdp, direction: &str, amount: i64) -> Result<String> {
 
 /// Wait until the page stops changing, or the deadline passes.
 ///
-/// Polls `document.readyState` and the body length instead of sleeping a fixed
-/// second: a static page settles in ~50 ms and a slow one gets the full budget.
+/// Polls `document.readyState` and a cheap structural signature instead of
+/// sleeping a fixed second. The signature deliberately avoids `innerText`:
+/// reading it forces a layout of the whole document, which on a heavy page
+/// costs more than the poll interval and made every navigation feel slow.
+/// A static page settles in ~80 ms and a slow one gets the full budget.
 pub async fn settle(cdp: &Cdp, budget_ms: u64) -> Result<String> {
     let start = std::time::Instant::now();
     let mut last = String::new();
@@ -820,20 +823,24 @@ pub async fn settle(cdp: &Cdp, budget_ms: u64) -> Result<String> {
     while start.elapsed().as_millis() < budget_ms as u128 {
         let probe = cdp
             .eval_str(
-                "document.readyState + ':' + (document.body ? document.body.innerText.length : 0)",
+                "document.readyState + ':' + (document.body ? document.body.childElementCount : 0) \
+                 + ':' + (document.body ? document.body.scrollHeight : 0) \
+                 + ':' + document.images.length",
             )
             .await
             .unwrap_or_default();
-        if probe == last {
+        // Two identical probes are enough: the first one already reflects the
+        // state after the previous interval, so a third only adds latency.
+        if probe == last && !probe.is_empty() {
             stable += 1;
-            if stable >= 3 {
+            if stable >= 2 {
                 return Ok(format!("settled in {} ms", start.elapsed().as_millis()));
             }
         } else {
             stable = 0;
             last = probe;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
     }
     Ok(format!("still busy after {budget_ms} ms"))
 }

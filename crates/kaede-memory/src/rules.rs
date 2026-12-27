@@ -38,6 +38,32 @@ use std::collections::HashSet;
 /// slots.
 pub const RULES_LIMIT: usize = 8;
 
+/// What happens when a command matches a rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleKind {
+    /// The command is always blocked. It cannot be run at all.
+    Deny,
+    /// The command needs the user's explicit approval before it runs.
+    Confirm,
+}
+
+impl RuleKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RuleKind::Deny => "deny",
+            RuleKind::Confirm => "confirm",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_lowercase().as_str() {
+            "deny" | "prohibit" | "prohibitive" | "block" | "forbid" => Some(RuleKind::Deny),
+            "confirm" | "ask" | "approve" | "evaluation" => Some(RuleKind::Confirm),
+            _ => None,
+        }
+    }
+}
+
 /// One rule as the prompt sees it.
 #[derive(Debug, Clone)]
 pub struct Rule {
@@ -46,6 +72,48 @@ pub struct Rule {
     /// Workflows this rule is linked to. Empty = global rule.
     pub workflows: Vec<String>,
     pub project: Option<String>,
+    /// Command patterns that trigger this rule (substring match on the shell
+    /// command). Empty = the rule is advisory only and blocks nothing.
+    pub commands: Vec<String>,
+    /// Whether a matching command is blocked outright or needs confirmation.
+    pub kind: RuleKind,
+}
+
+/// Tag prefix that stores a command pattern on the rule node.
+const CMD_TAG_PREFIX: &str = "cmd:";
+/// Tag that stores the rule kind on the rule node.
+const KIND_TAG_PREFIX: &str = "rule-kind:";
+
+/// Read the command patterns and kind out of a rule node's tags.
+fn parse_rule_tags(tags: &[String]) -> (Vec<String>, RuleKind) {
+    let mut commands = Vec::new();
+    let mut kind = RuleKind::Confirm;
+    for tag in tags {
+        if let Some(cmd) = tag.strip_prefix(CMD_TAG_PREFIX) {
+            let cmd = cmd.trim();
+            if !cmd.is_empty() {
+                commands.push(cmd.to_string());
+            }
+        } else if let Some(raw) = tag.strip_prefix(KIND_TAG_PREFIX)
+            && let Some(parsed) = RuleKind::parse(raw)
+        {
+            kind = parsed;
+        }
+    }
+    (commands, kind)
+}
+
+/// Tags of a point payload, as plain strings.
+fn payload_tags(payload: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
+    payload
+        .get("tags")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Lowercase alphanumeric tokens of length >= 3, for cheap relevance ranking.
@@ -69,6 +137,24 @@ impl KaedeMemory {
         project: Option<&str>,
         scope: &str,
     ) -> anyhow::Result<String> {
+        self.save_rule_with_commands(text, workflows, project, scope, &[], RuleKind::Confirm)
+            .await
+    }
+
+    /// Save a rule that also blocks or gates shell commands.
+    ///
+    /// `commands` are substring patterns matched against the shell command
+    /// line. `kind` decides whether a match is blocked outright (`Deny`) or
+    /// needs the user's approval (`Confirm`).
+    pub async fn save_rule_with_commands(
+        &self,
+        text: &str,
+        workflows: &[String],
+        project: Option<&str>,
+        scope: &str,
+        commands: &[String],
+        kind: RuleKind,
+    ) -> anyhow::Result<String> {
         let text = text.trim();
         if text.is_empty() {
             bail!("Rule text cannot be empty");
@@ -83,6 +169,16 @@ impl KaedeMemory {
                  a rule that applies to everything would be injected on every turn."
             );
         }
+        let mut tags = vec!["rule".to_string()];
+        for cmd in commands {
+            let cmd = cmd.trim();
+            if !cmd.is_empty() {
+                tags.push(format!("{CMD_TAG_PREFIX}{cmd}"));
+            }
+        }
+        if !commands.is_empty() {
+            tags.push(format!("{KIND_TAG_PREFIX}{}", kind.as_str()));
+        }
         let res = self
             .write_node(WriteRequest {
                 kind: "rule".to_string(),
@@ -94,7 +190,7 @@ impl KaedeMemory {
                     scope.trim().to_string()
                 },
                 project: project.map(str::to_string),
-                tags: vec!["rule".to_string()],
+                tags,
                 entities: Vec::new(),
                 links: Vec::new(),
                 supersedes_id: None,
@@ -191,11 +287,14 @@ impl KaedeMemory {
                             .collect()
                     })
                     .unwrap_or_default();
+                let (commands, kind) = parse_rule_tags(&payload_tags(&p.payload));
                 let rule = Rule {
                     id: p.id.clone(),
                     text,
                     workflows,
                     project: rule_project.map(str::to_string),
+                    commands,
+                    kind,
                 };
                 // A rule only applies when one of its workflows is in play.
                 // There are no global rules: an unlinked rule is a data error
@@ -261,6 +360,7 @@ impl KaedeMemory {
                 if text.is_empty() {
                     return None;
                 }
+                let (commands, kind) = parse_rule_tags(&payload_tags(&p.payload));
                 Some(Rule {
                     id: p.id.clone(),
                     text,
@@ -270,6 +370,8 @@ impl KaedeMemory {
                         .get("project")
                         .and_then(|v| v.as_str())
                         .map(str::to_string),
+                    commands,
+                    kind,
                 })
             })
             .collect())
@@ -316,6 +418,7 @@ impl KaedeMemory {
                             .collect()
                     })
                     .unwrap_or_default();
+                let (commands, kind) = parse_rule_tags(&payload_tags(&p.payload));
                 Some(Rule {
                     id: p.id.clone(),
                     text,
@@ -325,9 +428,58 @@ impl KaedeMemory {
                         .get("project")
                         .and_then(|v| v.as_str())
                         .map(str::to_string),
+                    commands,
+                    kind,
                 })
             })
             .collect())
+    }
+}
+
+/// A rule that matches a shell command, with the reason it matched.
+#[derive(Debug, Clone)]
+pub struct CommandRuleHit {
+    pub rule: Rule,
+    /// The command pattern that matched.
+    pub pattern: String,
+}
+
+impl KaedeMemory {
+    /// Rules whose command patterns match `command`.
+    ///
+    /// Matching is a case-insensitive substring test, so a rule for `parec`
+    /// catches `parec --device=...` too. Rules without command patterns are
+    /// advisory only and never match. A `Deny` hit wins over a `Confirm` hit.
+    pub async fn rules_blocking_command(
+        &self,
+        command: &str,
+        project: Option<&str>,
+    ) -> anyhow::Result<Vec<CommandRuleHit>> {
+        let rules = self.list_rules(512).await?;
+        let needle = command.to_lowercase();
+        let mut hits = Vec::new();
+        for rule in rules {
+            if let Some(rp) = rule.project.as_deref()
+                && Some(rp) != project
+            {
+                continue;
+            }
+            for pattern in &rule.commands {
+                if needle.contains(&pattern.to_lowercase()) {
+                    hits.push(CommandRuleHit {
+                        rule: rule.clone(),
+                        pattern: pattern.clone(),
+                    });
+                    break;
+                }
+            }
+        }
+        // A hard block always wins, so the caller only has to look at the first.
+        hits.sort_by_key(|h| match h.rule.kind {
+            RuleKind::Deny => 0,
+            RuleKind::Confirm => 1,
+        });
+        Ok(hits)
     }
 }
 
@@ -338,12 +490,24 @@ pub fn render_rules_block(rules: &[Rule]) -> String {
     }
     let mut lines = Vec::new();
     for r in rules {
-        lines.push(format!(
+        let mut line = format!(
             "- {} (id={}, applies with {} workflow(s))",
             r.text,
             r.id,
             r.workflows.len()
-        ));
+        );
+        if !r.commands.is_empty() {
+            let verb = match r.kind {
+                RuleKind::Deny => "BLOCKS",
+                RuleKind::Confirm => "ASKS BEFORE RUNNING",
+            };
+            line.push_str(&format!(
+                " [{} commands matching: {}]",
+                verb,
+                r.commands.join(", ")
+            ));
+        }
+        lines.push(line);
     }
     format!(
         "<kaede_rules>\n\
@@ -534,6 +698,8 @@ mod tests {
             text: "always install kaede-agent after building".into(),
             workflows: Vec::new(),
             project: None,
+            commands: Vec::new(),
+            kind: RuleKind::Confirm,
         };
         let out = render_rules_block(&[r]);
         assert!(out.contains("applies with 0 workflow(s)"));
@@ -552,12 +718,16 @@ mod tests {
                 text: "always install kaede-agent after building".into(),
                 workflows: vec!["wf-build".into()],
                 project: None,
+                commands: Vec::new(),
+                kind: RuleKind::Confirm,
             },
             Rule {
                 id: "r2".into(),
                 text: "never push without tests".into(),
                 workflows: vec!["wf-1".into(), "wf-2".into()],
                 project: None,
+                commands: Vec::new(),
+                kind: RuleKind::Confirm,
             },
         ];
         let out = render_rules_block(&rules);
@@ -573,5 +743,154 @@ mod tests {
         assert!(t.contains("always"));
         assert!(t.contains("install"));
         assert!(!t.contains("ka")); // too short
+    }
+
+    #[test]
+    fn rule_kind_parses_its_aliases() {
+        assert_eq!(RuleKind::parse("deny"), Some(RuleKind::Deny));
+        assert_eq!(RuleKind::parse("prohibit"), Some(RuleKind::Deny));
+        assert_eq!(RuleKind::parse("confirm"), Some(RuleKind::Confirm));
+        assert_eq!(RuleKind::parse("ask"), Some(RuleKind::Confirm));
+        assert_eq!(RuleKind::parse("nonsense"), None);
+    }
+
+    #[test]
+    fn rule_tags_round_trip_commands_and_kind() {
+        let tags = vec![
+            "rule".to_string(),
+            "cmd:parec".to_string(),
+            "cmd:ffplay".to_string(),
+            "rule-kind:deny".to_string(),
+        ];
+        let (commands, kind) = parse_rule_tags(&tags);
+        assert_eq!(commands, vec!["parec".to_string(), "ffplay".to_string()]);
+        assert_eq!(kind, RuleKind::Deny);
+    }
+
+    #[test]
+    fn rule_tags_default_to_confirm_without_commands() {
+        let (commands, kind) = parse_rule_tags(&["rule".to_string()]);
+        assert!(commands.is_empty());
+        assert_eq!(kind, RuleKind::Confirm);
+    }
+
+    #[tokio::test]
+    async fn a_deny_rule_matches_a_command_by_substring() {
+        let mem = test_memory();
+        let wf = mem
+            .save_workflow(crate::types::WorkflowSaveRequest {
+                title: "Medir audio".into(),
+                trigger: "cuando hay que medir audio".into(),
+                steps: vec!["Medir".into()],
+                observations: Vec::new(),
+                avoid: Vec::new(),
+                entities: Vec::new(),
+                tags: Vec::new(),
+                scope: "global".into(),
+                project: None,
+                reason: None,
+                source: Some("test".into()),
+            })
+            .await
+            .unwrap();
+        mem.save_rule_with_commands(
+            "never play audio without asking",
+            &[wf.id.clone()],
+            None,
+            "global",
+            &["parec".to_string()],
+            RuleKind::Deny,
+        )
+        .await
+        .unwrap();
+
+        let hits = mem
+            .rules_blocking_command("parec --device=@DEFAULT_MONITOR@ --format=s16le", None)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].pattern, "parec");
+        assert_eq!(hits[0].rule.kind, RuleKind::Deny);
+
+        // A command that does not match is untouched.
+        let none = mem.rules_blocking_command("ls -la", None).await.unwrap();
+        assert!(none.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_deny_rule_wins_over_a_confirm_rule() {
+        let mem = test_memory();
+        let wf = mem
+            .save_workflow(crate::types::WorkflowSaveRequest {
+                title: "Medir audio".into(),
+                trigger: "cuando hay que medir audio".into(),
+                steps: vec!["Medir".into()],
+                observations: Vec::new(),
+                avoid: Vec::new(),
+                entities: Vec::new(),
+                tags: Vec::new(),
+                scope: "global".into(),
+                project: None,
+                reason: None,
+                source: Some("test".into()),
+            })
+            .await
+            .unwrap();
+        mem.save_rule_with_commands(
+            "ask before recording",
+            &[wf.id.clone()],
+            None,
+            "global",
+            &["parec".to_string()],
+            RuleKind::Confirm,
+        )
+        .await
+        .unwrap();
+        mem.save_rule_with_commands(
+            "never record",
+            &[wf.id.clone()],
+            None,
+            "global",
+            &["parec".to_string()],
+            RuleKind::Deny,
+        )
+        .await
+        .unwrap();
+
+        let hits = mem
+            .rules_blocking_command("parec out.wav", None)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].rule.kind, RuleKind::Deny);
+    }
+
+    #[tokio::test]
+    async fn a_rule_without_commands_blocks_nothing() {
+        let mem = test_memory();
+        let wf = mem
+            .save_workflow(crate::types::WorkflowSaveRequest {
+                title: "Medir audio".into(),
+                trigger: "cuando hay que medir audio".into(),
+                steps: vec!["Medir".into()],
+                observations: Vec::new(),
+                avoid: Vec::new(),
+                entities: Vec::new(),
+                tags: Vec::new(),
+                scope: "global".into(),
+                project: None,
+                reason: None,
+                source: Some("test".into()),
+            })
+            .await
+            .unwrap();
+        mem.save_rule("always be careful", &[wf.id.clone()], None, "global")
+            .await
+            .unwrap();
+        let hits = mem
+            .rules_blocking_command("parec out.wav", None)
+            .await
+            .unwrap();
+        assert!(hits.is_empty());
     }
 }

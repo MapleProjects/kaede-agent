@@ -12,7 +12,7 @@ pub mod vault;
 pub mod workflow;
 
 pub use engine::{KaedeMemory, PreflightOutput};
-pub use rules::{RULES_LIMIT, Rule, render_rules_block};
+pub use rules::{CommandRuleHit, RULES_LIMIT, Rule, RuleKind, render_rules_block};
 pub use types::{
     DeleteRequest, MemoryKind, MemoryStats, RecallHit, RecallRequest, UpdateRequest, Verify,
     WorkflowMatch, WorkflowOptimizeRequest, WorkflowSaveRequest, WorkflowSaveResult, WorkflowStep,

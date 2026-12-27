@@ -475,9 +475,12 @@ impl Browser {
         let t = self.pick(want).await?;
         let cdp = Cdp::connect(&t.ws).await?;
         // Domains are enabled once per attach; every later call relies on them.
-        let _ = cdp.call("Page.enable", serde_json::json!({})).await;
-        let _ = cdp.call("Runtime.enable", serde_json::json!({})).await;
-        let _ = cdp.call("Log.enable", serde_json::json!({})).await;
+        // They only switch on event streams and their results are never read, so
+        // they are fired and forgotten: a target that is still warming up must
+        // not add hundreds of milliseconds to every single tool call.
+        cdp.fire("Page.enable", serde_json::json!({})).ok();
+        cdp.fire("Runtime.enable", serde_json::json!({})).ok();
+        cdp.fire("Log.enable", serde_json::json!({})).ok();
         // Re-apply the viewport the agent asked for. It is per session, and
         // this is a new session every call.
         if let Some((w, h)) = saved_viewport() {

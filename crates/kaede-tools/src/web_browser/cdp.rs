@@ -99,6 +99,21 @@ impl Cdp {
     }
 
     pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        self.call_within(method, params, CALL_TIMEOUT).await
+    }
+
+    /// Like [`call`], but gives up after `budget`.
+    ///
+    /// Optional setup commands (`Page.enable` and friends) are why this exists:
+    /// a freshly created target can answer them seconds late or never, and
+    /// waiting the full call timeout for a command whose result nobody reads is
+    /// pure latency in front of the navigation the caller actually asked for.
+    pub async fn call_within(
+        &self,
+        method: &str,
+        params: Value,
+        budget: Duration,
+    ) -> Result<Value> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
@@ -106,7 +121,7 @@ impl Cdp {
         self.tx
             .send(msg)
             .map_err(|_| anyhow!("the CDP socket is closed"))?;
-        match tokio::time::timeout(CALL_TIMEOUT, rx).await {
+        match tokio::time::timeout(budget, rx).await {
             Ok(Ok(Ok(v))) => Ok(v),
             Ok(Ok(Err(e))) => Err(anyhow!("{method}: {e}")),
             Ok(Err(_)) => Err(anyhow!("{method}: the reply was dropped")),
@@ -130,15 +145,29 @@ impl Cdp {
                 };
                 if tail.is_empty() {
                     Err(anyhow!(
-                        "{method}: no reply in {CALL_TIMEOUT:?} (the page never answered; it may be blocked on a dead host or a modal dialog)"
+                        "{method}: no reply in {budget:?} (the page never answered; it may be blocked on a dead host or a modal dialog)"
                     ))
                 } else {
                     Err(anyhow!(
-                        "{method}: no reply in {CALL_TIMEOUT:?} (the page never answered; last page errors: {tail})"
+                        "{method}: no reply in {budget:?} (the page never answered; last page errors: {tail})"
                     ))
                 }
             }
         }
+    }
+
+    /// Send a command without waiting for its reply.
+    ///
+    /// For setup commands whose result nobody reads (`Page.enable` and
+    /// friends). A freshly created target can answer them seconds late or never,
+    /// and awaiting that put hundreds of milliseconds in front of every
+    /// navigation. The reply, if it ever arrives, is dropped by the reader.
+    pub fn fire(&self, method: &str, params: Value) -> Result<()> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let msg = json!({"id": id, "method": method, "params": params}).to_string();
+        self.tx
+            .send(msg)
+            .map_err(|_| anyhow!("the CDP socket is closed"))
     }
 
     /// Evaluate an expression in the page and return its value.

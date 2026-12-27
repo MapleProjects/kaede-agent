@@ -1000,6 +1000,81 @@ impl ToolRegistry {
         out
     }
 
+    /// Enforce the user's command rules before a shell command runs.
+    ///
+    /// A `deny` rule blocks the command outright. A `confirm` rule asks the
+    /// user first and only lets the command through when they approve it.
+    /// Rules are matched by substring on the command line, so a rule for
+    /// `parec` also catches `parec --device=...`.
+    async fn enforce_command_rules(
+        &self,
+        command: &str,
+        ctx: &ToolExecutionContext,
+    ) -> anyhow::Result<()> {
+        let project = ctx
+            .cwd
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string);
+        let hits = self
+            .memory
+            .rules_blocking_command(command, project.as_deref())
+            .await
+            .unwrap_or_default();
+        let Some(hit) = hits.first() else {
+            return Ok(());
+        };
+        match hit.rule.kind {
+            kaede_memory::RuleKind::Deny => bail!(
+                "Command blocked by rule (id={}): \"{}\"\n\
+                 It matches the pattern `{}`.\n\
+                 This rule is prohibitive: the command cannot be run. \
+                 Tell the user which rule blocked it and why; do not retry it \
+                 or work around it with a different command.",
+                hit.rule.id,
+                hit.rule.text,
+                hit.pattern
+            ),
+            kaede_memory::RuleKind::Confirm => {
+                let cb = self.callbacks.as_ref().context(
+                    "a rule requires the user's approval for this command, but there are no \
+                     daemon callbacks to ask them",
+                )?;
+                let context = format!(
+                    "A rule requires your approval before this command runs.\n\
+                     Rule (id={}): {}\n\
+                     Matched pattern: `{}`\n\
+                     Command: `{}`",
+                    hit.rule.id, hit.rule.text, hit.pattern, command
+                );
+                let questions = vec![QuestionSpec {
+                    question: format!("Run this command? `{}`", command),
+                    options: vec!["Yes, run it".to_string(), "No, do not run it".to_string()],
+                    is_multi_select: false,
+                }];
+                let answer = cb
+                    .ask_question(&ctx.session_id, Some(context), questions)
+                    .await?;
+                let approved = answer.trim().to_lowercase();
+                let approved = approved.starts_with("yes")
+                    || approved.starts_with("sí")
+                    || approved.starts_with("si,")
+                    || approved == "si";
+                if !approved {
+                    bail!(
+                        "Command not approved by the user (rule id={}): \"{}\"\n\
+                         The user declined to run `{}`. Respect the answer: do not retry it \
+                         and do not work around it.",
+                        hit.rule.id,
+                        hit.rule.text,
+                        command
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
+
     async fn dispatch(
         &self,
         name: &str,
@@ -1188,6 +1263,13 @@ impl ToolRegistry {
                          shutdown as a checklist step; it runs at the right point and the plan \
                          resumes after the machine comes back."
                     );
+                }
+                // A rule can gate a shell command: `deny` blocks it outright,
+                // `confirm` needs the user's approval first. The check runs
+                // before anything is spawned, so a blocked command never
+                // reaches the shell.
+                if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
+                    self.enforce_command_rules(cmd, ctx).await?;
                 }
                 let effective_cwd = match args.get("cwd").and_then(|v| v.as_str()) {
                     Some(raw) if !raw.trim().is_empty() => {
@@ -2182,7 +2264,7 @@ fn allowed_args_for_tool(name: &str) -> Option<&'static [&'static str]> {
             "limit",
             "exact",
         ],
-        "rule" => &["action", "text", "workflows", "project", "scope", "limit"],
+        "rule" => &["action", "text", "workflows", "project", "scope", "limit", "commands", "kind"],
         "credential" => &[
             "action",
             "id",
@@ -2313,9 +2395,50 @@ fn allowed_args_for_tool(name: &str) -> Option<&'static [&'static str]> {
     })
 }
 
+/// Levenshtein distance, used to point at the parameter the caller meant.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut cur = vec![0usize; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            cur[j + 1] = (prev[j] + cost).min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[b.len()]
+}
+
+/// Closest allowed parameter name, if it is close enough to be a real typo.
+fn closest_allowed<'a>(name: &str, allowed: &[&'a str]) -> Option<&'a str> {
+    let lower = name.to_lowercase();
+    let mut best: Option<(usize, &'a str)> = None;
+    for cand in allowed {
+        let d = edit_distance(&lower, &cand.to_lowercase());
+        if best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, cand));
+        }
+    }
+    let (dist, cand) = best?;
+    // Accept plausible typos: short names need an exact-ish match, and long
+    // names tolerate a suffix/prefix slip (`replacement_string` -> `replacement`).
+    let limit = if name.len() <= 4 {
+        1
+    } else {
+        (name.len() / 2).clamp(2, 8)
+    };
+    (dist <= limit).then_some(cand)
+}
+
 fn reject_unknown_args(tool: &str, val: &Value, allowed: &[&str]) -> anyhow::Result<()> {
     let Some(obj) = val.as_object() else {
-        bail!("arguments for '{tool}' must be a JSON object");
+        bail!(
+            "arguments for '{tool}' must be a JSON object with these keys: {}.",
+            allowed.join(", ")
+        );
     };
     let mut unknown: Vec<&str> = obj
         .keys()
@@ -2324,9 +2447,17 @@ fn reject_unknown_args(tool: &str, val: &Value, allowed: &[&str]) -> anyhow::Res
         .collect();
     if !unknown.is_empty() {
         unknown.sort_unstable();
+        let mut hints = Vec::new();
+        for bad in &unknown {
+            match closest_allowed(bad, allowed) {
+                Some(good) => hints.push(format!("'{bad}' -> did you mean '{good}'?")),
+                None => hints.push(format!("'{bad}' is not a parameter of {tool}")),
+            }
+        }
         bail!(
-            "unknown parameter(s) for '{tool}': {}. Allowed parameters: {}.",
+            "unknown parameter(s) for '{tool}': {}. {}\nAllowed parameters: {}.\nCall {tool} again with only those keys.",
             unknown.join(", "),
+            hints.join("; "),
             allowed.join(", ")
         );
     }
@@ -2418,6 +2549,63 @@ mod tests {
         let ok = json!({ "pattern": "9222", "path": "/tmp/file.md" });
         assert!(reject_unknown_args("grep_search", &ok, &["pattern", "path"]).is_ok());
         assert!(reject_unknown_args("grep_search", &json!(["not-an-object"]), &["pattern"]).is_err());
+    }
+
+    /// Every tool the registry announces must have an `allowed_args_for_tool`
+    /// entry, otherwise a typo in its arguments is silently ignored instead of
+    /// being rejected with the usage message.
+    #[tokio::test]
+    async fn every_announced_tool_has_argument_validation() {
+        let cfg = kaede_core::config::AgentConfig::default();
+        let memory = std::sync::Arc::new(
+            kaede_memory::KaedeMemory::open(cfg.memory.clone(), String::new(), String::new())
+                .expect("in-memory KaedeMemory"),
+        );
+        let mcp = std::sync::Arc::new(crate::mcp::McpManager::empty());
+        let registry = ToolRegistry::new(
+            cfg,
+            memory,
+            mcp,
+            std::path::PathBuf::from("/tmp"),
+            None,
+            std::path::PathBuf::from("/tmp/kaede-test-config.toml"),
+        );
+        let defs = registry
+            .tool_definitions_with_policy(ToolPolicy {
+                depth: 0,
+                read_only: false,
+                allow_mcp: false,
+                allow_subagents: true,
+            })
+            .await;
+        assert!(!defs.is_empty(), "registry announced no tools");
+        for def in &defs {
+            let name = def.function.name.as_str();
+            let allowed = allowed_args_for_tool(name)
+                .unwrap_or_else(|| panic!("tool '{name}' has no allowed_args_for_tool entry"));
+            if let Some(props) = def.function.parameters.get("properties").and_then(Value::as_object) {
+                for key in props.keys() {
+                    assert!(
+                        allowed.contains(&key.as_str()),
+                        "schema key '{key}' of tool '{name}' missing from allowed_args_for_tool"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reject_unknown_args_suggests_the_intended_parameter() {
+        let bad = json!({ "path": "/tmp/x", "replacement_string": "y" });
+        let err = reject_unknown_args(
+            "edit_file",
+            &bad,
+            &["path", "target", "replacement", "replace_all", "edits"],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("did you mean 'replacement'"), "{err}");
+        assert!(err.contains("Call edit_file again"), "{err}");
     }
 
     #[test]

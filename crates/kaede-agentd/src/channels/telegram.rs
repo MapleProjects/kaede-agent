@@ -461,7 +461,7 @@ enum TgWork {
         action: &'static str,
     },
     SendQuestion {
-        chat_id: i64,
+        chat_ids: Vec<i64>,
         question: PendingQuestion,
     },
     ResolveQuestionUi {
@@ -922,9 +922,9 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                         question,
                     } => {
                         let fg_chats = resolve_bound_tg_chats(&ev_app, &session_id);
-                        for chat_id in &fg_chats {
+                        if !fg_chats.is_empty() {
                             let _ = tx.send(TgWork::SendQuestion {
-                                chat_id: *chat_id,
+                                chat_ids: fg_chats.clone(),
                                 question: question.clone(),
                             });
                         }
@@ -1001,12 +1001,67 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
         let out_chats = Arc::clone(&chat_sessions);
         let edit_interval =
             Duration::from_millis(app.cfg.channels.telegram.stream_edit_ms.max(1500));
+        let mut deferred_questions: Vec<(i64, PendingQuestion)> = Vec::new();
 
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_millis(900));
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
+                        if !deferred_questions.is_empty() {
+                            let mut still_waiting = Vec::new();
+                            for (chat_id, q) in std::mem::take(&mut deferred_questions) {
+                                if tg_chat_cooldown_remaining(chat_id).is_some() {
+                                    still_waiting.push((chat_id, q));
+                                    continue;
+                                }
+                                let active = out_app
+                                    .get_pending_question(&q.session_id)
+                                    .await
+                                    .is_some_and(|pq| pq.id == q.id);
+                                if !active {
+                                    out_questions.lock().await.remove(&q.id);
+                                    continue;
+                                }
+                                match send_question_prompt(
+                                    &out_http,
+                                    &out_base,
+                                    &out_app,
+                                    chat_id,
+                                    &q,
+                                    &out_questions,
+                                )
+                                .await
+                                {
+                                    QuestionSendOutcome::Delivered(msg_id) => {
+                                        out_app.mark_question_delivered(&q.id).await;
+                                        if msg_id > 0 {
+                                            out_qmsgs
+                                                .lock()
+                                                .await
+                                                .entry(q.id.clone())
+                                                .or_default()
+                                                .push((chat_id, msg_id));
+                                        }
+                                    }
+                                    QuestionSendOutcome::DeferredCooldown(_) => {
+                                        still_waiting.push((chat_id, q));
+                                    }
+                                    QuestionSendOutcome::Failed(err) => {
+                                        out_questions.lock().await.remove(&q.id);
+                                        out_app
+                                            .report_question_delivery_failure(
+                                                &q.session_id,
+                                                &q.id,
+                                                ChannelKind::Telegram,
+                                                &err,
+                                            )
+                                            .await;
+                                    }
+                                }
+                            }
+                            deferred_questions = still_waiting;
+                        }
                         // One unified panel message per chat: pick the chats whose focused
                         // draft is due, then refresh that single message.
                         let due_chats: Vec<i64> = {
@@ -1102,24 +1157,66 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                             TgWork::SendChatAction { chat_id, action } => {
                                 let _ = send_chat_action(&out_http, &out_base, chat_id, action).await;
                             }
-                            TgWork::SendQuestion { chat_id, question } => {
-                                if let Some(msg_id) = send_question_prompt(
-                                    &out_http,
-                                    &out_base,
-                                    &out_app,
-                                    chat_id,
-                                    &question,
-                                    &out_questions,
-                                )
-                                .await
-                                    && msg_id > 0
-                                {
-                                    out_qmsgs
-                                        .lock()
-                                        .await
-                                        .entry(question.id.clone())
-                                        .or_default()
-                                        .push((chat_id, msg_id));
+                            TgWork::SendQuestion { chat_ids, question } => {
+                                let mut any_delivered = false;
+                                let mut any_deferred = false;
+                                let mut last_err: Option<String> = None;
+                                for chat_id in chat_ids {
+                                    match send_question_prompt(
+                                        &out_http,
+                                        &out_base,
+                                        &out_app,
+                                        chat_id,
+                                        &question,
+                                        &out_questions,
+                                    )
+                                    .await
+                                    {
+                                        QuestionSendOutcome::Delivered(msg_id) => {
+                                            any_delivered = true;
+                                            out_app.mark_question_delivered(&question.id).await;
+                                            if msg_id > 0 {
+                                                out_qmsgs
+                                                    .lock()
+                                                    .await
+                                                    .entry(question.id.clone())
+                                                    .or_default()
+                                                    .push((chat_id, msg_id));
+                                            }
+                                        }
+                                        QuestionSendOutcome::DeferredCooldown(rem) => {
+                                            any_deferred = true;
+                                            tracing::warn!(
+                                                chat_id,
+                                                question_id = %question.id,
+                                                cooldown_secs = rem.as_secs(),
+                                                "Telegram 429 cooldown active; deferred ask_question prompt"
+                                            );
+                                            deferred_questions.push((chat_id, question.clone()));
+                                        }
+                                        QuestionSendOutcome::Failed(err) => {
+                                            tracing::error!(
+                                                chat_id,
+                                                question_id = %question.id,
+                                                error = %err,
+                                                "Telegram ask_question delivery failed"
+                                            );
+                                            last_err = Some(err);
+                                        }
+                                    }
+                                }
+                                if !any_delivered && !any_deferred {
+                                    out_questions.lock().await.remove(&question.id);
+                                    if let Some(err) = last_err {
+                                        out_app
+                                            .report_question_delivery_failure(
+                                                &question.session_id,
+                                                &question.id,
+                                                ChannelKind::Telegram,
+                                                &err,
+                                            )
+                                            .await;
+                                    }
                                 }
                             }
                             TgWork::ResolveQuestionUi {
@@ -1128,13 +1225,16 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                             } => {
                                 let html = format!(
                                     "<b>Respondido</b>\n{}",
-                                    escape_html_text(&clip_inline_preview(&answer_summary, 320))
+                                    escape_html_text(&clip_inline_preview(&answer_summary, 3500))
                                 );
                                 for (chat_id, mid) in messages {
-                                    let _ = edit_html_with_markup(
+                                    if let Err(err) = edit_html_with_markup(
                                         &out_http, &out_base, chat_id, mid, &html, None,
                                     )
-                                    .await;
+                                    .await
+                                    {
+                                        tracing::warn!(chat_id, message_id = mid, error = %err, "Telegram question resolve edit failed");
+                                    }
                                 }
                             }
                             TgWork::FlushDraft { run_id, chat_id } => {
@@ -1622,7 +1722,10 @@ pub async fn run_telegram_adapter(app: Arc<DaemonApp>, token: String) {
                             &http,
                             &base,
                             chat_id,
-                            &format!("<b>Respondido</b>\n{}", escape_html_text(&summary)),
+                            &format!(
+                                "<b>Respondido</b>\n{}",
+                                escape_html_text(&clip_inline_preview(&summary, 3500))
+                            ),
                         )
                         .await;
                     }
@@ -1851,7 +1954,11 @@ async fn attach_telegram_session(
     }
 
     if let Some(pq) = app.get_pending_question(target_sid).await {
-        let _ = send_question_prompt(http, base, app, chat_id, &pq, question_uis).await;
+        if let QuestionSendOutcome::Delivered(_) =
+            send_question_prompt(http, base, app, chat_id, &pq, question_uis).await
+        {
+            app.mark_question_delivered(&pq.id).await;
+        }
     }
 
     Ok(())
@@ -2054,15 +2161,19 @@ async fn handle_callback_query(
                     } else {
                         ui.selections[qi] = vec![oi];
                     }
-                    Some(render_question_html_and_markup(ui))
+                    let (mut chunks, markup) = render_question_messages(ui);
+                    Some((chunks.pop().unwrap_or_default(), markup))
                 } else {
                     None
                 }
             };
             if let Some((html, markup)) = updated_view {
                 let _ = answer_callback(http, base, cb_id, "Opción actualizada").await;
-                if message_id > 0 {
-                    let _ = edit_html_with_markup(http, base, chat_id, message_id, &html, markup).await;
+                if message_id > 0
+                    && let Err(err) =
+                        edit_html_with_markup(http, base, chat_id, message_id, &html, markup).await
+                {
+                    tracing::warn!(chat_id, message_id, error = %err, "Telegram question toggle edit failed");
                 }
             } else {
                 let _ = answer_callback(http, base, cb_id, "Pregunta expirada").await;
@@ -2173,7 +2284,10 @@ async fn submit_question_callback(
                     base,
                     chat_id,
                     message_id,
-                    &format!("<b>Respondido</b>\n{}", escape_html_text(&summary)),
+                    &format!(
+                        "<b>Respondido</b>\n{}",
+                        escape_html_text(&clip_inline_preview(&summary, 3500))
+                    ),
                     None,
                 )
                 .await;
@@ -3101,30 +3215,95 @@ async fn send_sessions_picker(
     }
 }
 
-fn render_question_html_and_markup(ui: &QuestionUi) -> (String, Option<Value>) {
+const TG_QUESTION_MAX_UTF16: usize = 3800;
+
+fn utf16_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+/// Split raw text into chunks whose HTML-escaped UTF-16 length stays within `max_utf16`.
+/// Prefers line boundaries, then whitespace, then char boundaries so no text is dropped.
+fn split_escaped_utf16_chunks(text: &str, max_utf16: usize) -> Vec<String> {
+    let budget = max_utf16.max(64);
+    let mut chunks = Vec::new();
+    let mut cur = String::new();
+    let mut cur_len = 0usize;
+
+    for raw_line in text.split('\n') {
+        let escaped_line = escape_html_text(raw_line);
+        let line_len = utf16_len(&escaped_line);
+        let sep_len = usize::from(!cur.is_empty());
+
+        if cur_len + sep_len + line_len <= budget {
+            if !cur.is_empty() {
+                cur.push('\n');
+                cur_len += 1;
+            }
+            cur.push_str(&escaped_line);
+            cur_len += line_len;
+            continue;
+        }
+
+        if !cur.is_empty() {
+            chunks.push(std::mem::take(&mut cur));
+            cur_len = 0;
+        }
+
+        if line_len <= budget {
+            cur.push_str(&escaped_line);
+            cur_len = line_len;
+            continue;
+        }
+
+        // Single line exceeds the budget: split the raw line safely before escaping.
+        let mut rest = raw_line;
+        while !rest.is_empty() {
+            let mut piece_raw = String::new();
+            let mut piece_esc_len = 0usize;
+            let mut last_space_byte: Option<usize> = None;
+            let mut consumed = 0usize;
+            for (idx, ch) in rest.char_indices() {
+                let esc = match ch {
+                    '&' => "&amp;",
+                    '<' => "&lt;",
+                    '>' => "&gt;",
+                    _ => "",
+                };
+                let add_len = if esc.is_empty() { ch.len_utf16() } else { esc.len() };
+                if piece_esc_len + add_len > budget && !piece_raw.is_empty() {
+                    break;
+                }
+                if ch.is_whitespace() {
+                    last_space_byte = Some(idx);
+                }
+                piece_raw.push(ch);
+                piece_esc_len += add_len;
+                consumed = idx + ch.len_utf8();
+            }
+            let cut = if consumed < rest.len() {
+                last_space_byte.filter(|&b| b > 0).unwrap_or(consumed)
+            } else {
+                consumed
+            };
+            let segment = rest[..cut].trim_end();
+            if !segment.is_empty() {
+                chunks.push(escape_html_text(segment));
+            }
+            rest = rest[cut..].trim_start();
+        }
+    }
+
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    chunks
+}
+
+fn build_question_markup(ui: &QuestionUi) -> (Option<Value>, &'static str) {
     let q = &ui.question;
-    let mut html = String::from("<b>Pregunta pendiente del agente</b>");
-    if let Some(ref ctx) = q.context
-        && !ctx.trim().is_empty()
-    {
-        let _ = write!(html, "\n\n<blockquote>{}</blockquote>", escape_html_text(ctx.trim()));
-    }
-
     let multi_mode = q.questions.len() > 1 || q.questions.iter().any(|it| it.is_multi_select);
-    for (qi, item) in q.questions.iter().enumerate() {
-        if q.questions.len() > 1 {
-            let _ = write!(html, "\n\n<b>{}. {}</b>", qi + 1, escape_html_text(&item.question));
-        } else {
-            let _ = write!(html, "\n\n<b>{}</b>", escape_html_text(&item.question));
-        }
-        for (oi, opt) in item.options.iter().enumerate() {
-            let selected = ui.selections.get(qi).is_some_and(|v| v.contains(&oi));
-            let mark = if selected { "[x] " } else { "" };
-            let _ = write!(html, "\n  <code>{mark}[{}]</code> {}", oi + 1, escape_html_text(opt));
-        }
-    }
-
     let total_opts: usize = q.questions.iter().map(|it| it.options.len()).sum();
+
     if !multi_mode && q.questions.len() == 1 && q.questions[0].options.len() <= 8 {
         let rows: Vec<Value> = q.questions[0]
             .options
@@ -3138,13 +3317,18 @@ fn render_question_html_and_markup(ui: &QuestionUi) -> (String, Option<Value>) {
                 }])
             })
             .collect();
-        html.push_str("\n\n<i>Toca una opción o escribe tu respuesta libre.</i>");
-        return (html, Some(json!({ "inline_keyboard": rows })));
+        return (
+            Some(json!({ "inline_keyboard": rows })),
+            "Toca una opción o escribe tu respuesta libre.",
+        );
     }
 
-    if total_opts > 0 && total_opts <= 20 {
-        let mut rows: Vec<Value> = Vec::with_capacity(total_opts + 1);
+    if total_opts > 0 && total_opts <= 60 {
+        let pack_two = total_opts > 20;
+        let max_label = if pack_two { 22 } else { 38 };
+        let mut rows: Vec<Value> = Vec::new();
         for (qi, item) in q.questions.iter().enumerate() {
+            let mut row: Vec<Value> = Vec::new();
             for (oi, opt) in item.options.iter().enumerate() {
                 let selected = ui.selections.get(qi).is_some_and(|v| v.contains(&oi));
                 let prefix = if q.questions.len() > 1 {
@@ -3153,23 +3337,185 @@ fn render_question_html_and_markup(ui: &QuestionUi) -> (String, Option<Value>) {
                     format!("{}. ", oi + 1)
                 };
                 let check = if selected { "[x] " } else { "" };
-                let clipped: String = opt.chars().take(38).collect();
-                rows.push(json!([{
+                let clipped: String = opt.chars().take(max_label).collect();
+                row.push(json!({
                     "text": format!("{check}{prefix}{clipped}"),
                     "callback_data": format!("qt:{}:{qi}:{oi}", q.id)
-                }]));
+                }));
+                if !pack_two || row.len() == 2 {
+                    rows.push(Value::Array(std::mem::take(&mut row)));
+                }
+            }
+            if !row.is_empty() {
+                rows.push(Value::Array(row));
             }
         }
         rows.push(json!([{
             "text": "Confirmar respuestas",
             "callback_data": format!("qs:{}", q.id)
         }]));
-        html.push_str("\n\n<i>Toca tus opciones y luego Confirmar respuestas, o escribe los números (ej: 1 2) o texto libre.</i>");
-        return (html, Some(json!({ "inline_keyboard": rows })));
+        return (
+            Some(json!({ "inline_keyboard": rows })),
+            "Toca tus opciones y luego Confirmar respuestas, o escribe los números (ej: 1 2) o texto libre.",
+        );
     }
 
-    html.push_str("\n\n<i>Responde con el número (ej: 1 o 1 2) o escribe una respuesta libre.</i>");
-    (html, None)
+    (
+        None,
+        "Responde con el número (ej: 1 o 1 2) o escribe una respuesta libre.",
+    )
+}
+
+/// Render a `PendingQuestion` into one or more valid HTML messages guaranteed
+/// to stay below Telegram's 4096 UTF-16 code unit limit, returning the optional
+/// inline keyboard for the final message.
+fn render_question_messages(ui: &QuestionUi) -> (Vec<String>, Option<Value>) {
+    let q = &ui.question;
+    let (markup, hint) = build_question_markup(ui);
+    let hint_html = format!("<i>{hint}</i>");
+    let body_budget = TG_QUESTION_MAX_UTF16.saturating_sub(utf16_len(&hint_html) + 8);
+
+    let mut chunks: Vec<String> = Vec::new();
+    let mut cur = String::from("<b>Pregunta pendiente del agente</b>");
+
+    if let Some(ref ctx) = q.context
+        && !ctx.trim().is_empty()
+    {
+        let first_avail = body_budget.saturating_sub(utf16_len(&cur) + 32);
+        let escaped_full = escape_html_text(ctx.trim());
+        if utf16_len(&escaped_full) <= first_avail {
+            let _ = write!(cur, "\n\n<blockquote>{escaped_full}</blockquote>");
+        } else {
+            let ctx_parts = split_escaped_utf16_chunks(ctx.trim(), TG_QUESTION_MAX_UTF16.saturating_sub(64));
+            for (idx, part) in ctx_parts.into_iter().enumerate() {
+                if idx == 0 {
+                    let header = "<b>Pregunta pendiente del agente</b>";
+                    let candidate = format!("{header}\n\n<blockquote>{part}</blockquote>");
+                    if utf16_len(&candidate) <= TG_QUESTION_MAX_UTF16 {
+                        chunks.push(candidate);
+                    } else {
+                        chunks.push(header.to_string());
+                        chunks.push(format!("<blockquote>{part}</blockquote>"));
+                    }
+                } else {
+                    let header = "<b>Contexto (cont.)</b>";
+                    let candidate = format!("{header}\n\n<blockquote>{part}</blockquote>");
+                    if utf16_len(&candidate) <= TG_QUESTION_MAX_UTF16 {
+                        chunks.push(candidate);
+                    } else {
+                        chunks.push(format!("<blockquote>{part}</blockquote>"));
+                    }
+                }
+            }
+            cur.clear();
+        }
+    }
+
+    for (qi, item) in q.questions.iter().enumerate() {
+        let heading = if q.questions.len() > 1 {
+            format!("<b>{}. {}</b>", qi + 1, escape_html_text(&item.question))
+        } else {
+            format!("<b>{}</b>", escape_html_text(&item.question))
+        };
+        let opt_lines: Vec<String> = item
+            .options
+            .iter()
+            .enumerate()
+            .map(|(oi, opt)| {
+                let selected = ui.selections.get(qi).is_some_and(|v| v.contains(&oi));
+                let mark = if selected { "[x] " } else { "" };
+                format!("  <code>{mark}[{}]</code> {}", oi + 1, escape_html_text(opt))
+            })
+            .collect();
+        let qblock = if opt_lines.is_empty() {
+            heading.clone()
+        } else {
+            format!("{heading}\n{}", opt_lines.join("\n"))
+        };
+
+        let sep = if cur.is_empty() { 0 } else { 2 };
+        if utf16_len(&cur) + sep + utf16_len(&qblock) <= body_budget {
+            if !cur.is_empty() {
+                cur.push_str("\n\n");
+            }
+            cur.push_str(&qblock);
+            continue;
+        }
+
+        if !cur.is_empty() {
+            chunks.push(std::mem::take(&mut cur));
+        }
+
+        if utf16_len(&qblock) <= body_budget {
+            cur = qblock;
+            continue;
+        }
+
+        // Single question block itself exceeds the budget: split options across chunks.
+        let cont_heading = if q.questions.len() > 1 {
+            format!("<b>{}. {} (cont.)</b>", qi + 1, escape_html_text(&item.question))
+        } else {
+            format!("<b>{} (cont.)</b>", escape_html_text(&item.question))
+        };
+        let mut part = if utf16_len(&heading) <= body_budget {
+            heading.clone()
+        } else {
+            let h_parts = split_escaped_utf16_chunks(&item.question, body_budget.saturating_sub(16));
+            for hp in h_parts.iter().take(h_parts.len().saturating_sub(1)) {
+                chunks.push(format!("<b>{hp}</b>"));
+            }
+            h_parts
+                .last()
+                .map(|last| format!("<b>{last}</b>"))
+                .unwrap_or_default()
+        };
+
+        for opt_line in opt_lines {
+            if utf16_len(&part) + 1 + utf16_len(&opt_line) <= body_budget {
+                if !part.is_empty() {
+                    part.push('\n');
+                }
+                part.push_str(&opt_line);
+                continue;
+            }
+            if !part.is_empty() {
+                chunks.push(std::mem::take(&mut part));
+            }
+            if utf16_len(&cont_heading) + 1 + utf16_len(&opt_line) <= body_budget {
+                part = format!("{cont_heading}\n{opt_line}");
+            } else {
+                part = opt_line;
+            }
+        }
+        cur = part;
+    }
+
+    if cur.is_empty() {
+        cur = hint_html;
+    } else if utf16_len(&cur) + 2 + utf16_len(&hint_html) <= TG_QUESTION_MAX_UTF16 {
+        cur.push_str("\n\n");
+        cur.push_str(&hint_html);
+    } else {
+        chunks.push(cur);
+        cur = hint_html;
+    }
+    chunks.push(cur);
+
+    (chunks, markup)
+}
+
+#[cfg(test)]
+fn render_question_html_and_markup(ui: &QuestionUi) -> (String, Option<Value>) {
+    let (mut chunks, markup) = render_question_messages(ui);
+    let last = chunks.pop().unwrap_or_default();
+    (last, markup)
+}
+
+#[derive(Debug)]
+enum QuestionSendOutcome {
+    Delivered(i64),
+    DeferredCooldown(Duration),
+    Failed(String),
 }
 
 async fn send_question_prompt(
@@ -3179,20 +3525,108 @@ async fn send_question_prompt(
     chat_id: i64,
     q: &PendingQuestion,
     question_uis: &Arc<Mutex<HashMap<String, QuestionUi>>>,
-) -> Option<i64> {
+) -> QuestionSendOutcome {
+    if let Some(rem) = tg_chat_cooldown_remaining(chat_id) {
+        return QuestionSendOutcome::DeferredCooldown(rem);
+    }
+
     let ui = QuestionUi {
         question: q.clone(),
         selections: vec![Vec::new(); q.questions.len()],
     };
-    let (html, markup) = render_question_html_and_markup(&ui);
+    let (chunks, markup) = render_question_messages(&ui);
+    let Some((last_html, lead_chunks)) = chunks.split_last() else {
+        return QuestionSendOutcome::Failed("rendered question was empty".to_string());
+    };
+
     question_uis.lock().await.insert(q.id.clone(), ui);
-    let mid = send_html_with_markup(http, base, chat_id, &html, markup)
-        .await
-        .ok();
-    if let Some(mid) = mid {
-        note_tg_last_msg(&app.store, chat_id, mid);
+
+    for (idx, chunk) in lead_chunks.iter().enumerate() {
+        match send_html(http, base, chat_id, chunk).await {
+            Ok(mid) => note_tg_last_msg(&app.store, chat_id, mid),
+            Err(err) => {
+                if let Some(rem) = tg_chat_cooldown_remaining(chat_id) {
+                    persist_tg_rate_limit(&app.store, chat_id, rem.as_secs());
+                    if idx == 0 {
+                        return QuestionSendOutcome::DeferredCooldown(rem);
+                    }
+                    persist_tg_outbox(&app.store, chat_id, chunk);
+                    for rest in &lead_chunks[idx + 1..] {
+                        persist_tg_outbox(&app.store, chat_id, rest);
+                    }
+                    return QuestionSendOutcome::DeferredCooldown(rem);
+                }
+                tracing::warn!(
+                    chat_id,
+                    question_id = %q.id,
+                    chunk = idx + 1,
+                    total = chunks.len(),
+                    error = %err,
+                    "Telegram question context chunk failed"
+                );
+            }
+        }
     }
-    mid
+
+    let send_res = send_html_with_markup(http, base, chat_id, last_html, markup.clone()).await;
+    match send_res {
+        Ok(mid) => {
+            note_tg_last_msg(&app.store, chat_id, mid);
+            QuestionSendOutcome::Delivered(mid)
+        }
+        Err(err) => {
+            if let Some(rem) = tg_chat_cooldown_remaining(chat_id) {
+                persist_tg_rate_limit(&app.store, chat_id, rem.as_secs());
+                return QuestionSendOutcome::DeferredCooldown(rem);
+            }
+            let err_str = err.to_string();
+            let too_long = err_str.to_lowercase().contains("message is too long");
+            // Retry without inline keyboard if Bot API rejected the markup.
+            if markup.is_some() && err_str.contains("(400 Bad Request)") && !too_long {
+                tracing::warn!(
+                    chat_id,
+                    question_id = %q.id,
+                    error = %err,
+                    "Telegram rejected question inline keyboard; retrying without markup"
+                );
+                if let Ok(mid) = send_html(http, base, chat_id, last_html).await {
+                    note_tg_last_msg(&app.store, chat_id, mid);
+                    return QuestionSendOutcome::Delivered(mid);
+                }
+            }
+            // Belt-and-suspenders plain-text split if Telegram still reports message is too long.
+            if too_long {
+                tracing::warn!(
+                    chat_id,
+                    question_id = %q.id,
+                    error = %err,
+                    "Telegram reported question message too long; splitting as plain text"
+                );
+                let plain = strip_tags(last_html);
+                let plain_chunks = split_html_lines_chunks(&plain, 3500);
+                let mut last_mid: Option<i64> = None;
+                for pc in plain_chunks {
+                    match send_message(http, base, chat_id, &pc, None).await {
+                        Ok(mid) => {
+                            note_tg_last_msg(&app.store, chat_id, mid);
+                            last_mid = Some(mid);
+                        }
+                        Err(e2) => {
+                            if let Some(rem) = tg_chat_cooldown_remaining(chat_id) {
+                                persist_tg_rate_limit(&app.store, chat_id, rem.as_secs());
+                                return QuestionSendOutcome::DeferredCooldown(rem);
+                            }
+                            return QuestionSendOutcome::Failed(e2.to_string());
+                        }
+                    }
+                }
+                if let Some(mid) = last_mid {
+                    return QuestionSendOutcome::Delivered(mid);
+                }
+            }
+            QuestionSendOutcome::Failed(err_str)
+        }
+    }
 }
 
 fn is_allowed_telegram(app: &DaemonApp, user_id: i64, chat_id: i64) -> bool {
@@ -3859,7 +4293,14 @@ async fn send_or_edit_html_markup(
         if desc.contains("can't parse") || desc.contains("Unsupported start tag") {
             let fallback = build_body(strip_tags(html), false);
             let r2 = http.post(format!("{base}/{method}")).json(&fallback).send().await?;
-            let v2: Value = r2.json().await?;
+            let s2 = r2.status();
+            let v2: Value = r2.json().await.unwrap_or(Value::Null);
+            if !s2.is_success() || v2.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                if s2.as_u16() == 429 {
+                    record_tg_rate_limit(chat_id, &v2);
+                }
+                anyhow::bail!("Telegram {method} plain fallback failed ({s2}): {v2}");
+            }
             return Ok(v2.pointer("/result/message_id").and_then(|v| v.as_i64()).unwrap_or(0));
         }
         anyhow::bail!("Telegram {method} failed ({status}): {desc}");
@@ -5494,5 +5935,201 @@ mod tests {
         assert!(tg_flush_min_gap(fast, false, false) >= Duration::from_secs(4));
         assert!(tg_flush_min_gap(fast, false, true) >= Duration::from_millis(4500));
         assert!(tg_flush_min_gap(fast, true, false) >= Duration::from_secs(8));
+    }
+
+    #[test]
+    fn oversized_multi_question_splits_within_telegram_limit_and_packs_buttons() {
+        use kaede_core::protocol::QuestionSpec;
+        let long_ctx = format!(
+            "AUDITORIA:\n{}",
+            "detalle verificado con <tags> & flechas -> estado real en codigo\n".repeat(65)
+        );
+        assert!(long_ctx.len() > 4096);
+        let opts_q1: Vec<String> = (1..=26).map(|i| format!("item-{i}")).collect();
+        let pq = PendingQuestion {
+            id: "deadbeef".into(),
+            session_id: "tg-1".into(),
+            context: Some(long_ctx),
+            questions: vec![
+                QuestionSpec {
+                    question: "Que items quieres en el dock?".into(),
+                    options: opts_q1,
+                    is_multi_select: true,
+                },
+                QuestionSpec {
+                    question: "Como implemento el popover?".into(),
+                    options: vec!["A".into(), "B".into(), "C".into()],
+                    is_multi_select: false,
+                },
+                QuestionSpec {
+                    question: "Que hago con el sidebar?".into(),
+                    options: vec!["Borrar".into(), "Respaldo".into(), "Dejar".into()],
+                    is_multi_select: false,
+                },
+                QuestionSpec {
+                    question: "Volumen por app?".into(),
+                    options: vec!["Solo activos".into(), "Activos+cerradas".into(), "Reset".into()],
+                    is_multi_select: false,
+                },
+            ],
+            created_at: "now".into(),
+        };
+        let ui = QuestionUi {
+            question: pq,
+            selections: vec![Vec::new(); 4],
+        };
+        let (chunks, markup) = render_question_messages(&ui);
+        assert!(chunks.len() >= 2, "must split oversized prompt across messages");
+        for (idx, c) in chunks.iter().enumerate() {
+            let u16_len = utf16_len(c);
+            assert!(
+                u16_len <= TG_QUESTION_MAX_UTF16,
+                "chunk {idx} exceeded budget: {u16_len}"
+            );
+            assert_eq!(
+                c.matches("<blockquote>").count(),
+                c.matches("</blockquote>").count(),
+                "unbalanced blockquote in chunk {idx}"
+            );
+            assert_eq!(
+                c.matches("<b>").count(),
+                c.matches("</b>").count(),
+                "unbalanced bold tag in chunk {idx}"
+            );
+        }
+        let joined = chunks.join("\n");
+        assert!(joined.contains("item-26"), "last option must not be lost");
+        assert!(joined.contains("Volumen por app?"), "last question must not be lost");
+        let kb = markup.expect("35 options should still get packed inline buttons");
+        let rows = kb["inline_keyboard"].as_array().unwrap();
+        let total_btns: usize = rows.iter().map(|r| r.as_array().unwrap().len()).sum();
+        assert_eq!(total_btns, 36, "35 toggle buttons + 1 confirm button");
+        assert_eq!(rows.last().unwrap()[0]["callback_data"], "qs:deadbeef");
+    }
+
+    #[tokio::test]
+    async fn send_or_edit_html_markup_returns_err_when_plain_fallback_fails() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for body in [
+                r#"{"ok":false,"error_code":400,"description":"Bad Request: can't parse entities"}"#,
+                r#"{"ok":false,"error_code":400,"description":"Bad Request: message is too long"}"#,
+            ] {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+        let base = format!("http://{addr}");
+        let http = Client::new();
+        let res = send_or_edit_html_markup(&http, &base, "sendMessage", 9_000_099, None, "<b>x</b>", None).await;
+        assert!(res.is_err(), "failed plain fallback must never return Ok(0)");
+    }
+
+    #[tokio::test]
+    async fn send_question_prompt_delivers_all_chunks_and_surfaces_permanent_errors() {
+        use kaede_core::protocol::QuestionSpec;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let root = std::env::temp_dir().join(format!("kaede-tg-qsend-{}", Uuid::new_v4()));
+        let cfg_dir = root.join("cfg");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let paths = kaede_core::paths::KaedePaths {
+            config_file: cfg_dir.join("config.toml"),
+            env_file: cfg_dir.join(".env"),
+            vault_key: cfg_dir.join("vault.key"),
+            state_db: data_dir.join("state.db"),
+            vault_db: data_dir.join("vault.db"),
+            daemon_socket: data_dir.join("kaede.sock"),
+            wa_bridge_socket: data_dir.join("wa.sock"),
+            wa_data_dir: data_dir.join("wa"),
+            blobs_dir: data_dir.join("blobs"),
+            config_dir: cfg_dir,
+            data_dir,
+        };
+        let app = DaemonApp::initialize(kaede_core::config::AgentConfig::default(), paths)
+            .await
+            .unwrap();
+        let q_uis: Arc<Mutex<HashMap<String, QuestionUi>>> = Arc::new(Mutex::new(HashMap::new()));
+        let q = PendingQuestion {
+            id: "qtest123".into(),
+            session_id: "tg-qtest".into(),
+            context: Some("ctx line\n".repeat(450)),
+            questions: vec![QuestionSpec {
+                question: "Elegir?".into(),
+                options: vec!["Uno".into(), "Dos".into()],
+                is_multi_select: false,
+            }],
+            created_at: "now".into(),
+        };
+
+        // 1) Multi-chunk delivery returns ONLY the final message id.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_srv = Arc::clone(&count);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let n = count_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let mut buf = [0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                let body = format!(r#"{{"ok":true,"result":{{"message_id":{}}}}}"#, 100 + n);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+        let http = Client::new();
+        let base = format!("http://{addr}");
+        let out = send_question_prompt(&http, &base, &app, 9_000_101, &q, &q_uis).await;
+        let sent = count.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(sent >= 2, "expected multi-chunk sends, got {sent}");
+        match out {
+            QuestionSendOutcome::Delivered(mid) => assert_eq!(mid, 100 + sent as i64),
+            other => panic!("expected Delivered, got {other:?}"),
+        }
+
+        // 2) Permanent 403 error is reported explicitly instead of swallowed.
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener2.accept().await else { break };
+                let mut buf = [0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"ok":false,"error_code":403,"description":"Forbidden: bot was blocked by the user"}"#;
+                let resp = format!(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+        let base2 = format!("http://{addr2}");
+        let out2 = send_question_prompt(&http, &base2, &app, 9_000_102, &q, &q_uis).await;
+        match out2 {
+            QuestionSendOutcome::Failed(err) => assert!(err.contains("403")),
+            other => panic!("expected Failed(403), got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

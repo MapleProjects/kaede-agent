@@ -267,6 +267,15 @@ impl Drop for ActiveRunGuard {
     }
 }
 
+/// Per-question delivery outcome so permanently undeliverable prompts unblock
+/// `ask_question` immediately instead of waiting silently for the 900s timeout.
+#[derive(Debug, Default)]
+struct QuestionDeliveryState {
+    delivered: bool,
+    failed_channels: Vec<ChannelKind>,
+    fatal_error: Option<String>,
+}
+
 /// Shared central state of `kaede-agentd`.
 pub struct DaemonApp {
     pub cfg: AgentConfig,
@@ -285,6 +294,7 @@ pub struct DaemonApp {
     subagent_defs: Mutex<HashMap<String, SubagentDef>>,
     subagent_records: Mutex<HashMap<String, SubagentRecord>>,
     pending_questions: Mutex<HashMap<String, (PendingQuestion, oneshot::Sender<String>)>>,
+    question_delivery: Mutex<HashMap<String, QuestionDeliveryState>>,
     /// Modelo activo global del agente. Un `/model` lo cambia para todas las
     /// sesiones y surte efecto en el siguiente request LLM, incluso a mitad de
     /// turno. Se persiste en `config.toml` (`[provider].model`).
@@ -302,6 +312,10 @@ pub struct WorkflowTurnState {
     pub applied_revision: Option<u64>,
     /// Node ids created by `apply`, in workflow step order.
     pub applied_nodes: Vec<String>,
+    /// Titles of the nodes created by `apply`, in the same order. Node ids are
+    /// reassigned sequentially (`t1`, `t2`, ...) whenever the checklist is replaced,
+    /// so ids alone cannot tell a live binding from a stale one.
+    pub applied_titles: Vec<String>,
     /// Candidate workflows surfaced by preflight this turn: (id, title). Used by the
     /// planning gate to tell the agent exactly which ids it can `apply`.
     pub candidates: Vec<(String, String)>,
@@ -412,6 +426,7 @@ impl DaemonApp {
             subagent_defs: Mutex::new(builtin_defs),
             subagent_records: Mutex::new(HashMap::new()),
             pending_questions: Mutex::new(HashMap::new()),
+            question_delivery: Mutex::new(HashMap::new()),
         });
 
         let reg = Arc::new(ToolRegistry::new(
@@ -900,6 +915,77 @@ impl DaemonApp {
             .map(|(q, _)| q.clone())
     }
 
+    pub async fn mark_question_delivered(&self, question_id: &str) {
+        let mut guard = self.question_delivery.lock().await;
+        if let Some(st) = guard.get_mut(question_id) {
+            st.delivered = true;
+        }
+    }
+
+    pub async fn report_question_delivery_failure(
+        &self,
+        session_id: &str,
+        question_id: &str,
+        channel: ChannelKind,
+        error: &str,
+    ) {
+        tracing::error!(
+            session_id,
+            question_id,
+            channel = %channel,
+            error = %error,
+            "ask_question delivery failed"
+        );
+        self.emit(ServerEvent::Notice {
+            session_id: session_id.to_string(),
+            level: "warn".to_string(),
+            message: format!("No se pudo entregar la pregunta por {channel}: {error}"),
+        });
+
+        let origin_channel = self
+            .active_runs
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .map(|c| c.origin_channel);
+
+        let should_cancel = {
+            let mut guard = self.question_delivery.lock().await;
+            let Some(st) = guard.get_mut(question_id) else {
+                return;
+            };
+            if !st.failed_channels.contains(&channel) {
+                st.failed_channels.push(channel);
+            }
+            if st.delivered {
+                false
+            } else {
+                let other_bound_exists = [
+                    ChannelKind::Telegram,
+                    ChannelKind::Discord,
+                    ChannelKind::WhatsApp,
+                ]
+                .into_iter()
+                .filter(|c| *c != channel && !st.failed_channels.contains(c))
+                .any(|c| !crate::channels::resolve_bound_peers(self, c, session_id).is_empty());
+
+                if !other_bound_exists && origin_channel == Some(channel) {
+                    st.fatal_error = Some(format!(
+                        "ask_question could not be delivered on {channel}: {error}"
+                    ));
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+
+        if should_cancel {
+            // Dropping `tx` wakes `ask_question` immediately so it returns the real error.
+            let _ = self.pending_questions.lock().await.remove(question_id);
+        }
+    }
+
     pub async fn resolve_question(
         &self,
         session_id: &str,
@@ -914,6 +1000,7 @@ impl DaemonApp {
         if pq.session_id != session_id {
             anyhow::bail!("question '{question_id}' belongs to session '{}'", pq.session_id);
         }
+        self.question_delivery.lock().await.remove(question_id);
         let formatted = format_question_answers(&pq.questions, &answers, custom_text.as_deref());
         let _ = tx.send(formatted.clone());
         self.emit(ServerEvent::QuestionResolved {
@@ -1880,6 +1967,7 @@ impl DaemonApp {
             entry.applied_id = None;
             entry.applied_revision = None;
             entry.applied_nodes.clear();
+            entry.applied_titles.clear();
             entry.candidates = matched_workflows
                 .iter()
                 .map(|w| (w.id.clone(), w.title.clone()))
@@ -1906,6 +1994,11 @@ impl DaemonApp {
         const MAX_COMPLETION_AUDIT_NUDGES: usize = 3;
         let mut empty_retries = 0usize;
         let mut completion_audit_nudges = 0usize;
+        // Workflow-review nudges are capped per TURN, not per progress epoch: the
+        // checklist counter resets every time a leaf closes, which used to re-arm the
+        // same "workflow not 100% exact" audit over and over (10 identical final
+        // reports in one session). One review nudge per turn is enough.
+        let mut wf_review_nudges = 0usize;
         let mut last_interim_step_text = String::new();
 
         loop {
@@ -2335,6 +2428,22 @@ impl DaemonApp {
                                 && let Some(wf_id) = state.applied_id.clone()
                             {
                                 let total = state.applied_nodes.len();
+                                // Stale binding: if the checklist no longer holds ANY node
+                                // created by the applied workflow, the plan was replaced or
+                                // abandoned. Judging it would report "0/N pasos cerrados"
+                                // forever on a workflow that is no longer in play.
+                                let present = state
+                                    .applied_nodes
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(idx, id)| {
+                                        let want_title = state.applied_titles.get(*idx);
+                                        current_steps.iter().any(|s| {
+                                            s.id.as_deref() == Some(id.as_str())
+                                                && want_title.is_none_or(|t| &s.title == t)
+                                        })
+                                    })
+                                    .count();
                                 let done = state
                                     .applied_nodes
                                     .iter()
@@ -2367,6 +2476,17 @@ impl DaemonApp {
                                     // Silent confirm: the happy path costs zero LLM calls and
                                     // never edits the workflow.
                                     let _ = self.memory.confirm_workflow(&wf_id).await;
+                                } else if total > 0 && present == 0 {
+                                    // The checklist was replaced, so none of the workflow's
+                                    // nodes exist anymore. Drop the binding instead of
+                                    // nudging about a workflow that is no longer in play.
+                                    let mut st = self.workflow_turn.lock().await;
+                                    if let Some(entry) = st.get_mut(session_id) {
+                                        entry.applied_id = None;
+                                        entry.applied_revision = None;
+                                        entry.applied_nodes.clear();
+                                        entry.applied_titles.clear();
+                                    }
                                 } else if total > 0 {
                                     let mut why = Vec::new();
                                     if done < total {
@@ -2384,13 +2504,16 @@ impl DaemonApp {
                                             monitor.failures_summary.join("; ")
                                         ));
                                     }
-                                    wf_review_note = Some(format!(
-                                        "[workflow review] El workflow '{wf_id}' no se ejecutó 100% exacto ({}). \
-                                         Llama `workflow(action=\"optimize\", id=\"{wf_id}\", reason=\"...\", add_observations=[...], add_avoid=[...])` \
-                                         con lo aprendido, o `workflow(action=\"deprecate\", id=\"{wf_id}\", reason=\"...\")` si ya no aplica. \
-                                         No cambies los pasos si no hicieron falta.",
-                                        why.join(", ")
-                                    ));
+                                    if wf_review_nudges < 1 {
+                                        wf_review_nudges += 1;
+                                        wf_review_note = Some(format!(
+                                            "[workflow review] El workflow '{wf_id}' no se ejecutó 100% exacto ({}). \
+                                             Llama `workflow(action=\"optimize\", id=\"{wf_id}\", reason=\"...\", add_observations=[...], add_avoid=[...])` \
+                                             con lo aprendido, o `workflow(action=\"deprecate\", id=\"{wf_id}\", reason=\"...\")` si ya no aplica. \
+                                             No cambies los pasos si no hicieron falta.",
+                                            why.join(", ")
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -4360,6 +4483,11 @@ impl AgentCallbacks for DaemonApp {
         entry.applied_id = Some(wf.id.clone());
         entry.applied_revision = Some(wf.revision);
         entry.applied_nodes = node_ids;
+        entry.applied_titles = normalized
+            .steps
+            .iter()
+            .map(|s| s.title.clone())
+            .collect();
         Ok(format!(
             "Applied workflow '{}' (id={}, rev={}): {} steps materialized {} into the checklist.\n{}",
             wf.title,
@@ -4408,6 +4536,10 @@ impl AgentCallbacks for DaemonApp {
             created_at: Utc::now().to_rfc3339(),
         };
         let (tx, rx) = oneshot::channel();
+        self.question_delivery
+            .lock()
+            .await
+            .insert(qid.clone(), QuestionDeliveryState::default());
         self.pending_questions
             .lock()
             .await
@@ -4419,9 +4551,22 @@ impl AgentCallbacks for DaemonApp {
 
         let wait_res = tokio::time::timeout(Duration::from_secs(900), rx).await;
         self.pending_questions.lock().await.remove(&qid);
+        let fatal_error = self
+            .question_delivery
+            .lock()
+            .await
+            .remove(&qid)
+            .and_then(|st| st.fatal_error);
         match wait_res {
             Ok(Ok(answer)) => Ok(answer),
-            Ok(Err(_)) => anyhow::bail!("question prompt cancelled"),
+            Ok(Err(_)) => {
+                if let Some(msg) = fatal_error {
+                    anyhow::bail!(
+                        "{msg}. Shorten the prompt or retry after resolving the delivery error; do not assume the user saw the question."
+                    );
+                }
+                anyhow::bail!("question prompt cancelled")
+            }
             Err(_) => anyhow::bail!("question prompt timed out after 900s without user reply"),
         }
     }
@@ -6675,6 +6820,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_workflow_binding_is_dropped_when_the_checklist_is_replaced() {
+        // Regression: a workflow applied to a checklist that was later replaced used to
+        // keep its binding forever, so the post-task verdict reported "0/N pasos cerrados"
+        // on every turn end. That produced 10 identical final reports in one session.
+        let root = std::env::temp_dir().join(format!("kaede-wf-stale-{}", Uuid::new_v4()));
+        let paths = test_paths(&root);
+        let cfg = AgentConfig::default();
+        let app = DaemonApp::initialize(cfg, paths).await.unwrap();
+        let sid = "wf-stale-sess";
+        let _ = app.store.ensure_session(sid, "Stale test", "/tmp", "test-model").unwrap();
+
+        // The workflow was applied: 3 nodes with ids t1..t3 and their titles.
+        {
+            let mut st = app.workflow_turn.lock().await;
+            let entry = st.entry(sid.to_string()).or_default();
+            entry.consulted = true;
+            entry.applied_id = Some("wf-stale".to_string());
+            entry.applied_revision = Some(1);
+            entry.applied_nodes = vec!["t1".into(), "t2".into(), "t3".into()];
+            entry.applied_titles = vec![
+                "Paso del workflow A".to_string(),
+                "Paso del workflow B".to_string(),
+                "Paso del workflow C".to_string(),
+            ];
+        }
+
+        // The agent replaces the checklist with an unrelated plan. Ids are reassigned
+        // sequentially, so t1..t3 exist again — but with different titles.
+        app.mark_workflow_none(sid, "test: plan replaced").await.unwrap();
+        app.update_steps(
+            sid,
+            StepCommand::Set {
+                steps: vec![
+                    StepItem::new("Buscar ofertas", StepStatus::InProgress),
+                    StepItem::new("Filtrar por nivel", StepStatus::Pending),
+                    StepItem::new("Registrar postulaciones", StepStatus::Pending),
+                ],
+            },
+        )
+        .await
+        .unwrap();
+
+        // A node counts as present only when id AND title match, so the binding is stale.
+        let steps = app.store.get_session(sid).unwrap().unwrap().steps;
+        let state = app.workflow_turn.lock().await.get(sid).cloned().unwrap();
+        let present = state
+            .applied_nodes
+            .iter()
+            .enumerate()
+            .filter(|(idx, id)| {
+                let want_title = state.applied_titles.get(*idx);
+                steps.iter().any(|s| {
+                    s.id.as_deref() == Some(id.as_str())
+                        && want_title.is_none_or(|t| &s.title == t)
+                })
+            })
+            .count();
+        assert_eq!(present, 0, "replaced checklist must not match the old workflow nodes");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
     async fn preflight_context_anchors_after_user_turn_not_after_tools() {
         let root = std::env::temp_dir().join(format!("kaede-preflight-anchor-{}", Uuid::new_v4()));
         let paths = test_paths(&root);
@@ -6800,5 +7008,114 @@ mod tests {
         assert!(!batch_is_parallel_safe(&["bash", "memory_write"]));
         assert!(!batch_is_parallel_safe(&["edit_file", "read_file"]));
         assert!(!batch_is_parallel_safe(&[]));
+    }
+
+    #[tokio::test]
+    async fn question_delivery_failure_unblocks_origin_channel_immediately() {
+        let root = std::env::temp_dir().join(format!("kaede-qfail-{}", Uuid::new_v4()));
+        let paths = test_paths(&root);
+        let app = DaemonApp::initialize(AgentConfig::default(), paths).await.unwrap();
+        let sid = "tg-qfail-sess";
+        let _ = app.store.ensure_session(sid, "QFail", "/tmp", "test-model").unwrap();
+        app.store
+            .set_channel_binding(ChannelKind::Telegram, "12345", sid, true)
+            .unwrap();
+
+        let ctrl = Arc::new(ActiveRunControl::new(
+            "r1".into(),
+            ChannelKind::Telegram,
+            Arc::new(AtomicBool::new(false)),
+        ));
+        app.active_runs.lock().unwrap().insert(sid.to_string(), ctrl);
+
+        let ask_app = Arc::clone(&app);
+        let task = tokio::spawn(async move {
+            ask_app
+                .ask_question(
+                    sid,
+                    Some("ctx".into()),
+                    vec![QuestionSpec {
+                        question: "Continuar?".into(),
+                        options: vec!["Sí".into(), "No".into()],
+                        is_multi_select: false,
+                    }],
+                )
+                .await
+        });
+
+        let qid = loop {
+            if let Some(pq) = app.get_pending_question(sid).await {
+                break pq.id;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+
+        app.report_question_delivery_failure(
+            sid,
+            &qid,
+            ChannelKind::Telegram,
+            "400 Bad Request: message is too long",
+        )
+        .await;
+
+        let res = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("ask_question must unblock immediately on fatal delivery failure")
+            .unwrap();
+        let msg = res.unwrap_err().to_string();
+        assert!(msg.contains("message is too long"), "got: {msg}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn question_delivery_failure_does_not_cancel_already_delivered_prompt() {
+        let root = std::env::temp_dir().join(format!("kaede-qfail-ok-{}", Uuid::new_v4()));
+        let paths = test_paths(&root);
+        let app = DaemonApp::initialize(AgentConfig::default(), paths).await.unwrap();
+        let sid = "tg-qok-sess";
+        let _ = app.store.ensure_session(sid, "QOk", "/tmp", "test-model").unwrap();
+        let ctrl = Arc::new(ActiveRunControl::new(
+            "r2".into(),
+            ChannelKind::Telegram,
+            Arc::new(AtomicBool::new(false)),
+        ));
+        app.active_runs.lock().unwrap().insert(sid.to_string(), ctrl);
+
+        let ask_app = Arc::clone(&app);
+        let task = tokio::spawn(async move {
+            ask_app
+                .ask_question(
+                    sid,
+                    Some("ctx".into()),
+                    vec![QuestionSpec {
+                        question: "Ok?".into(),
+                        options: vec!["Sí".into(), "No".into()],
+                        is_multi_select: false,
+                    }],
+                )
+                .await
+        });
+
+        let qid = loop {
+            if let Some(pq) = app.get_pending_question(sid).await {
+                break pq.id;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+
+        app.mark_question_delivered(&qid).await;
+        app.report_question_delivery_failure(sid, &qid, ChannelKind::Telegram, "late error")
+            .await;
+        assert!(app.get_pending_question(sid).await.is_some());
+
+        let answer = app
+            .resolve_question(sid, &qid, vec![vec![0]], None)
+            .await
+            .unwrap();
+        assert!(answer.contains("Sí"));
+        assert_eq!(task.await.unwrap().unwrap(), answer);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -125,12 +125,6 @@ reject_command_steps = true
 # deferred = false
 # timeout_secs = 120
 #
-# [mcp.servers.chrome-devtools-mcp]
-# command = "npx"
-# args = ["-y", "chrome-devtools-mcp@latest", "--browserUrl", "http://127.0.0.1:9222", "--allow-unrestricted-paths", "--no-usage-statistics"]
-# deferred = true
-# timeout_secs = 120
-#
 # [mcp.servers.example-android]
 # command = "example-android-tools"
 # args = []

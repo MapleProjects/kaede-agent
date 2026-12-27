@@ -513,6 +513,48 @@ pub fn parse_question_reply(
             return (vec![indices], None);
         }
     } else if !q.questions.is_empty() {
+        // Explicit group separators (`;` or newlines) allow multi-select inside multi-question prompts.
+        if trimmed.contains(';') || trimmed.contains('\n') {
+            let groups: Vec<&str> = trimmed
+                .split([';', '\n'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if groups.len() == q.questions.len() {
+                let mut per_q = Vec::with_capacity(q.questions.len());
+                let mut all_ok = true;
+                for (qi, group) in groups.iter().enumerate() {
+                    let max_opt = q.questions[qi].options.len();
+                    let idxs: Option<Vec<usize>> = group
+                        .split([',', ' '])
+                        .filter(|s| !s.is_empty())
+                        .map(|tok| {
+                            tok.parse::<usize>()
+                                .ok()
+                                .filter(|&n| n >= 1 && n <= max_opt)
+                                .map(|n| n - 1)
+                        })
+                        .collect();
+                    if let Some(mut v) = idxs
+                        && !v.is_empty()
+                    {
+                        if !q.questions[qi].is_multi_select && v.len() > 1 {
+                            all_ok = false;
+                            break;
+                        }
+                        v.sort_unstable();
+                        v.dedup();
+                        per_q.push(v);
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok {
+                    return (per_q, None);
+                }
+            }
+        }
         let toks: Vec<&str> = trimmed.split([',', ' ', ';']).filter(|s| !s.is_empty()).collect();
         if toks.len() == q.questions.len() {
             let mut per_q = Vec::with_capacity(q.questions.len());
@@ -653,4 +695,42 @@ pub fn format_steps_badge(steps: &[kaede_core::protocol::StepItem]) -> Option<St
         return Some(format!("{} · {}/{}", info.id, stats.done, stats.total));
     }
     Some(format!("paso {}/{}", stats.done, stats.total))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kaede_core::protocol::{PendingQuestion, QuestionSpec};
+
+    #[test]
+    fn parse_question_reply_handles_multi_select_groups() {
+        let pq = PendingQuestion {
+            id: "q1".into(),
+            session_id: "s1".into(),
+            context: None,
+            questions: vec![
+                QuestionSpec {
+                    question: "Items?".into(),
+                    options: vec!["a".into(), "b".into(), "c".into(), "d".into()],
+                    is_multi_select: true,
+                },
+                QuestionSpec {
+                    question: "Mode?".into(),
+                    options: vec!["x".into(), "y".into()],
+                    is_multi_select: false,
+                },
+            ],
+            created_at: "0".into(),
+        };
+        assert_eq!(
+            parse_question_reply(&pq, "1, 3, 4; 2"),
+            (vec![vec![0, 2, 3], vec![1]], None)
+        );
+        assert_eq!(parse_question_reply(&pq, "2 1"), (vec![vec![1], vec![0]], None));
+        // Reject multiple selections on a single-select question and pass raw text through.
+        assert_eq!(
+            parse_question_reply(&pq, "1; 1, 2"),
+            (Vec::new(), Some("1; 1, 2".to_string()))
+        );
+    }
 }

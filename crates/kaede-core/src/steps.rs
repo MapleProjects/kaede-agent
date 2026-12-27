@@ -45,7 +45,7 @@ pub const MAX_ID_CHARS: usize = 32;
 
 /// Title of the step the system appends to every checklist.
 pub const MEMORY_STEP_TITLE: &str =
-    "Evaluar memoria, credenciales y workflow (confirmar exactitud u optimizar pasos)";
+    "Evaluar memoria y workflow: confirmar si sirvio, guardar el flujo minimo sin pasos de relleno";
 
 /// Binaries that make a title look like a command instead of a task.
 const SHELL_BINARIES: &[&str] = &[
@@ -351,10 +351,14 @@ impl NormalizedSteps {
         }
         if self.memory_step_added {
             out.push_str(
-                "\n[checklist] A final root step to evaluate Kaede Memory, Credential Vault, and Workflows was appended automatically: \
-                 persist durable facts (`memory_write`/`memory_update`) or secrets (`credential`), and evaluate the workflow \
-                 (if a matched workflow was 100% exact confirm via `workflow(action='record_run')`, otherwise minimize/edit steps via `workflow(action='optimize')`, \
-                 or save a new repeatable flow via `workflow(action='save')`; mark `skipped` if one-off).",
+                "\n[checklist] A final root step to evaluate Kaede Memory and Workflows was appended automatically. Do it LAST, in one pass: \
+                 (1) persist durable facts (`memory_write`/`memory_update`) or secrets (`credential`); \
+                 (2) judge the workflow: if one was applied and ran 100% exact, confirm with `workflow(action='record_run')`; \
+                 if it applied but needed extra or different steps, rewrite it with `workflow(action='optimize')`; \
+                 if none existed and the task is repeatable, create it with `workflow(action='save')`; \
+                 mark `skipped` only if the task is genuinely one-off. \
+                 The saved workflow must be the SHORTEST verified path: only steps that changed the outcome, no filler steps, \
+                 no exploratory or verification commands that were only needed the first time, and no step that merely repeats another.",
             );
         }
         for (pid, ptitle) in &self.resumable_parents {

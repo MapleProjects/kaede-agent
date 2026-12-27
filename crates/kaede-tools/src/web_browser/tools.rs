@@ -242,8 +242,13 @@ async fn act(a: &Value) -> Result<String> {
             let url = normalise_url(url);
             let t = b.open("about:blank").await?;
             let cdp = Cdp::connect(&t.ws).await?;
-            let _ = cdp.call("Page.enable", json!({})).await;
-            let _ = cdp.call("Runtime.enable", json!({})).await;
+            // A target created a moment ago can answer these seconds late or
+            // never, and their results are never read: they only turn on the
+            // event streams. Awaiting them put hundreds of milliseconds in front
+            // of every navigation, so they are fired and forgotten and the
+            // navigation goes first.
+            cdp.fire("Page.enable", json!({})).ok();
+            cdp.fire("Runtime.enable", json!({})).ok();
             // `/json/new?<url>` is unreliable across Chrome builds: some
             // create the tab and drop the URL. Navigating explicitly is one
             // extra call and always lands.

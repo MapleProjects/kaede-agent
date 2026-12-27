@@ -1055,7 +1055,7 @@ pub async fn run_discord_adapter(app: Arc<DaemonApp>, token: String) {
                             channel_id,
                             question,
                         } => {
-                            if let Some(mid) = send_question_prompt(
+                            match send_question_prompt(
                                 &out_http,
                                 &out_token,
                                 &out_app,
@@ -1065,12 +1065,28 @@ pub async fn run_discord_adapter(app: Arc<DaemonApp>, token: String) {
                             )
                             .await
                             {
-                                out_qmsgs
-                                    .lock()
-                                    .await
-                                    .entry(question.id.clone())
-                                    .or_default()
-                                    .push((channel_id, mid));
+                                Ok(mid_opt) => {
+                                    out_app.mark_question_delivered(&question.id).await;
+                                    if let Some(mid) = mid_opt {
+                                        out_qmsgs
+                                            .lock()
+                                            .await
+                                            .entry(question.id.clone())
+                                            .or_default()
+                                            .push((channel_id, mid));
+                                    }
+                                }
+                                Err(err) => {
+                                    out_questions.lock().await.remove(&question.id);
+                                    out_app
+                                        .report_question_delivery_failure(
+                                            &question.session_id,
+                                            &question.id,
+                                            ChannelKind::Discord,
+                                            &err,
+                                        )
+                                        .await;
+                                }
                             }
                         }
                         DiscordWork::ResolveQuestionUi {
@@ -3808,6 +3824,15 @@ fn render_discord_question(ui: &QuestionUi) -> (String, Option<Value>) {
     (md, None)
 }
 
+fn render_discord_question_chunks(ui: &QuestionUi) -> (Vec<String>, Option<Value>) {
+    let (md, components) = render_discord_question(ui);
+    let chunks = split_discord_chunks(&md);
+    if chunks.is_empty() {
+        return (vec![md], components);
+    }
+    (chunks, components)
+}
+
 async fn send_question_prompt(
     http: &Client,
     token: &str,
@@ -3815,17 +3840,53 @@ async fn send_question_prompt(
     channel_id: &str,
     q: &PendingQuestion,
     question_uis: &Arc<Mutex<HashMap<String, QuestionUi>>>,
-) -> Option<String> {
+) -> Result<Option<String>, String> {
     let ui = QuestionUi {
         question: q.clone(),
         selections: vec![Vec::new(); q.questions.len()],
     };
-    let (md, components) = render_discord_question(&ui);
+    let (chunks, components) = render_discord_question_chunks(&ui);
+    let Some((last, lead)) = chunks.split_last() else {
+        return Err("rendered discord question was empty".to_string());
+    };
     question_uis.lock().await.insert(q.id.clone(), ui);
-    dc_send_message(http, token, app, channel_id, &md, components)
-        .await
-        .ok()
-        .flatten()
+
+    for (idx, chunk) in lead.iter().enumerate() {
+        if let Err(err) = dc_send_message(http, token, app, channel_id, chunk, None).await {
+            tracing::warn!(
+                channel = %channel_id,
+                question_id = %q.id,
+                chunk = idx + 1,
+                total = chunks.len(),
+                error = %err,
+                "Discord question context chunk failed"
+            );
+        }
+    }
+
+    match dc_send_message(http, token, app, channel_id, last, components.clone()).await {
+        Ok(mid) => Ok(mid),
+        Err(err) => {
+            if components.is_some() {
+                tracing::warn!(
+                    channel = %channel_id,
+                    question_id = %q.id,
+                    error = %err,
+                    "Discord rejected question components; retrying without components"
+                );
+                if let Ok(mid) = dc_send_message(http, token, app, channel_id, last, None).await {
+                    return Ok(mid);
+                }
+            }
+            tracing::error!(
+                channel = %channel_id,
+                question_id = %q.id,
+                error = %err,
+                "Discord ask_question delivery failed"
+            );
+            Err(err.to_string())
+        }
+    }
 }
 
 async fn collect_discord_attachments(
@@ -4468,5 +4529,30 @@ mod tests {
         let btns = arr[0]["components"].as_array().unwrap();
         assert_eq!(btns.len(), 2);
         assert!(btns[0]["custom_id"].as_str().unwrap().len() <= 100);
+    }
+
+    #[test]
+    fn oversized_discord_question_splits_within_2000_char_cap() {
+        let q = PendingQuestion {
+            id: "dc-big-1".to_string(),
+            session_id: "dc-1".to_string(),
+            context: Some("hallazgo verificado con evidencia extensa\n".repeat(80)),
+            questions: vec![kaede_core::protocol::QuestionSpec {
+                question: "¿Qué opción?".to_string(),
+                options: vec!["Uno".to_string(), "Dos".to_string()],
+                is_multi_select: false,
+            }],
+            created_at: "0".to_string(),
+        };
+        let ui = QuestionUi {
+            question: q,
+            selections: vec![Vec::new()],
+        };
+        let (chunks, comps) = render_discord_question_chunks(&ui);
+        assert!(chunks.len() >= 2);
+        for c in &chunks {
+            assert!(c.chars().count() <= DISCORD_CHUNK_CHARS);
+        }
+        assert!(comps.is_some());
     }
 }
