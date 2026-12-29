@@ -18,6 +18,7 @@ image.workspace = true
 kaede-agentd = { path = "../kaede-agentd" }
 kaede-core = { path = "../kaede-core" }
 kaede-memory = { path = "../kaede-memory" }
+kaede-tools = { path = "../kaede-tools" }
 ratatui.workspace = true
 reqwest.workspace = true
 serde.workspace = true

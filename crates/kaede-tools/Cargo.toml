@@ -12,6 +12,8 @@ chrono.workspace = true
 futures.workspace = true
 ignore.workspace = true
 image.workspace = true
+ocrs.workspace = true
+rten.workspace = true
 kaede-core = { path = "../kaede-core" }
 kaede-llm = { path = "../kaede-llm" }
 kaede-memory = { path = "../kaede-memory" }

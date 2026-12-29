@@ -112,6 +112,7 @@ pub struct AgentConfig {
     pub channels: ChannelsConfig,
     pub tools: ToolsConfig,
     pub mcp: McpConfig,
+    pub cache: CacheConfig,
 }
 
 impl Default for AgentConfig {
@@ -124,6 +125,7 @@ impl Default for AgentConfig {
             channels: ChannelsConfig::default(),
             tools: ToolsConfig::default(),
             mcp: McpConfig::default(),
+            cache: CacheConfig::default(),
         }
     }
 }
@@ -582,6 +584,43 @@ impl ToolsConfig {
             auto_memory_step: self.auto_memory_step,
             reject_command_steps: self.reject_command_steps,
             strict_sequential: self.strict_sequential,
+        }
+    }
+}
+
+/// Exact-match response cache (GPTCache-style, exact key only: no semantic
+/// similarity, so a hit can never return an answer to a different question).
+///
+/// The key is a SHA-256 over the fully rendered request payload (model,
+/// messages, tools, temperature, max_tokens, reasoning effort), so any change
+/// in the conversation, the tool schema or the sampling parameters is a miss.
+///
+/// This is a CORE, always-on feature of the agent: there is no `enabled`
+/// switch. The remaining fields only tune the retention policy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CacheConfig {
+    /// Seconds a cached answer stays valid. `0` = never expires.
+    pub ttl_secs: u64,
+    /// Maximum number of cached answers kept in memory (LRU eviction).
+    pub max_entries: usize,
+    /// Skip caching answers larger than this many bytes (0 = no cap).
+    pub max_entry_bytes: usize,
+    /// Persist the cache to `<data_dir>/response-cache.json` so it survives restarts.
+    pub persist: bool,
+    /// Only cache requests whose temperature is at or below this value.
+    /// Sampling with high temperature is meant to vary, so it is not cached.
+    pub max_temperature: f32,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            ttl_secs: 86_400,
+            max_entries: 512,
+            max_entry_bytes: 262_144,
+            persist: true,
+            max_temperature: 0.5,
         }
     }
 }

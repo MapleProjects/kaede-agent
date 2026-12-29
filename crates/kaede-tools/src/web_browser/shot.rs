@@ -144,3 +144,61 @@ pub async fn capture(cdp: &Cdp, path: &PathBuf, full: bool, width: u32) -> Resul
         kb
     ))
 }
+
+/// Capture one element, clipped to its box.
+///
+/// Useful when the page is a wall of ads and only one panel matters: the clip
+/// keeps the image small and the text readable without scrolling.
+pub async fn capture_el(cdp: &Cdp, path: &PathBuf, selector: &str, width: u32) -> Result<String> {
+    let sel = serde_json::to_string(selector)?;
+    let js = format!(
+        "(() => {{ const el = document.querySelector({sel}); \
+          if (!el) return 'no-match'; \
+          el.scrollIntoView({{block: 'center'}}); \
+          const r = el.getBoundingClientRect(); \
+          return JSON.stringify({{x: r.x + scrollX, y: r.y + scrollY, \
+                                  width: r.width, height: r.height}}); }})()"
+    );
+    let raw = cdp.eval_str(&js).await?;
+    if raw.trim() == "no-match" {
+        return Err(anyhow!("no element matches {selector}"));
+    }
+    let box_: serde_json::Value = serde_json::from_str(&raw).context("cannot measure the element")?;
+    let clip = json!({
+        "x": box_.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0),
+        "y": box_.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0).max(0.0),
+        "width": box_.get("width").and_then(|v| v.as_f64()).unwrap_or(600.0).max(1.0),
+        "height": box_.get("height").and_then(|v| v.as_f64()).unwrap_or(400.0).max(1.0),
+        "scale": 1,
+    });
+    let r = cdp
+        .call(
+            "Page.captureScreenshot",
+            json!({"format": "png", "clip": clip, "captureBeyondViewport": true}),
+        )
+        .await?;
+    let data = r
+        .get("data")
+        .and_then(|d| d.as_str())
+        .ok_or_else(|| anyhow!("the browser returned no image data"))?;
+    let raw = B64.decode(data).context("the screenshot was not valid base64")?;
+    let img = image::load_from_memory(&raw).context("the screenshot was not a readable image")?;
+    let scaled = if img.width() > width {
+        let ratio = width as f32 / img.width() as f32;
+        let h = (img.height() as f32 * ratio).round().max(1.0) as u32;
+        img.resize_exact(width, h, FilterType::Triangle)
+    } else {
+        img
+    };
+    let mut buf = Cursor::new(Vec::new());
+    scaled.write_to(&mut buf, ImageFormat::Png)?;
+    let encoded = buf.into_inner();
+    std::fs::write(path, &encoded)?;
+    Ok(format!(
+        "{} ({}x{}, {} KB)",
+        path.display(),
+        scaled.width(),
+        scaled.height(),
+        encoded.len() / 1024
+    ))
+}

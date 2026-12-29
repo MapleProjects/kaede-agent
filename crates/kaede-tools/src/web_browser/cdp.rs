@@ -75,7 +75,11 @@ impl Cdp {
                 } else if let Some(m) = v.get("method").and_then(Value::as_str) {
                     if matches!(
                         m,
-                        "Runtime.exceptionThrown" | "Log.entryAdded" | "Network.loadingFailed"
+                        "Runtime.exceptionThrown"
+                            | "Log.entryAdded"
+                            | "Network.loadingFailed"
+                            | "Page.frameNavigated"
+                            | "Page.javascriptDialogOpening"
                     ) {
                         let mut buf = ev.lock().await;
                         if buf.len() > 40 {

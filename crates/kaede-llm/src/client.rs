@@ -1,7 +1,8 @@
+use crate::cache::{ResponseCache, cache_key};
 use crate::types::{ChatMessage, CompletionRequest, CompletionResult, ToolDefinition};
 use anyhow::{Context, bail};
 use futures::StreamExt;
-use kaede_core::config::ProviderConfig;
+use kaede_core::config::{CacheConfig, ProviderConfig};
 use kaede_core::protocol::{ToolCallRecord, UsageMetrics};
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -68,6 +69,9 @@ pub struct LlmClient {
     client: Client,
     endpoints: Vec<EndpointSpec>,
     timeout: Duration,
+    /// Exact-match response cache. Always on: it is a core feature of the agent,
+    /// not an opt-in extra.
+    cache: Arc<ResponseCache>,
 }
 
 #[derive(Clone)]
@@ -83,6 +87,18 @@ impl LlmClient {
         cfg: &ProviderConfig,
         primary_key: String,
         fallback_keys: Vec<String>,
+    ) -> anyhow::Result<Self> {
+        Self::new_with_cache(cfg, primary_key, fallback_keys, CacheConfig::default(), None)
+    }
+
+    /// Build a client with an explicit cache policy and persistence path.
+    /// The cache itself is never optional; only its retention policy is tunable.
+    pub fn new_with_cache(
+        cfg: &ProviderConfig,
+        primary_key: String,
+        fallback_keys: Vec<String>,
+        cache_cfg: CacheConfig,
+        cache_path: Option<std::path::PathBuf>,
     ) -> anyhow::Result<Self> {
         let timeout = Duration::from_secs(cfg.timeout_secs.max(15));
         let client = Client::builder()
@@ -116,7 +132,13 @@ impl LlmClient {
             client,
             endpoints,
             timeout,
+            cache: Arc::new(ResponseCache::new(cache_cfg, cache_path)),
         })
+    }
+
+    /// Shared exact-match response cache (always active).
+    pub fn cache(&self) -> &Arc<ResponseCache> {
+        &self.cache
     }
 
     pub fn primary_model(&self) -> &str {
@@ -135,12 +157,26 @@ impl LlmClient {
     }
 
     /// Stream chat completions with cooperative immediate cancellation (returning partial text/reasoning accumulated).
+    ///
+    /// Before touching the network the request is looked up in the exact-match
+    /// response cache: a byte-identical request is answered from the cache and
+    /// the stored deltas are replayed to `observer` so streaming consumers see
+    /// the same event sequence as a live completion.
     pub async fn stream_chat_with_cancel(
         &self,
         req: &CompletionRequest,
         observer: Option<mpsc::UnboundedSender<StreamObserver>>,
         cancel: Option<&CancelSignal>,
     ) -> anyhow::Result<StreamOutcome> {
+        let cache_key = self.cache_key_for(req);
+        if let Some(key) = cache_key.as_deref()
+            && let Some(hit) = self.cache.get(key)
+        {
+            tracing::debug!(key = %key, "exact-match response cache hit");
+            replay_cached(&hit, observer.as_ref());
+            return Ok(StreamOutcome::Completed(hit));
+        }
+
         let mut last_err = None;
         let has_fallbacks = self.endpoints.len() > 1;
         let attempts_per_ep = if has_fallbacks { 2u32 } else { u32::MAX };
@@ -177,7 +213,14 @@ impl LlmClient {
                         .stream_once(ep, model, req, observer.as_ref(), cancel)
                         .await
                     {
-                        Ok(outcome) => return Ok(outcome),
+                        Ok(outcome) => {
+                            if let StreamOutcome::Completed(ref res) = outcome
+                                && let Some(key) = cache_key.as_deref()
+                            {
+                                self.cache.put(key.to_string(), res);
+                            }
+                            return Ok(outcome);
+                        }
                         Err(err) => {
                             if cancel.is_some_and(CancelSignal::is_cancelled) {
                                 return Ok(StreamOutcome::Cancelled(CompletionResult::default()));
@@ -281,6 +324,29 @@ impl LlmClient {
             reasoning_effort: None,
         };
         self.stream_chat(&req, None).await
+    }
+
+    /// Exact-match cache key for a request, or `None` when the request is not
+    /// eligible (high-temperature sampling is meant to vary, so it is never
+    /// cached).
+    fn cache_key_for(&self, req: &CompletionRequest) -> Option<String> {
+        if !self.cache.temperature_eligible(req.temperature) {
+            return None;
+        }
+        let model = if req.model.trim().is_empty() {
+            self.endpoints[0].default_model.as_str()
+        } else {
+            req.model.as_str()
+        };
+        let payload = build_payload_with_reasoning(
+            model,
+            &req.messages,
+            &req.tools,
+            req.temperature,
+            req.max_tokens,
+            req.reasoning_effort.as_deref(),
+        );
+        Some(cache_key(&payload))
     }
 
     async fn stream_once(
@@ -400,6 +466,20 @@ impl LlmClient {
             .collect();
 
         Ok(StreamOutcome::Completed(result))
+    }
+}
+
+/// Replay a cached answer to a streaming observer so consumers see the same
+/// delta sequence they would get from a live completion.
+fn replay_cached(result: &CompletionResult, observer: Option<&mpsc::UnboundedSender<StreamObserver>>) {
+    let Some(tx) = observer else {
+        return;
+    };
+    if !result.reasoning.is_empty() {
+        let _ = tx.send(StreamObserver::Reasoning(result.reasoning.clone()));
+    }
+    if !result.content.is_empty() {
+        let _ = tx.send(StreamObserver::Text(result.content.clone()));
     }
 }
 
@@ -658,6 +738,7 @@ fn apply_sse_frame(
 mod tests {
     use super::*;
     use crate::types::ToolFunctionSpec;
+    use std::sync::atomic::AtomicU32;
 
     #[test]
     fn degenerate_reasoning_loop_is_detected() {
@@ -777,6 +858,91 @@ mod tests {
 
         let eoffline = anyhow::anyhow!("Network is unreachable (os error 101)");
         assert!(is_transient_llm_error(&eoffline));
+    }
+
+    #[tokio::test]
+    async fn exact_match_cache_serves_a_repeated_request_without_hitting_the_network() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicU32::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let _server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut req_buf = [0u8; 4096];
+                let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf).await;
+                let body = "data: {\"choices\":[{\"delta\":{\"content\":\"Cached answer\"}}]}\n\ndata: [DONE]\n\n";
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(headers.as_bytes()).await;
+                let _ = sock.write_all(body.as_bytes()).await;
+                let _ = sock.flush().await;
+            }
+        });
+
+        let cfg = ProviderConfig {
+            name: "mock".to_string(),
+            base_url: format!("http://{addr}"),
+            api_key: "test".to_string(),
+            api_key_env: "".to_string(),
+            model: "mock-model".to_string(),
+            vision_model: "".to_string(),
+            supports_vision: false,
+            temperature: 0.0,
+            max_tokens: 128,
+            timeout_secs: 30,
+            fallbacks: Vec::new(),
+            ..ProviderConfig::default()
+        };
+        let client = LlmClient::new(&cfg, "test".to_string(), Vec::new()).unwrap();
+        let req = CompletionRequest {
+            model: "mock-model".to_string(),
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: Some(crate::MessageContent::Text("hola".to_string())),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            }],
+            tools: Vec::new(),
+            temperature: 0.0,
+            max_tokens: 128,
+            reasoning_effort: None,
+        };
+
+        let first = client.stream_chat(&req, None).await.unwrap();
+        assert_eq!(first.content, "Cached answer");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Second identical request must be answered from the cache: no new HTTP call.
+        let (obs_tx, mut obs_rx) = mpsc::unbounded_channel();
+        let second = client.stream_chat(&req, Some(obs_tx)).await.unwrap();
+        assert_eq!(second.content, "Cached answer");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "cache hit must not touch the network");
+        assert_eq!(second.usage.input_tokens, 0, "replayed answers are not billed");
+        let mut replayed = String::new();
+        while let Ok(ev) = obs_rx.try_recv() {
+            if let StreamObserver::Text(delta) = ev {
+                replayed.push_str(&delta);
+            }
+        }
+        assert_eq!(replayed, "Cached answer", "cached deltas must be replayed to the observer");
+
+        // A different request is a miss and goes back to the provider.
+        let mut other = req.clone();
+        other.messages[0].content = Some(crate::MessageContent::Text("hola!".to_string()));
+        let third = client.stream_chat(&other, None).await.unwrap();
+        assert_eq!(third.content, "Cached answer");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

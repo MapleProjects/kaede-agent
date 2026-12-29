@@ -465,7 +465,7 @@ impl KaedeMemory {
                 continue;
             }
             for pattern in &rule.commands {
-                if needle.contains(&pattern.to_lowercase()) {
+                if command_matches(&needle, pattern) {
                     hits.push(CommandRuleHit {
                         rule: rule.clone(),
                         pattern: pattern.clone(),
@@ -481,6 +481,53 @@ impl KaedeMemory {
         });
         Ok(hits)
     }
+}
+
+/// Does `command` (already lowercased) really invoke `pattern`?
+///
+/// A plain substring test is too eager: a `python3 - <<EOF` whose heredoc
+/// merely *mentions* the pattern got blocked, and so did any command that
+/// touched a file named after it. The pattern only counts when it appears as
+/// the start of a command segment (after `;`, `&&`, `||`, `|`, `(` or at the
+/// beginning) and is followed by a word boundary.
+fn command_matches(command: &str, pattern: &str) -> bool {
+    let pat = pattern.trim().to_lowercase();
+    if pat.is_empty() {
+        return false;
+    }
+    // Un patron con espacios o flags se busca tal cual: es una invocacion
+    // concreta, no un nombre suelto.
+    if pat.contains(' ') {
+        return command.contains(&pat);
+    }
+    let bytes = command.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = command[from..].find(&pat) {
+        let start = from + rel;
+        let end = start + pat.len();
+        // Frontera izquierda: inicio de la linea o un separador de comandos.
+        let left_ok = if start == 0 {
+            true
+        } else {
+            let prev = command[..start].trim_end();
+            prev.is_empty()
+                || prev.ends_with(';')
+                || prev.ends_with('&')
+                || prev.ends_with('|')
+                || prev.ends_with('(')
+                || prev.ends_with('`')
+                || prev.ends_with('$')
+        };
+        // Frontera derecha: fin, espacio o separador. Evita que `mpv` case
+        // dentro de `mpvfoo` o de una ruta.
+        let right_ok = end >= bytes.len()
+            || matches!(bytes[end], b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b')' | b'`');
+        if left_ok && right_ok {
+            return true;
+        }
+        from = end;
+    }
+    false
 }
 
 /// Render the rules block for the prompt. Empty when there are no rules.
@@ -893,4 +940,20 @@ mod tests {
             .unwrap();
         assert!(hits.is_empty());
     }
+
+    #[test]
+    fn pattern_matches_only_a_real_invocation() {
+        // El patron suelto casa cuando es el comando.
+        assert!(command_matches("mpv --fs movie.mkv", "mpv"));
+        assert!(command_matches("cd /x && mpv --fs a.mkv", "mpv"));
+        assert!(command_matches("ffmpeg -i a | mpv -", "mpv"));
+        // No casa dentro de otra palabra ni de una ruta.
+        assert!(!command_matches("mpvfoo --bar", "mpv"));
+        assert!(!command_matches("ls /home/x/mpv", "mpv"));
+        // No casa cuando solo se menciona en un heredoc o comentario.
+        assert!(!command_matches("python3 - <<EOF\n# usa mpv aqui\nEOF", "mpv"));
+        // Un patron con flags se busca tal cual.
+        assert!(command_matches("mpv --fs a.mkv", "mpv --fs"));
+    }
+
 }

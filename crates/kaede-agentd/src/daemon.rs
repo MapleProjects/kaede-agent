@@ -304,21 +304,95 @@ pub struct DaemonApp {
     workflow_turn: Mutex<HashMap<String, WorkflowTurnState>>,
 }
 
+/// One workflow materialized into the checklist, with the nodes it created.
+///
+/// A single turn can legitimately need several procedures at once ("unlock the
+/// laptop" + "download this movie" are two different workflows), so bindings are
+/// a list, not a single slot. Each binding keeps its own node ids and titles so
+/// the post-task verdict and the `verify` clauses can be judged per workflow.
+#[derive(Debug, Clone, Default)]
+pub struct WorkflowBinding {
+    pub id: String,
+    pub revision: u64,
+    /// Node ids created by `apply`, in workflow step order.
+    pub nodes: Vec<String>,
+    /// Titles of the nodes created by `apply`, in the same order. Node ids are
+    /// reassigned sequentially (`t1`, `t2`, ...) whenever the checklist is replaced,
+    /// so ids alone cannot tell a live binding from a stale one.
+    pub titles: Vec<String>,
+}
+
+impl WorkflowBinding {
+    /// How many of this binding's nodes still exist in `steps` (id AND title match).
+    pub fn present_in(&self, steps: &[kaede_core::protocol::StepItem]) -> usize {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter(|(idx, id)| {
+                let want_title = self.titles.get(*idx);
+                steps.iter().any(|s| {
+                    s.id.as_deref() == Some(id.as_str()) && want_title.is_none_or(|t| &s.title == t)
+                })
+            })
+            .count()
+    }
+
+    /// Count of this binding's nodes currently in `status`.
+    pub fn count_in(
+        &self,
+        steps: &[kaede_core::protocol::StepItem],
+        status: kaede_core::protocol::StepStatus,
+    ) -> usize {
+        self.nodes
+            .iter()
+            .filter(|id| {
+                steps
+                    .iter()
+                    .any(|s| s.id.as_deref() == Some(id.as_str()) && s.status == status)
+            })
+            .count()
+    }
+}
+
 /// Per-session workflow bookkeeping for the active turn.
 #[derive(Debug, Clone, Default)]
 pub struct WorkflowTurnState {
     pub consulted: bool,
-    pub applied_id: Option<String>,
-    pub applied_revision: Option<u64>,
-    /// Node ids created by `apply`, in workflow step order.
-    pub applied_nodes: Vec<String>,
-    /// Titles of the nodes created by `apply`, in the same order. Node ids are
-    /// reassigned sequentially (`t1`, `t2`, ...) whenever the checklist is replaced,
-    /// so ids alone cannot tell a live binding from a stale one.
-    pub applied_titles: Vec<String>,
+    /// Every workflow materialized into the checklist this turn, in apply order.
+    pub bindings: Vec<WorkflowBinding>,
     /// Candidate workflows surfaced by preflight this turn: (id, title). Used by the
     /// planning gate to tell the agent exactly which ids it can `apply`.
     pub candidates: Vec<(String, String)>,
+}
+
+impl WorkflowTurnState {
+    /// Ids of every workflow in play, for rule injection and preflight exclusion.
+    pub fn active_ids(&self) -> Vec<String> {
+        self.bindings.iter().map(|b| b.id.clone()).collect()
+    }
+
+    /// The binding that owns `node_id`, if any.
+    pub fn binding_for_node(&self, node_id: &str) -> Option<&WorkflowBinding> {
+        self.bindings
+            .iter()
+            .find(|b| b.nodes.iter().any(|n| n == node_id))
+    }
+
+    /// Register (or refresh) a binding for a workflow applied this turn.
+    pub fn bind(&mut self, binding: WorkflowBinding) {
+        if let Some(existing) = self.bindings.iter_mut().find(|b| b.id == binding.id) {
+            *existing = binding;
+        } else {
+            self.bindings.push(binding);
+        }
+    }
+
+    /// Drop bindings whose nodes no longer exist in the checklist.
+    pub fn drop_stale(&mut self, steps: &[kaede_core::protocol::StepItem]) {
+        self.bindings.retain(|b| {
+            b.nodes.is_empty() || b.present_in(steps) > 0
+        });
+    }
 }
 
 impl DaemonApp {
@@ -374,7 +448,13 @@ impl DaemonApp {
             .iter()
             .map(|fb| cfg.resolve_secret(&fb.api_key, &fb.api_key_env, &env_map))
             .collect();
-        let llm = Arc::new(LlmClient::new(&cfg.provider, primary_key, fallback_keys)?);
+        let llm = Arc::new(LlmClient::new_with_cache(
+            &cfg.provider,
+            primary_key,
+            fallback_keys,
+            cfg.cache.clone(),
+            Some(paths.data_dir.join("response-cache.json")),
+        )?);
 
         // El grafo de codigo es NATIVO: ya no se auto-descubre ni se arranca
         // codebase-memory-mcp. Si el usuario lo tiene configurado a mano en
@@ -1660,9 +1740,8 @@ impl DaemonApp {
         let active_workflows: Vec<String> = {
             let st = self.workflow_turn.lock().await;
             st.get(session_id)
-                .and_then(|s| s.applied_id.clone())
-                .into_iter()
-                .collect()
+                .map(|s| s.active_ids())
+                .unwrap_or_default()
         };
         let preflight = self
             .memory
@@ -1871,9 +1950,8 @@ impl DaemonApp {
         let active_workflows: Vec<String> = {
             let st = self.workflow_turn.lock().await;
             st.get(session_id)
-                .and_then(|s| s.applied_id.clone())
-                .into_iter()
-                .collect()
+                .map(|s| s.active_ids())
+                .unwrap_or_default()
         };
         let preflight = self
             .memory
@@ -1964,10 +2042,7 @@ impl DaemonApp {
             let mut st = self.workflow_turn.lock().await;
             let entry = st.entry(session_id.to_string()).or_default();
             entry.consulted = false;
-            entry.applied_id = None;
-            entry.applied_revision = None;
-            entry.applied_nodes.clear();
-            entry.applied_titles.clear();
+            entry.bindings.clear();
             entry.candidates = matched_workflows
                 .iter()
                 .map(|w| (w.id.clone(), w.title.clone()))
@@ -2424,95 +2499,76 @@ impl DaemonApp {
                                 let st = self.workflow_turn.lock().await;
                                 st.get(session_id).cloned()
                             };
-                            if let Some(state) = applied
-                                && let Some(wf_id) = state.applied_id.clone()
-                            {
-                                let total = state.applied_nodes.len();
-                                // Stale binding: if the checklist no longer holds ANY node
-                                // created by the applied workflow, the plan was replaced or
-                                // abandoned. Judging it would report "0/N pasos cerrados"
-                                // forever on a workflow that is no longer in play.
-                                let present = state
-                                    .applied_nodes
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(idx, id)| {
-                                        let want_title = state.applied_titles.get(*idx);
-                                        current_steps.iter().any(|s| {
-                                            s.id.as_deref() == Some(id.as_str())
-                                                && want_title.is_none_or(|t| &s.title == t)
-                                        })
-                                    })
-                                    .count();
-                                let done = state
-                                    .applied_nodes
-                                    .iter()
-                                    .filter(|id| {
-                                        current_steps.iter().any(|s| {
-                                            s.id.as_deref() == Some(id.as_str())
-                                                && s.status == kaede_core::protocol::StepStatus::Done
-                                        })
-                                    })
-                                    .count();
-                                let failed = state
-                                    .applied_nodes
-                                    .iter()
-                                    .filter(|id| {
-                                        current_steps.iter().any(|s| {
-                                            s.id.as_deref() == Some(id.as_str())
-                                                && s.status == kaede_core::protocol::StepStatus::Failed
-                                        })
-                                    })
-                                    .count();
-                                let extra = kaede_core::steps::tree_stats(&current_steps)
-                                    .total
-                                    .saturating_sub(total);
-                                let clean = total > 0
-                                    && done == total
-                                    && failed == 0
-                                    && extra == 0
-                                    && monitor.failures_summary.is_empty();
-                                if clean {
-                                    // Silent confirm: the happy path costs zero LLM calls and
-                                    // never edits the workflow.
-                                    let _ = self.memory.confirm_workflow(&wf_id).await;
-                                } else if total > 0 && present == 0 {
-                                    // The checklist was replaced, so none of the workflow's
-                                    // nodes exist anymore. Drop the binding instead of
-                                    // nudging about a workflow that is no longer in play.
+                            if let Some(state) = applied {
+                                // Judge EVERY workflow in play, not just one: a turn can
+                                // legitimately run several procedures at once.
+                                let mut stale_ids: Vec<String> = Vec::new();
+                                for binding in state.bindings.clone() {
+                                    let wf_id = binding.id.clone();
+                                    let total = binding.nodes.len();
+                                    // Stale binding: if the checklist no longer holds ANY node
+                                    // created by the applied workflow, the plan was replaced or
+                                    // abandoned. Judging it would report "0/N pasos cerrados"
+                                    // forever on a workflow that is no longer in play.
+                                    let present = binding.present_in(&current_steps);
+                                    let done = binding.count_in(
+                                        &current_steps,
+                                        kaede_core::protocol::StepStatus::Done,
+                                    );
+                                    let failed = binding.count_in(
+                                        &current_steps,
+                                        kaede_core::protocol::StepStatus::Failed,
+                                    );
+                                    let extra = kaede_core::steps::tree_stats(&current_steps)
+                                        .total
+                                        .saturating_sub(total);
+                                    let clean = total > 0
+                                        && done == total
+                                        && failed == 0
+                                        && extra == 0
+                                        && monitor.failures_summary.is_empty();
+                                    if clean {
+                                        // Silent confirm: the happy path costs zero LLM calls and
+                                        // never edits the workflow.
+                                        let _ = self.memory.confirm_workflow(&wf_id).await;
+                                    } else if total > 0 && present == 0 {
+                                        // The checklist was replaced, so none of the workflow's
+                                        // nodes exist anymore. Drop the binding instead of
+                                        // nudging about a workflow that is no longer in play.
+                                        stale_ids.push(wf_id);
+                                    } else if total > 0 {
+                                        let mut why = Vec::new();
+                                        if done < total {
+                                            why.push(format!("{}/{} pasos cerrados", done, total));
+                                        }
+                                        if failed > 0 {
+                                            why.push(format!("{failed} paso(s) fallidos"));
+                                        }
+                                        if extra > 0 {
+                                            why.push(format!("{extra} nodo(s) extra"));
+                                        }
+                                        if !monitor.failures_summary.is_empty() {
+                                            why.push(format!(
+                                                "fallos: {}",
+                                                monitor.failures_summary.join("; ")
+                                            ));
+                                        }
+                                        if wf_review_nudges < 1 {
+                                            wf_review_nudges += 1;
+                                            wf_review_note = Some(format!(
+                                                "[workflow review] El workflow '{wf_id}' no se ejecutó 100% exacto ({}). \
+                                                 Llama `workflow(action=\"optimize\", id=\"{wf_id}\", reason=\"...\", add_observations=[...], add_avoid=[...])` \
+                                                 con lo aprendido, o `workflow(action=\"deprecate\", id=\"{wf_id}\", reason=\"...\")` si ya no aplica. \
+                                                 No cambies los pasos si no hicieron falta.",
+                                                why.join(", ")
+                                            ));
+                                        }
+                                    }
+                                }
+                                if !stale_ids.is_empty() {
                                     let mut st = self.workflow_turn.lock().await;
                                     if let Some(entry) = st.get_mut(session_id) {
-                                        entry.applied_id = None;
-                                        entry.applied_revision = None;
-                                        entry.applied_nodes.clear();
-                                        entry.applied_titles.clear();
-                                    }
-                                } else if total > 0 {
-                                    let mut why = Vec::new();
-                                    if done < total {
-                                        why.push(format!("{}/{} pasos cerrados", done, total));
-                                    }
-                                    if failed > 0 {
-                                        why.push(format!("{failed} paso(s) fallidos"));
-                                    }
-                                    if extra > 0 {
-                                        why.push(format!("{extra} nodo(s) extra"));
-                                    }
-                                    if !monitor.failures_summary.is_empty() {
-                                        why.push(format!(
-                                            "fallos: {}",
-                                            monitor.failures_summary.join("; ")
-                                        ));
-                                    }
-                                    if wf_review_nudges < 1 {
-                                        wf_review_nudges += 1;
-                                        wf_review_note = Some(format!(
-                                            "[workflow review] El workflow '{wf_id}' no se ejecutó 100% exacto ({}). \
-                                             Llama `workflow(action=\"optimize\", id=\"{wf_id}\", reason=\"...\", add_observations=[...], add_avoid=[...])` \
-                                             con lo aprendido, o `workflow(action=\"deprecate\", id=\"{wf_id}\", reason=\"...\")` si ya no aplica. \
-                                             No cambies los pasos si no hicieron falta.",
-                                            why.join(", ")
-                                        ));
+                                        entry.bindings.retain(|b| !stale_ids.contains(&b.id));
                                     }
                                 }
                             }
@@ -3064,9 +3120,8 @@ impl DaemonApp {
                 let active_workflows: Vec<String> = {
                     let st = self.workflow_turn.lock().await;
                     st.get(session_id)
-                        .and_then(|s| s.applied_id.clone())
-                        .into_iter()
-                        .collect()
+                        .map(|s| s.active_ids())
+                        .unwrap_or_default()
                 };
                 let refreshed_pf = self
                     .memory
@@ -4369,39 +4424,47 @@ impl AgentCallbacks for DaemonApp {
         // the whole command; a passing one stamps the evidence into the closing note.
         let mut command = command;
         if let StepCommand::UpdateNodes { ref mut updates } = command {
-            let (applied_id, applied_nodes) = {
+            // A node can belong to ANY of the workflows applied this turn, so the
+            // owning binding is resolved per node instead of assuming one workflow.
+            let bindings = {
                 let st = self.workflow_turn.lock().await;
                 st.get(session_id)
-                    .map(|s| (s.applied_id.clone(), s.applied_nodes.clone()))
-                    .unwrap_or((None, Vec::new()))
+                    .map(|s| s.bindings.clone())
+                    .unwrap_or_default()
             };
-            if let Some(wf_id) = applied_id {
+            for patch in updates.iter_mut() {
+                if patch.status != Some(kaede_core::protocol::StepStatus::Done) {
+                    continue;
+                }
+                let Some(binding) = bindings
+                    .iter()
+                    .find(|b| b.nodes.iter().any(|n| n == &patch.target))
+                else {
+                    continue;
+                };
+                let wf_id = binding.id.clone();
+                let applied_nodes = binding.nodes.clone();
                 let verifies = self.memory.get_workflow_verifies(&wf_id).await.unwrap_or_default();
-                for patch in updates.iter_mut() {
-                    if patch.status != Some(kaede_core::protocol::StepStatus::Done) {
-                        continue;
+                let Some(idx) = applied_nodes.iter().position(|n| n == &patch.target) else {
+                    continue;
+                };
+                let Some(Some(verify)) = verifies.get(idx) else {
+                    continue;
+                };
+                match crate::verify::run_verify(verify).await {
+                    Ok(()) => {
+                        let tag = crate::verify::evidence_tag(verify);
+                        let note = patch.note.clone().unwrap_or_default();
+                        patch.note = Some(format!("[{tag}] {note}").trim().to_string());
                     }
-                    let Some(idx) = applied_nodes.iter().position(|n| n == &patch.target) else {
-                        continue;
-                    };
-                    let Some(Some(verify)) = verifies.get(idx) else {
-                        continue;
-                    };
-                    match crate::verify::run_verify(verify).await {
-                        Ok(()) => {
-                            let tag = crate::verify::evidence_tag(verify);
-                            let note = patch.note.clone().unwrap_or_default();
-                            patch.note = Some(format!("[{tag}] {note}").trim().to_string());
-                        }
-                        Err(reason) => {
-                            anyhow::bail!(
-                                "[verify failed] Paso {} '{}': {}. Corrige el paso o, si el check del workflow está mal, `workflow(action=\"optimize\", id=\"{}\", reason=\"check obsoleto: ...\")`.",
-                                idx + 1,
-                                applied_nodes.get(idx).cloned().unwrap_or_default(),
-                                reason,
-                                wf_id
-                            );
-                        }
+                    Err(reason) => {
+                        anyhow::bail!(
+                            "[verify failed] Paso {} '{}': {}. Corrige el paso o, si el check del workflow está mal, `workflow(action=\"optimize\", id=\"{}\", reason=\"check obsoleto: ...\")`.",
+                            idx + 1,
+                            applied_nodes.get(idx).cloned().unwrap_or_default(),
+                            reason,
+                            wf_id
+                        );
                     }
                 }
             }
@@ -4413,7 +4476,13 @@ impl AgentCallbacks for DaemonApp {
         Ok(normalized)
     }
 
-    async fn apply_workflow(&self, session_id: &str, workflow_id: &str) -> anyhow::Result<String> {
+    async fn apply_workflow(
+        &self,
+        session_id: &str,
+        workflow_id: &str,
+        parent_id: Option<&str>,
+        prepend: bool,
+    ) -> anyhow::Result<String> {
         let wf = self
             .memory
             .get_workflow(workflow_id)
@@ -4453,15 +4522,22 @@ impl AgentCallbacks for DaemonApp {
 
         // A workflow is a procedure for ONE step, not a replacement for the
         // whole plan. When a checklist already exists, its steps are nested
-        // under the active task, so "step 4 is compiling this app" expands into
-        // the compile sublist while the rest of the plan stays intact.
+        // under the requested task (or the active one), so "step 4 is compiling
+        // this app" expands into the compile sublist while the rest of the plan
+        // stays intact. `prepend` puts the procedure at the FRONT of that task's
+        // subtasks, which is how a workflow that must run first (unlock the
+        // machine before anything else) gets scheduled ahead of the plan.
         let has_plan = kaede_core::steps::has_open_non_memory_nodes(&existing);
+        let target_parent = match parent_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(pid) => Some(pid.to_string()),
+            None => kaede_core::steps::active_node_info(&existing).map(|a| a.id),
+        };
         let command = if has_plan {
-            match kaede_core::steps::active_node_info(&existing) {
-                Some(active) => StepCommand::AddSubtasks {
-                    parent_id: Some(active.id),
+            match target_parent {
+                Some(pid) => StepCommand::AddSubtasks {
+                    parent_id: Some(pid),
                     steps: items,
-                    prepend: false,
+                    prepend,
                 },
                 None => StepCommand::Set { steps: items },
             }
@@ -4469,36 +4545,71 @@ impl AgentCallbacks for DaemonApp {
             StepCommand::Set { steps: items }
         };
         let nested = matches!(command, StepCommand::AddSubtasks { .. });
+        let existing_ids: std::collections::HashSet<String> = {
+            fn walk(items: &[kaede_core::protocol::StepItem], out: &mut std::collections::HashSet<String>) {
+                for it in items {
+                    if let Some(id) = it.id.clone() {
+                        out.insert(id);
+                    }
+                    walk(&it.subtasks, out);
+                }
+            }
+            let mut set = std::collections::HashSet::new();
+            walk(&existing, &mut set);
+            set
+        };
         let normalized = kaede_core::steps::apply_step_command(existing, command, &policy)
             .map_err(|err| anyhow::anyhow!(err))?;
         self.persist_steps(session_id, &normalized.steps)?;
-        let node_ids: Vec<String> = normalized
-            .steps
-            .iter()
-            .filter_map(|s| s.id.clone())
-            .collect();
+        // Only the nodes this apply created belong to the binding: the rest of the
+        // tree was already there and must not be judged as part of this workflow.
+        let mut node_ids: Vec<String> = Vec::new();
+        let mut node_titles: Vec<String> = Vec::new();
+        {
+            fn walk(
+                items: &[kaede_core::protocol::StepItem],
+                existing_ids: &std::collections::HashSet<String>,
+                ids: &mut Vec<String>,
+                titles: &mut Vec<String>,
+            ) {
+                for it in items {
+                    if let Some(id) = it.id.clone()
+                        && !existing_ids.contains(&id)
+                    {
+                        ids.push(id);
+                        titles.push(it.title.clone());
+                    }
+                    walk(&it.subtasks, existing_ids, ids, titles);
+                }
+            }
+            walk(&normalized.steps, &existing_ids, &mut node_ids, &mut node_titles);
+        }
         let mut state = self.workflow_turn.lock().await;
         let entry = state.entry(session_id.to_string()).or_default();
         entry.consulted = true;
-        entry.applied_id = Some(wf.id.clone());
-        entry.applied_revision = Some(wf.revision);
-        entry.applied_nodes = node_ids;
-        entry.applied_titles = normalized
-            .steps
-            .iter()
-            .map(|s| s.title.clone())
-            .collect();
+        entry.bind(WorkflowBinding {
+            id: wf.id.clone(),
+            revision: wf.revision,
+            nodes: node_ids,
+            titles: node_titles,
+        });
+        let in_play = entry.bindings.len();
         Ok(format!(
-            "Applied workflow '{}' (id={}, rev={}): {} steps materialized {} into the checklist.\n{}",
+            "Applied workflow '{}' (id={}, rev={}): {} steps materialized {} into the checklist.\n{} workflows now in play this turn.\n{}",
             wf.title,
             wf.id,
             wf.revision,
             steps.len(),
             if nested {
-                "as subtasks of the active task"
+                if prepend {
+                    "at the start of the target task's subtasks"
+                } else {
+                    "as subtasks of the target task"
+                }
             } else {
                 "as the checklist"
             },
+            in_play,
             normalized.format_summary()
         ))
     }
@@ -5815,13 +5926,16 @@ fn due_power_step(
 /// Whether every task in the plan is closed, so the checklist can be retired.
 ///
 /// An empty plan is not "finished": it is simply absent, and clearing it again
-/// would emit a pointless update on every turn. A pending power step also keeps
-/// the plan alive: retiring it would delete the scheduled shutdown before the
-/// runtime gets to run it.
+/// would emit a pointless update on every turn. Pending power steps and the
+/// trailing memory step also keep the plan alive: retiring the checklist while
+/// the memory step is still open wipes `steps_json` right as `update_steps`
+/// tells the agent to close it, causing `no active checklist exists yet` on the
+/// next call.
 fn plan_is_finished(steps: &[StepItem]) -> bool {
     !steps.is_empty()
         && !kaede_core::steps::has_open_non_memory_nodes(steps)
         && !kaede_core::steps::has_pending_power_step(steps)
+        && !kaede_core::steps::has_pending_memory_step(steps)
 }
 
 fn format_active_plan_guard(steps: &[StepItem], is_steer: bool) -> Option<String> {
@@ -6820,6 +6934,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn several_workflows_can_be_in_play_at_once() {
+        // A single request can need two procedures at the same time (unlock the
+        // machine AND fetch a file). Both must materialize their own steps and
+        // keep their own binding, instead of the second apply overwriting the first.
+        let root = std::env::temp_dir().join(format!("kaede-wf-multi-{}", Uuid::new_v4()));
+        let paths = test_paths(&root);
+        let cfg = AgentConfig::default();
+        let app = DaemonApp::initialize(cfg, paths).await.unwrap();
+        let sid = "wf-multi-sess";
+        let _ = app.store.ensure_session(sid, "Multi test", "/tmp", "test-model").unwrap();
+
+        // Two bindings registered for the same turn.
+        {
+            let mut st = app.workflow_turn.lock().await;
+            let entry = st.entry(sid.to_string()).or_default();
+            entry.consulted = true;
+            entry.bind(WorkflowBinding {
+                id: "wf-unlock".to_string(),
+                revision: 1,
+                nodes: vec!["t1".into(), "t2".into()],
+                titles: vec!["Desbloquear laptop".into(), "Verificar Hyprland".into()],
+            });
+            entry.bind(WorkflowBinding {
+                id: "wf-movie".to_string(),
+                revision: 2,
+                nodes: vec!["t3".into(), "t4".into()],
+                titles: vec!["Buscar ficha".into(), "Descargar versión".into()],
+            });
+            assert_eq!(entry.bindings.len(), 2, "both workflows stay in play");
+            assert_eq!(entry.active_ids(), vec!["wf-unlock", "wf-movie"]);
+            assert_eq!(
+                entry.binding_for_node("t3").map(|b| b.id.as_str()),
+                Some("wf-movie"),
+                "a node resolves to the workflow that created it"
+            );
+        }
+
+        // Re-applying the same workflow refreshes its binding instead of duplicating it.
+        {
+            let mut st = app.workflow_turn.lock().await;
+            let entry = st.entry(sid.to_string()).or_default();
+            entry.bind(WorkflowBinding {
+                id: "wf-unlock".to_string(),
+                revision: 3,
+                nodes: vec!["t1".into()],
+                titles: vec!["Desbloquear laptop".into()],
+            });
+            assert_eq!(entry.bindings.len(), 2, "re-apply must not duplicate the binding");
+            assert_eq!(entry.bindings[0].revision, 3, "revision is refreshed");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
     async fn stale_workflow_binding_is_dropped_when_the_checklist_is_replaced() {
         // Regression: a workflow applied to a checklist that was later replaced used to
         // keep its binding forever, so the post-task verdict reported "0/N pasos cerrados"
@@ -6836,14 +7005,16 @@ mod tests {
             let mut st = app.workflow_turn.lock().await;
             let entry = st.entry(sid.to_string()).or_default();
             entry.consulted = true;
-            entry.applied_id = Some("wf-stale".to_string());
-            entry.applied_revision = Some(1);
-            entry.applied_nodes = vec!["t1".into(), "t2".into(), "t3".into()];
-            entry.applied_titles = vec![
-                "Paso del workflow A".to_string(),
-                "Paso del workflow B".to_string(),
-                "Paso del workflow C".to_string(),
-            ];
+            entry.bind(WorkflowBinding {
+                id: "wf-stale".to_string(),
+                revision: 1,
+                nodes: vec!["t1".into(), "t2".into(), "t3".into()],
+                titles: vec![
+                    "Paso del workflow A".to_string(),
+                    "Paso del workflow B".to_string(),
+                    "Paso del workflow C".to_string(),
+                ],
+            });
         }
 
         // The agent replaces the checklist with an unrelated plan. Ids are reassigned
@@ -6865,18 +7036,7 @@ mod tests {
         // A node counts as present only when id AND title match, so the binding is stale.
         let steps = app.store.get_session(sid).unwrap().unwrap().steps;
         let state = app.workflow_turn.lock().await.get(sid).cloned().unwrap();
-        let present = state
-            .applied_nodes
-            .iter()
-            .enumerate()
-            .filter(|(idx, id)| {
-                let want_title = state.applied_titles.get(*idx);
-                steps.iter().any(|s| {
-                    s.id.as_deref() == Some(id.as_str())
-                        && want_title.is_none_or(|t| &s.title == t)
-                })
-            })
-            .count();
+        let present = state.bindings[0].present_in(&steps);
         assert_eq!(present, 0, "replaced checklist must not match the old workflow nodes");
 
         let _ = std::fs::remove_dir_all(&root);
@@ -6997,6 +7157,88 @@ mod tests {
         assert!(double_batch.contains("per turn batch"), "got: {double_batch}");
 
         assert!(check_leaf_work_gate(&initial, &close_t1, &policy, 1, false).unwrap());
+    }
+
+    #[tokio::test]
+    async fn plan_stays_alive_until_trailing_memory_step_closes() {
+        let root = std::env::temp_dir().join(format!("kaede-mem-retire-{}", Uuid::new_v4()));
+        let paths = test_paths(&root);
+        let app = DaemonApp::initialize(AgentConfig::default(), paths).await.unwrap();
+        let sid = "mem-retire-sess";
+        let _ = app.store.ensure_session(sid, "Mem retire", "/tmp", "test-model").unwrap();
+        app.mark_workflow_none(sid, "test: no workflow").await.unwrap();
+
+        let mut s1 = StepItem::new("Implementar módulo de caché exacto", StepStatus::Done);
+        s1.note = Some("cache.rs creado y compilado sin errores".into());
+        let s2 = StepItem::new("Ejecutar pruebas del módulo de caché", StepStatus::InProgress);
+        let mem = StepItem::new(
+            "Guardar en Kaede Memory la decisión del caché",
+            StepStatus::Pending,
+        );
+        app.update_steps(
+            sid,
+            StepCommand::Set {
+                steps: vec![s1, s2, mem],
+            },
+        )
+        .await
+        .unwrap();
+
+        // Closing the last non-memory step must NOT retire the checklist while the
+        // trailing memory step is still pending.
+        let after_work = app
+            .update_steps(
+                sid,
+                StepCommand::UpdateNodes {
+                    updates: vec![kaede_core::steps::NodePatch {
+                        target: "t2".into(),
+                        title: None,
+                        status: Some(StepStatus::Done),
+                        note: Some("18 tests en verde en kaede-llm".into()),
+                        subtasks: None,
+                        add_subtasks: Vec::new(),
+                        prepend_subtasks: false,
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!plan_is_finished(&after_work.steps));
+        let persisted = app.store.get_session(sid).unwrap().unwrap().steps;
+        assert!(
+            !persisted.is_empty(),
+            "checklist must remain persisted while trailing memory step is pending"
+        );
+        assert!(kaede_core::steps::has_pending_memory_step(&persisted));
+
+        // Closing the memory step must succeed and then retire the finished plan.
+        let mem_id = persisted
+            .iter()
+            .find(|s| kaede_core::steps::is_memory_step(&s.title))
+            .and_then(|s| s.id.clone())
+            .expect("trailing memory step must keep its id");
+        let after_mem = app
+            .update_steps(
+                sid,
+                StepCommand::UpdateNodes {
+                    updates: vec![kaede_core::steps::NodePatch {
+                        target: mem_id,
+                        title: None,
+                        status: Some(StepStatus::Done),
+                        note: Some("Guardado en Kaede Memory con id de prueba".into()),
+                        subtasks: None,
+                        add_subtasks: Vec::new(),
+                        prepend_subtasks: false,
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+        assert!(plan_is_finished(&after_mem.steps));
+        let retired = app.store.get_session(sid).unwrap().unwrap().steps;
+        assert!(retired.is_empty(), "finished plan must retire once memory step closes");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -4,8 +4,10 @@
 //! tools `see`, `act` y `web` se ejecutan en este proceso, sin servidor MCP ni
 //! subproceso.
 
+pub mod adblock;
 pub mod browser;
 pub mod cdp;
+pub mod gateway;
 pub mod page;
 pub mod shot;
 pub mod tools;

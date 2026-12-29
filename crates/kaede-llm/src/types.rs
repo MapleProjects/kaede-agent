@@ -74,7 +74,7 @@ pub struct CompletionRequest {
     pub reasoning_effort: Option<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CompletionResult {
     pub content: String,
     pub reasoning: String,

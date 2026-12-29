@@ -69,16 +69,26 @@ pub fn tool_definitions() -> Vec<(&'static str, &'static str, Value)> {
              links (every href on the page), forms (fields and their labels), \
              download (save a URL to disk), history (back/forward stack), \
              viewport (set width/height), useragent (set the UA), dialog (accept/dismiss \
-             a native dialog), frame (list iframes). \
+             a native dialog), frame (list iframes), \
+             shot (capture the page to a PNG without touching the window: full=true for the \
+             whole document, text=<selector> to clip one element, width to scale it), \
+             adblock (read or change the browser's own ad blocker for a domain: \
+             text=<domain> with width=0 disables it, width=1 restores the default; \
+             no text lists the current per-site exceptions), \
+             gateway (resolve an ad/link-protector page: hooks window.open, fetch, \
+             XHR and form.submit before the page runs, clicks the continue button \
+             until the real destination appears, and returns it). \
              Use it to get data out of a page without clicking through it.",
             json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "description": "tabs | cookies | storage | eval | html | links | forms | download | history | viewport | useragent | dialog | frame | use" },
+                    "action": {"type":"string","description":"tabs | cookies | storage | eval | html | links | forms | download | history | viewport | useragent | dialog | frame | gateway | shot | adblock | use"},
                     "tab": { "type": "string", "description": "Tab id or URL/title fragment for tabs/close." },
-                    "text": { "type": "string", "description": "JavaScript for eval, selector for html/links/forms, path for download, browser name for use." },
-                    "width": { "type": "integer", "description": "Width for viewport, or the value to set for storage/useragent." },
-                    "height": { "type": "integer", "description": "Height for viewport." }
+                    "text": {"type":"string","description":"JavaScript for eval, selector for html/links/forms/shot, path for download, browser name for use, URL for gateway, domain for adblock."},
+                    "target": {"type":"string","description":"For gateway: optional Referer to send (the page that published the link). Omit to derive it automatically."},
+                    "width": {"type":"integer","description":"Width for viewport or shot; for gateway, max continue-clicks (default 6); for adblock, 0 disables the blocker for the domain and 1 restores the default."},
+                    "height": {"type":"integer","description":"Height for viewport; for gateway, ms to wait between clicks (default 2500)."},
+                    "full": {"type":"boolean","description":"For shot: capture the whole document instead of the viewport."}
                 },
                 "required": ["action"]
             }),
@@ -500,6 +510,45 @@ async fn web(a: &Value) -> Result<String> {
                 out.push_str(&format!("{} {}\n  {}\n", t.id, t.title, t.url));
             }
             return Ok(out);
+        }
+        "gateway" => {
+            // Resolver un protector de enlaces no necesita un target ya
+            // adjunto: se abre uno propio para no ensuciar la pestana del
+            // usuario con los anuncios del gateway.
+            let url = opt_str(a, "text")
+                .ok_or_else(|| anyhow!("gateway needs text=<url del protector>"))?;
+            let clicks = opt_u64(a, "width").unwrap_or(6) as u32;
+            let wait = opt_u64(a, "height").unwrap_or(2500);
+            let b = Browser::ensure().await?;
+            // `tab` elige la pestana concreta: la que esta en el sitio que
+            // publico el enlace, de donde sale el Referer correcto.
+            let t = super::gateway::pick_tab(&b, opt_str(a, "tab").as_deref()).await?;
+            let cdp = Cdp::connect(&t.ws).await?;
+            // `target` lleva el Referer: los protectores suelen exigir el del
+            // sitio que publico el enlace y sin el devuelven una pagina vacia.
+            let referer = opt_str(a, "target");
+            let out =
+                super::gateway::resolve(&cdp, &url, referer.as_deref(), clicks, wait).await?;
+            return Ok(format!("{} {}\n{out}", b.kind.name(), &t.id[..t.id.len().min(8)]));
+        }
+        "adblock" => {
+            // El bloqueador integrado de Vivaldi no vive en la pestana: su API
+            // solo existe en la pagina de UI del navegador, asi que esto no
+            // necesita (ni debe) adjuntarse a la pestana del usuario.
+            return super::adblock::run(a).await;
+        }
+        "shot" => {
+            // Captura sin tocar la ventana: no la enfoca, no la redimensiona y
+            // no cambia el espacio de trabajo activo. `full` mide el documento
+            // y crece el viewport solo para el pintado, restaurandolo despues.
+            let (_b, cdp, label) = attach(opt_str(a, "tab")).await?;
+            let path = shot::shot_path("shot");
+            let width = opt_u64(a, "width").unwrap_or(shot::SHOT_WIDTH as u64) as u32;
+            let info = match opt_str(a, "text").filter(|s| !s.trim().is_empty()) {
+                Some(sel) => shot::capture_el(&cdp, &path, sel, width).await?,
+                None => shot::capture(&cdp, &path, opt_bool(a, "full"), width).await?,
+            };
+            return Ok(format!("{label}\n[screenshot: {info}]"));
         }
         "download" => {
             use std::io::Write;

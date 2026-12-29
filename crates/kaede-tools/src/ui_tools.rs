@@ -423,6 +423,25 @@ fn cursor_pos() -> Result<(i32, i32)> {
     ))
 }
 
+/// Espera activa a que la ventana activa cambie respecto a `before`.
+///
+/// Un `sleep` fijo es la causa de la mitad de los fallos de automatización:
+/// si la app tarda 400 ms y dormimos 120, el siguiente paso actúa sobre la
+/// ventana vieja. Aquí se sondea el IPC de Hyprland hasta que cambia o vence
+/// el plazo, y se devuelve cuánto tardó.
+fn wait_window_change(before: &str, timeout_ms: u64) -> Option<(String, u64)> {
+    let start = Instant::now();
+    let deadline = Duration::from_millis(timeout_ms);
+    while start.elapsed() < deadline {
+        let now = active_window();
+        if now != before {
+            return Some((now, start.elapsed().as_millis() as u64));
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    None
+}
+
 fn active_window() -> String {
     let Ok(raw) = hypr_query("j/activewindow") else {
         return "?".into();
@@ -641,9 +660,12 @@ fn tap(dev: &Uinput, code: u16, shift: bool) -> Result<()> {
 /// real (acentos, ñ, símbolos con tecla muerta) va por `wtype`, que habla el
 /// protocolo text-input de Wayland y respeta el mapa de teclado activo.
 fn type_text(dev: &Uinput, text: &str) -> Result<String> {
-    let plain = text
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '\n' || c == '\t');
+    // Se usa uinput siempre que TODOS los caracteres tengan tecla en el mapa
+    // US. Antes el filtro solo aceptaba alfanuméricos, así que una ruta con
+    // `:` o `\` caía a wtype — y wtype crea su propio teclado virtual, lo que
+    // rompe el grab de teclado del diálogo GTK de Wine y lo CIERRA. Con uinput
+    // los eventos llegan como un teclado normal y el diálogo no se entera.
+    let plain = text.chars().all(|c| char_key(c).is_some());
     if plain {
         for c in text.chars() {
             let (code, shift) = char_key(c).context("carácter sin tecla asignada")?;
@@ -711,6 +733,85 @@ fn wayland_display() -> String {
     "wayland-1".into()
 }
 
+// -------------------------------------------------------------------- OCR
+
+/// Rectángulo de búsqueda: (x, y, ancho, alto) en coordenadas del escritorio.
+type Region = (i32, i32, i32, i32);
+
+/// Geometría de la ventana activa, si Hyprland la reporta.
+fn active_window_region() -> Option<Region> {
+    let raw = hypr_query("j/activewindow").ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let at = v.get("at")?.as_array()?;
+    let size = v.get("size")?.as_array()?;
+    let x = at.first()?.as_i64()? as i32;
+    let y = at.get(1)?.as_i64()? as i32;
+    let w = size.first()?.as_i64()? as i32;
+    let h = size.get(1)?.as_i64()? as i32;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some((x, y, w, h))
+}
+
+/// Captura una región (o todo el escritorio) a un PNG temporal.
+fn grab_region(region: Option<Region>) -> Result<PathBuf> {
+    let dir = std::env::temp_dir().join("kaede-ui");
+    std::fs::create_dir_all(&dir).ok();
+    let path = dir.join(format!(
+        "ocr-{}.png",
+        chrono::Utc::now().format("%H%M%S%.3f")
+    ));
+    let mut cmd = std::process::Command::new("grim");
+    if let Some((x, y, w, h)) = region {
+        cmd.arg("-g").arg(format!("{x},{y} {w}x{h}"));
+    }
+    cmd.arg(&path)
+        .env("WAYLAND_DISPLAY", wayland_display())
+        .env(
+            "XDG_RUNTIME_DIR",
+            std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/run/user/1000".into()),
+        );
+    let out = cmd.output().context("no se pudo ejecutar grim")?;
+    if !out.status.success() {
+        bail!("grim falló: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(path)
+}
+
+/// Localiza `needle` en pantalla con el OCR nativo del agente.
+///
+/// El motor (`crate::ocr`) va compilado dentro del binario y sus modelos viven
+/// en `<data_dir>/ocr`, así que no depende de `tesseract` ni de nada instalado
+/// en el sistema.
+fn find_text(needle: &str, region: Option<Region>) -> Result<(i32, i32, String)> {
+    let (x, y, text, _) = find_text_ex(needle, region)?;
+    Ok((x, y, text))
+}
+
+/// Igual que [`find_text`] pero informa de si la coincidencia fue exacta.
+fn find_text_ex(needle: &str, region: Option<Region>) -> Result<(i32, i32, String, bool)> {
+    let region = match region {
+        Some(r) => Some(r),
+        None => active_window_region(),
+    };
+    let img = grab_region(region)?;
+    let origin = region.map(|(x, y, _, _)| (x, y)).unwrap_or((0, 0));
+    let words = crate::ocr::words_in_png(&img, origin);
+    let _ = std::fs::remove_file(&img);
+    let words = words?;
+    if words.is_empty() {
+        bail!("el OCR no encontró ningún texto en pantalla");
+    }
+    match crate::ocr::find_hit(&words, needle) {
+        Some(hit) => Ok((hit.x, hit.y, format!("{:?}", hit.text), hit.exact)),
+        None => bail!(
+            "no encontré {needle:?} en pantalla. Texto visible: {}",
+            crate::ocr::visible_text(&words, 12)
+        ),
+    }
+}
+
 // --------------------------------------------------------------- capturas
 
 fn screenshot(full: bool) -> Result<String> {
@@ -747,8 +848,11 @@ pub fn tool_definitions() -> Vec<(&'static str, &'static str, Value)> {
         (
             "ui_mouse",
             "Control nativo del ratón (uinput, funciona en Wayland/Hyprland). \
-             action: move | click | down | up | drag | scroll | position. \
+             action: move | click | click_text | find_text | down | up | drag | scroll | position. \
              x,y son coordenadas absolutas del escritorio. \
+             PREFIERE action=click_text con text=\"lo que se lee en el botón\": hace OCR de la \
+             ventana activa, localiza el texto y pulsa su centro exacto, sin adivinar píxeles. \
+             find_text solo localiza y devuelve coordenadas, sin pulsar. \
              `down` SIEMPRE se suelta solo: lleva hold_ms (por defecto 1500, máximo 5000) y un \
              vigilante lo libera al vencer, así que un `up` olvidado no puede dejar el botón \
              pegado. `click` y `drag` sueltan el botón en todos los caminos, incluido error.",
@@ -757,9 +861,25 @@ pub fn tool_definitions() -> Vec<(&'static str, &'static str, Value)> {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["move", "click", "down", "up", "drag", "scroll", "position", "release_all"],
+                        "enum": ["move", "click", "click_text", "find_text", "down", "up", "drag", "scroll", "position", "release_all"],
                         "description": "Qué hacer con el ratón."
                     },
+                    "text": {
+                        "type": "string",
+                        "description": "Para click_text/find_text: el texto visible del botón o elemento (p.ej. 'Empezar instalación')."
+                    },
+                    "wait_ms": {
+                        "type": "integer",
+                        "description": "Para click_text: cuanto esperar (ms) a que cambie la ventana activa antes de seguir. Por defecto 1200."
+                    },
+                    "strict": {
+                        "type": "boolean",
+                        "description": "Para click_text: exigir coincidencia exacta del texto; si solo aparece como parte de una linea mas larga, falla en vez de pulsar."
+                    },
+                    "region_x": { "type": "integer", "description": "Para click_text/find_text: X de la región a escanear (por defecto la ventana activa)." },
+                    "region_y": { "type": "integer", "description": "Para click_text/find_text: Y de la región a escanear." },
+                    "region_w": { "type": "integer", "description": "Para click_text/find_text: ancho de la región a escanear." },
+                    "region_h": { "type": "integer", "description": "Para click_text/find_text: alto de la región a escanear." },
                     "x": { "type": "integer", "description": "Coordenada X absoluta del escritorio." },
                     "y": { "type": "integer", "description": "Coordenada Y absoluta del escritorio." },
                     "to_x": { "type": "integer", "description": "Para action=drag: X de destino." },
@@ -791,9 +911,12 @@ pub fn tool_definitions() -> Vec<(&'static str, &'static str, Value)> {
         (
             "ui_key",
             "Control nativo del teclado (uinput). \
-             action: type (escribe texto) | press (una tecla: enter, tab, escape, backspace, \
-             delete, up/down/left/right, home, end, pageup, pagedown, f1-f12, space) | \
+             action: type (escribe texto) | type_into (enfoca un campo por su etiqueta visible y \
+             escribe dentro) | press (una tecla: enter, tab, escape, backspace, delete, \
+             up/down/left/right, home, end, pageup, pagedown, f1-f12, space) | \
              combo (atajo, p.ej. 'ctrl+shift+t'). \
+             PREFIERE type_into con field=\"Nombre de archivo\" cuando haya que rellenar un campo: \
+             hace clic en la etiqueta, limpia y escribe, así no acaba el texto en otra ventana. \
              El texto con acentos o ñ se escribe por wtype para respetar la distribución activa.",
             json!({
                 "type": "object",
@@ -803,7 +926,15 @@ pub fn tool_definitions() -> Vec<(&'static str, &'static str, Value)> {
                         "enum": ["type", "press", "combo"],
                         "description": "Qué hacer con el teclado."
                     },
-                    "text": { "type": "string", "description": "Texto para action=type." },
+                    "text": { "type": "string", "description": "Texto para action=type o type_into." },
+                    "field": {
+                        "type": "string",
+                        "description": "Para action=type_into: etiqueta visible del campo donde escribir (p.ej. 'Nombre de archivo')."
+                    },
+                    "clear": {
+                        "type": "boolean",
+                        "description": "Para action=type_into: borrar el contenido previo del campo (por defecto true)."
+                    },
                     "key": { "type": "string", "description": "Tecla para action=press." },
                     "keys": {
                         "type": "string",
@@ -930,6 +1061,100 @@ fn ui_mouse(args: &Value) -> Result<String> {
                 dev.held_codes().iter().map(|c| button_name(*c)).collect::<Vec<_>>()
             ))
         }
+        "click_text" | "clicktext" | "click_on" => {
+            let needle = args
+                .get("text")
+                .and_then(Value::as_str)
+                .context("click_text necesita text (lo que se lee en el botón)")?;
+            let button = button_code(
+                args.get("button").and_then(Value::as_str).unwrap_or("left"),
+            )?;
+            let count = args
+                .get("count")
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                .clamp(1, 5) as usize;
+            let region = match (
+                args.get("region_x").and_then(Value::as_i64),
+                args.get("region_y").and_then(Value::as_i64),
+                args.get("region_w").and_then(Value::as_i64),
+                args.get("region_h").and_then(Value::as_i64),
+            ) {
+                (Some(x), Some(y), Some(w), Some(h)) => {
+                    Some((x as i32, y as i32, w as i32, h as i32))
+                }
+                _ => None,
+            };
+
+            let strict = args.get("strict").and_then(Value::as_bool).unwrap_or(false);
+            let before = active_window();
+            let (x, y, found, exact) = find_text_ex(needle, region)?;
+            if strict && !exact {
+                bail!(
+                    "modo estricto: {needle:?} solo aparece como parte de {found}; no pulso para no caer entre dos elementos"
+                );
+            }
+            move_to(&dev, x, y)?;
+            std::thread::sleep(Duration::from_millis(60));
+            for i in 0..count {
+                let guard = PressGuard::new(&dev, button, 2000)?;
+                std::thread::sleep(Duration::from_millis(45));
+                guard.release()?;
+                if i + 1 < count {
+                    std::thread::sleep(Duration::from_millis(70));
+                }
+            }
+            // Espera activa: en cuanto la ventana cambia seguimos, sin dormir
+            // de más ni de menos.
+            let wait_ms = args
+                .get("wait_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(1200)
+                .clamp(0, 10_000);
+            let changed_now = wait_window_change(&before, wait_ms);
+            let (cx, cy) = cursor_pos().unwrap_or((x, y));
+            // Verificación de acierto: el puntero tiene que haber llegado al
+            // objetivo. Si el compositor lo dejó en otro sitio, el clic cayó
+            // donde no era y hay que decirlo en vez de fingir éxito.
+            let drift = ((cx - x).abs()).max((cy - y).abs());
+            let landed = if drift <= 3 {
+                format!("cursor en {cx},{cy} (objetivo {x},{y}, desvío {drift}px)")
+            } else {
+                format!(
+                    "AVISO: el cursor quedó en {cx},{cy} y el objetivo era {x},{y} \
+                     (desvío {drift}px); el clic pudo caer fuera"
+                )
+            };
+            let changed = match changed_now {
+                Some((after, ms)) => {
+                    format!("\nventana activa CAMBIÓ en {ms} ms: {before} -> {after}")
+                }
+                None => format!(
+                    "\nventana activa sin cambios tras {wait_ms} ms: {}",
+                    active_window()
+                ),
+            };
+            Ok(format!("clic en {found}\n{landed}{changed}"))
+        }
+        "find_text" | "findtext" | "locate" => {
+            let needle = args
+                .get("text")
+                .and_then(Value::as_str)
+                .context("find_text necesita text")?;
+            let region = match (
+                args.get("region_x").and_then(Value::as_i64),
+                args.get("region_y").and_then(Value::as_i64),
+                args.get("region_w").and_then(Value::as_i64),
+                args.get("region_h").and_then(Value::as_i64),
+            ) {
+                (Some(x), Some(y), Some(w), Some(h)) => {
+                    Some((x as i32, y as i32, w as i32, h as i32))
+                }
+                _ => None,
+            };
+            let (x, y, found) = find_text(needle, region)?;
+            Ok(format!("encontrado {found} en {x},{y}"))
+        }
         "down" => {
             let button = button_code(
                 args.get("button").and_then(Value::as_str).unwrap_or("left"),
@@ -1047,6 +1272,69 @@ fn ui_key(args: &Value) -> Result<String> {
                 .and_then(Value::as_str)
                 .context("type necesita text")?;
             type_text(&dev, text)
+        }
+        // Escribe en un campo concreto: primero lo enfoca por su etiqueta
+        // visible (OCR), luego limpia y escribe. Evita el fallo clásico de
+        // escribir en la ventana equivocada porque el foco no estaba donde
+        // creíamos.
+        "type_into" | "typeinto" => {
+            let text = args
+                .get("text")
+                .and_then(Value::as_str)
+                .context("type_into necesita text")?;
+            let field = args
+                .get("field")
+                .and_then(Value::as_str)
+                .context("type_into necesita field (la etiqueta del campo)")?;
+            let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(true);
+
+            let (fx, fy, found) = find_text(field, None)?;
+            move_to(&dev, fx, fy)?;
+            std::thread::sleep(Duration::from_millis(60));
+            let guard = PressGuard::new(&dev, BTN_LEFT, 2000)?;
+            std::thread::sleep(Duration::from_millis(45));
+            guard.release()?;
+            // El campo tarda en tomar el foco: sin esta espera se pierden los
+            // primeros caracteres (se escribía "/maple/..." en vez de
+            // "/run/media/maple/...").
+            std::thread::sleep(Duration::from_millis(350));
+
+            // Hasta 3 intentos: se escribe, se lee el campo por OCR y se
+            // comprueba que el texto está completo. Si se perdió el principio,
+            // se limpia y se repite.
+            let mut last = String::new();
+            for attempt in 1..=3u32 {
+                if clear || attempt > 1 {
+                    dev.press(KEY_LEFTCTRL, 2000)?;
+                    std::thread::sleep(Duration::from_millis(20));
+                    let g = PressGuard::new(
+                        &dev,
+                        char_key('a').map(|(k, _)| k).unwrap_or(30),
+                        2000,
+                    )?;
+                    std::thread::sleep(Duration::from_millis(30));
+                    g.release()?;
+                    dev.release(KEY_LEFTCTRL)?;
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                last = type_text(&dev, text)?;
+                std::thread::sleep(Duration::from_millis(250));
+
+                // Verificación: el campo debe contener el texto pedido.
+                let want = crate::ocr::fold(text);
+                let got = find_text(field, None)
+                    .ok()
+                    .map(|(_, _, t)| crate::ocr::fold(&t))
+                    .unwrap_or_default();
+                if got.contains(&want) || want.contains(&got) && !got.is_empty() {
+                    return Ok(format!(
+                        "campo {found} enfocado en {fx},{fy}; {last} (verificado al intento {attempt})"
+                    ));
+                }
+            }
+            Ok(format!(
+                "campo {found} enfocado en {fx},{fy}; {last} (AVISO: no pude verificar el contenido completo tras 3 intentos)"
+            ))
         }
         "press" => {
             let key = args

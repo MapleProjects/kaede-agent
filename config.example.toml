@@ -97,6 +97,24 @@ allowed_jids = []
 home_jid = ""
 default_session = "fresh"
 
+# Exact-match response cache (GPTCache-style, exact key only).
+# Always on: it is a core feature of the agent, not an opt-in extra. There is
+# no `enabled` switch; these fields only tune the retention policy.
+# The key is a SHA-256 over the fully rendered request payload (model, messages,
+# tools, temperature, max_tokens, reasoning effort), so a hit can only return
+# the answer produced for a byte-identical request.
+[cache]
+# Seconds a cached answer stays valid. 0 = never expires.
+ttl_secs = 86400
+# Maximum number of cached answers kept in memory (LRU eviction).
+max_entries = 512
+# Skip caching answers larger than this many bytes (0 = no cap).
+max_entry_bytes = 262144
+# Persist to <data_dir>/response-cache.json so the cache survives restarts.
+persist = true
+# Only cache requests whose temperature is at or below this value.
+max_temperature = 0.5
+
 [tools]
 shell_timeout_secs = 300
 obscura_bin = "obscura"

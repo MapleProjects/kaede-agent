@@ -12,7 +12,10 @@ pub fn tool_definition() -> (&'static str, &'static str, Value) {
         "workflow",
         "Find, save, evolve/optimize, or list reusable task workflows stored inside Kaede Memory. \
          Always check `find` before starting non-trivial recurring tasks, follow matched steps, \
-         and call `optimize` when you discover a shorter path, changed requirement, or error to avoid.",
+         and call `optimize` when you discover a shorter path, changed requirement, or error to avoid. \
+         Several workflows can be in play at the same time: call `apply` once per matching workflow \
+         (each one nests its own steps), and use `parent_id`/`prepend` to hang a procedure on a \
+         specific step of the plan or schedule it before the rest of that step.",
         json!({
             "type": "object",
             "properties": {
@@ -22,6 +25,8 @@ pub fn tool_definition() -> (&'static str, &'static str, Value) {
                     "description": "Operation: find matching workflows (headers only), get one workflow's full body by id, apply a workflow (materialize its steps into the checklist), none (declare no workflow applies), save a new workflow, optimize/revise an existing one, confirm a 100% exact run (no edits), deprecate an obsolete one, or list active workflows."
                 },
                 "id": { "type": "string", "description": "Workflow memory id (required for optimize and record_run)." },
+                "parent_id": { "type": "string", "description": "apply only: id of the task whose subtasks should receive the workflow steps (default: the active task). Use it to hang a procedure on a specific step of the plan." },
+                "prepend": { "type": "boolean", "description": "apply only: put the workflow steps at the START of the target task's subtasks instead of the end. Use it when the procedure must run before the rest of that task." },
                 "query": { "type": "string", "description": "Search query for action='find'." },
                 "title": { "type": "string", "description": "Clear workflow title (required for save, optional for optimize)." },
                 "trigger": { "type": "string", "description": "When/why this workflow applies (user intent phrases)." },

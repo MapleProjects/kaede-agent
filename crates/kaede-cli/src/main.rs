@@ -780,6 +780,14 @@ async fn cmd_init(
 
     // Verify and auto-install single Qdrant + FastEmbed Jina stack unless explicitly skipped.
     if std::env::var_os("KAEDE_OFFLINE").is_none() {
+        // Modelos del OCR nativo (detección + reconocimiento de texto). Van al
+        // directorio de datos del agente, no al sistema: así `ui_mouse
+        // action=click_text` funciona sin instalar tesseract ni nada externo.
+        match kaede_tools::ocr::warm_up() {
+            Ok(dir) => println!("OCR nativo listo (modelos en {})", dir.display()),
+            Err(err) => println!("Note: could not prepare native OCR models: {err:#}"),
+        }
+
         if let Err(err) = setup::ensure_memory_stack(&effective_cfg.memory, paths).await {
             println!("Note: Kaede Memory stack check failed: {err:#}");
         } else {

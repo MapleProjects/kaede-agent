@@ -189,8 +189,17 @@ pub trait AgentCallbacks: Send + Sync {
     async fn notify_background_tasks(&self, session_id: &str);
 
     /// Materialize a workflow's steps into the session checklist and bind the session to it.
+    /// `parent_id` nests the procedure under a specific task (default: the active one) and
+    /// `prepend` puts it at the front of that task's subtasks. Several workflows can be in
+    /// play at once; each apply adds its own binding.
     /// Returns the rendered checklist summary.
-    async fn apply_workflow(&self, session_id: &str, workflow_id: &str) -> anyhow::Result<String>;
+    async fn apply_workflow(
+        &self,
+        session_id: &str,
+        workflow_id: &str,
+        parent_id: Option<&str>,
+        prepend: bool,
+    ) -> anyhow::Result<String>;
 
     /// Whether the current turn already consulted workflows (find/get/apply/none or preflight).
     async fn workflow_consulted(&self, session_id: &str) -> bool;
@@ -1055,11 +1064,12 @@ impl ToolRegistry {
                 let answer = cb
                     .ask_question(&ctx.session_id, Some(context), questions)
                     .await?;
-                let approved = answer.trim().to_lowercase();
-                let approved = approved.starts_with("yes")
-                    || approved.starts_with("sí")
-                    || approved.starts_with("si,")
-                    || approved == "si";
+                // La respuesta NO llega como "yes": `format_question_answers`
+                // la envuelve en "- <pregunta>: <opcion>", y si el usuario
+                // escribe texto libre llega como "User custom reply: ...".
+                // Comparar con starts_with sobre el string entero fallaba
+                // siempre, asi que aprobar el comando no servia de nada.
+                let approved = answer_is_approval(&answer);
                 if !approved {
                     bail!(
                         "Command not approved by the user (rule id={}): \"{}\"\n\
@@ -1430,7 +1440,16 @@ impl ToolRegistry {
                             .as_ref()
                             .context("workflow action='apply' requires daemon callbacks")?;
                         let id = req_str(&args, "id")?;
-                        Ok(ToolOutput::ok(cb.apply_workflow(&ctx.session_id, id).await?))
+                        let parent_id = args
+                            .get("parent_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let prepend = args.get("prepend").and_then(|v| v.as_bool()).unwrap_or(false);
+                        Ok(ToolOutput::ok(
+                            cb.apply_workflow(&ctx.session_id, id, parent_id, prepend)
+                                .await?,
+                        ))
                     }
                     "none" => {
                         let cb = self
@@ -2248,6 +2267,8 @@ fn allowed_args_for_tool(name: &str) -> Option<&'static [&'static str]> {
         "workflow" => &[
             "action",
             "id",
+            "parent_id",
+            "prepend",
             "query",
             "title",
             "trigger",
@@ -2309,7 +2330,14 @@ fn allowed_args_for_tool(name: &str) -> Option<&'static [&'static str]> {
         ],
         "system_power" => &["action", "reason", "after_id"],
         "ui_mouse" => &[
+            "strict",
+            "wait_ms",
             "action",
+            "text",
+            "region_x",
+            "region_y",
+            "region_w",
+            "region_h",
             "x",
             "y",
             "to_x",
@@ -2321,7 +2349,7 @@ fn allowed_args_for_tool(name: &str) -> Option<&'static [&'static str]> {
             "direction",
             "amount",
         ],
-        "ui_key" => &["action", "text", "key", "keys"],
+        "ui_key" => &["action", "text", "field", "clear", "key", "keys"],
         "ui_screen" => &["image", "full", "windows"],
         "ui_window" => &["action", "target", "x", "y", "width", "height"],
         "see" => &["image", "text", "full_page", "tab"],
@@ -2336,7 +2364,7 @@ fn allowed_args_for_tool(name: &str) -> Option<&'static [&'static str]> {
             "tab",
             "image",
         ],
-        "web" => &["action", "tab", "text", "width", "height"],
+        "web" => &["action", "tab", "text", "target", "width", "height"],
         "tool_search" => &["query", "limit"],
         "tool_call_mcp" => &["server", "tool", "arguments"],
         "mcp_manage" => &[
@@ -2500,6 +2528,89 @@ fn load_image_tool_output(path: &std::path::Path) -> anyhow::Result<ToolOutput> 
             size: Some(bytes as u64),
         }],
     ))
+}
+
+/// Did the user approve the command?
+///
+/// The answer is not a bare "yes": the daemon formats it as
+/// `- <question>: <chosen option>` and free text arrives as
+/// `User custom reply: <text>`. So the check looks at the *last* segment after
+/// the final `:` (the chosen option) and at the whole string, and accepts the
+/// usual ways of saying yes in Spanish and English. A negative anywhere wins,
+/// because "no, do not run it" must never be read as approval.
+fn answer_is_approval(answer: &str) -> bool {
+    let low = answer.trim().to_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    // Un "no" explicito manda, aunque el texto mencione "yes" en la pregunta.
+    const NEGATIVE: &[&str] = &[
+        "no, do not",
+        "do not run",
+        "don't run",
+        "no lo ejecutes",
+        "no ejecutar",
+        "no, no",
+        "cancel",
+        "cancelar",
+    ];
+    if NEGATIVE.iter().any(|n| low.contains(n)) {
+        return false;
+    }
+    // La opcion elegida es lo que va despues del ultimo ": ".
+    let option = low.rsplit(": ").next().unwrap_or(&low).trim();
+    let candidates = [option, low.as_str()];
+    const POSITIVE: &[&str] = &[
+        "yes, run it",
+        "yes",
+        "sí, ejecútalo",
+        "si, ejecutalo",
+        "sí",
+        "si",
+        "dale",
+        "adelante",
+        "ok",
+        "run it",
+        "ejecuta",
+    ];
+    candidates.iter().any(|cand| {
+        let cand = cand.trim().trim_matches(|c: char| !c.is_alphanumeric() && c != ',' && c != ' ');
+        POSITIVE.iter().any(|p| cand == *p || cand.starts_with(p))
+    })
+}
+
+#[cfg(test)]
+mod approval_tests {
+    use super::answer_is_approval;
+
+    #[test]
+    fn accepts_the_real_daemon_format() {
+        // Asi llega de verdad: "- <pregunta>: <opcion elegida>".
+        assert!(answer_is_approval(
+            "- Run this command? `mpv --fs a.mkv`: Yes, run it"
+        ));
+        assert!(answer_is_approval(
+            "- ¿Ejecutar este comando? `mpv --fs a.mkv`: Yes, run it"
+        ));
+        // Texto libre del usuario.
+        assert!(answer_is_approval("User custom reply: si"));
+        assert!(answer_is_approval("User custom reply: dale"));
+        assert!(answer_is_approval("si"));
+        assert!(answer_is_approval("sí"));
+    }
+
+    #[test]
+    fn rejects_a_decline() {
+        assert!(!answer_is_approval(
+            "- Run this command? `mpv --fs a.mkv`: No, do not run it"
+        ));
+        assert!(!answer_is_approval("User custom reply: no"));
+        assert!(!answer_is_approval(""));
+        // Un "no" gana aunque el texto mencione "yes" en la pregunta.
+        assert!(!answer_is_approval(
+            "- Run this command? `mpv`: No, do not run it"
+        ));
+    }
 }
 
 #[cfg(test)]

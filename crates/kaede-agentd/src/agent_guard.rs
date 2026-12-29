@@ -25,6 +25,17 @@ const LOOP_STALE_OUTPUTS: usize = 4;
 /// Hard ceiling for identical calls rejected by `seen_tool_calls` dedup without executing.
 const LOOP_SKIPPED_DUPLICATES: usize = 8;
 
+/// Failure count at which a meta-tool rejection emits a pivot hint.
+const META_FAIL_HINT_AT: usize = 3;
+
+/// Hard ceiling for identical failing calls on meta-tools (`update_steps`,
+/// `workflow`, `memory_*`, `credential`, etc.) returning the exact same error.
+const LOOP_META_IDENTICAL_FAILURE: usize = 6;
+
+/// Hard ceiling for repeated failing calls in the same meta-tool bucket
+/// returning the exact same error even with varying arguments.
+const LOOP_META_BUCKET_FAILURE: usize = 8;
+
 /// Failure streak counts at which a compact monitor hint is emitted (max 2 per streak).
 const FAILURE_HINT_MILESTONES: &[usize] = &[3, 7];
 
@@ -83,6 +94,15 @@ pub struct TurnProgressMonitor {
     last_bucket_output: HashMap<String, String>,
     /// Per-signature count of calls refused by duplicate-call dedup.
     skipped_dup_counts: HashMap<String, usize>,
+    /// Failure-loop tracking for rejected meta-tools (`update_steps`, `workflow`,
+    /// `memory_*`, `credential`, etc.) so validation-rejection loops cannot spin forever.
+    meta_fail_sig_counts: HashMap<String, usize>,
+    meta_fail_sig_stale: HashMap<String, usize>,
+    meta_fail_last_sig_out: HashMap<String, String>,
+    meta_fail_bucket_counts: HashMap<String, usize>,
+    meta_fail_bucket_stale: HashMap<String, usize>,
+    meta_fail_last_bucket_out: HashMap<String, String>,
+    meta_fail_hints_sent: HashSet<String>,
     /// Highest failure-hint milestone emitted per bucket in the current failure streak.
     failure_hints_sent: HashMap<String, usize>,
     /// Buckets that already received a churn hint since the last checklist update.
@@ -246,6 +266,105 @@ impl TurnProgressMonitor {
         self.pending_loop.take()
     }
 
+    /// Track repeated rejections on meta-tools (`update_steps`, `workflow`, etc.)
+    /// that bypass `is_read_only_call`. Resets cleanly once the tool succeeds.
+    fn note_meta_failure(
+        &mut self,
+        tool_name: &str,
+        raw_args: &str,
+        bucket: &str,
+        out_text: &str,
+    ) -> (Option<LoopBreak>, Option<String>) {
+        let sig = format!("{tool_name}:{}", raw_args.trim());
+        let out_hash = short_hash(out_text);
+
+        let sig_same = self
+            .meta_fail_last_sig_out
+            .get(&sig)
+            .is_some_and(|p| p == &out_hash);
+        self.meta_fail_last_sig_out.insert(sig.clone(), out_hash.clone());
+        let stale = {
+            let e = self.meta_fail_sig_stale.entry(sig.clone()).or_insert(0);
+            if sig_same { *e += 1; } else { *e = 0; }
+            *e
+        };
+        let sig_n = {
+            let e = self.meta_fail_sig_counts.entry(sig.clone()).or_insert(0);
+            if sig_same { *e += 1; } else { *e = 1; }
+            *e
+        };
+
+        let bucket_same = self
+            .meta_fail_last_bucket_out
+            .get(bucket)
+            .is_some_and(|p| p == &out_hash);
+        self.meta_fail_last_bucket_out.insert(bucket.to_string(), out_hash);
+        let bucket_stale = {
+            let e = self.meta_fail_bucket_stale.entry(bucket.to_string()).or_insert(0);
+            if bucket_same { *e += 1; } else { *e = 0; }
+            *e
+        };
+        let bucket_n = {
+            let e = self.meta_fail_bucket_counts.entry(bucket.to_string()).or_insert(0);
+            if bucket_same { *e += 1; } else { *e = 1; }
+            *e
+        };
+
+        if sig_n >= LOOP_META_IDENTICAL_FAILURE && stale >= LOOP_STALE_OUTPUTS {
+            self.clear_meta_failure_bucket(bucket, Some(&sig));
+            self.loop_breaks += 1;
+            return (
+                Some(LoopBreak {
+                    signature: sig,
+                    repeats: sig_n,
+                    kind: "identical failing call",
+                }),
+                None,
+            );
+        }
+        if bucket_n >= LOOP_META_BUCKET_FAILURE && bucket_stale >= LOOP_STALE_OUTPUTS {
+            self.clear_meta_failure_bucket(bucket, Some(&sig));
+            self.loop_breaks += 1;
+            return (
+                Some(LoopBreak {
+                    signature: bucket.to_string(),
+                    repeats: bucket_n,
+                    kind: "same failing action",
+                }),
+                None,
+            );
+        }
+        if (sig_n >= META_FAIL_HINT_AT || bucket_n >= META_FAIL_HINT_AT)
+            && self.meta_fail_hints_sent.insert(bucket.to_string())
+        {
+            let repeats = sig_n.max(bucket_n);
+            return (
+                None,
+                Some(format!(
+                    "[System Progress Monitor] '{tool_name}' rejected {repeats} consecutive times with the same error. Stop repeating the same call; read the rejection message, change arguments (or action), or respond directly to the user."
+                )),
+            );
+        }
+        (None, None)
+    }
+
+    fn clear_meta_failure_bucket(&mut self, bucket: &str, sig: Option<&str>) {
+        if let Some(s) = sig {
+            self.meta_fail_sig_counts.remove(s);
+            self.meta_fail_sig_stale.remove(s);
+            self.meta_fail_last_sig_out.remove(s);
+        } else {
+            let prefix = format!("{bucket}:");
+            self.meta_fail_sig_counts.retain(|k, _| !k.starts_with(&prefix));
+            self.meta_fail_sig_stale.retain(|k, _| !k.starts_with(&prefix));
+            self.meta_fail_last_sig_out.retain(|k, _| !k.starts_with(&prefix));
+        }
+        self.meta_fail_bucket_counts.remove(bucket);
+        self.meta_fail_bucket_stale.remove(bucket);
+        self.meta_fail_last_bucket_out.remove(bucket);
+        self.meta_fail_hints_sent.remove(bucket);
+    }
+
     /// Forget the repeat counters explicitly.
     pub fn reset_loop_counters(&mut self) {
         self.sig_counts.clear();
@@ -255,6 +374,13 @@ impl TurnProgressMonitor {
         self.bucket_stale.clear();
         self.last_bucket_output.clear();
         self.skipped_dup_counts.clear();
+        self.meta_fail_sig_counts.clear();
+        self.meta_fail_sig_stale.clear();
+        self.meta_fail_last_sig_out.clear();
+        self.meta_fail_bucket_counts.clear();
+        self.meta_fail_bucket_stale.clear();
+        self.meta_fail_last_bucket_out.clear();
+        self.meta_fail_hints_sent.clear();
         self.pending_loop = None;
     }
 
@@ -367,6 +493,18 @@ impl TurnProgressMonitor {
                 | "credential"
                 | "web_search"
         ) {
+            if out_ok {
+                self.clear_meta_failure_bucket(tool_name, None);
+            } else {
+                let (lb, hint) = self.note_meta_failure(tool_name, raw_args, tool_name, out_text);
+                if let Some(lb) = lb {
+                    self.pending_loop = Some(lb);
+                    return None;
+                }
+                if hint.is_some() {
+                    return hint;
+                }
+            }
             return None;
         }
 
@@ -762,9 +900,12 @@ pub fn build_turn_memory_gate(
                 out.push_str(&format!(
                     "\n<kaede_workflow_directive>\n\
                      Candidate workflow match(es) retrieved:\n{}\n\
-                     Decide explicitly BEFORE planning: if one of these workflows matches the request, call `workflow(action=\"apply\", id=\"...\")` so its steps become the checklist (do not retype them by hand). \
+                     Decide explicitly BEFORE planning: apply EVERY candidate that matches part of the request, not just one. \
+                     A request can need several procedures at once (e.g. unlock the machine AND fetch a file): call `workflow(action=\"apply\", id=\"...\")` once per matching workflow so each one materializes its own steps (do not retype them by hand). \
+                     Apply them all up front, before the first plan, so the checklist is complete from the start; use `parent_id` to hang a procedure on a specific step and `prepend=true` when it must run before the rest of that step. \
+                     You can also apply another workflow later, at any point of the run, if a step turns out to need one. \
                      If none matches, call `workflow(action=\"none\", reason=\"...\")`. \
-                     A plan with 3+ actionable nodes is rejected until one of those two calls happens. \
+                     A plan with 3+ actionable nodes is rejected until at least one of those calls happens. \
                      If unrelated, ignore it silently without mentioning or repeating that it is a false positive. \
                      Only if genuinely relevant, follow its steps in `update_steps` while avoiding listed pitfalls, and optimize/minimize steps with `workflow(action=\"optimize\", id=\"...\")` if you find shorter/better paths before finishing.\n\
                      </kaede_workflow_directive>",
@@ -1248,5 +1389,58 @@ mod tests {
         assert!(gate_empty.contains("cloud (1)"));
 
         assert!(build_turn_memory_gate("hola", None, None, true, true).is_none());
+    }
+
+    #[test]
+    fn loop_detector_cuts_repeated_update_steps_rejections() {
+        let mut mon = TurnProgressMonitor::new(None);
+        let args = r#"{"action":"set","steps":[{"id":"t1","status":"done"},{"id":"t2","status":"done"}]}"#;
+        let err = "[sequential guard] Cannot mark 2 leaf steps `done` in a single call";
+        assert!(mon.observe_tool("update_steps", args, false, err).is_none());
+        assert!(mon.observe_tool("update_steps", args, false, err).is_none());
+        let hint = mon
+            .observe_tool("update_steps", args, false, err)
+            .expect("3rd identical rejection must emit a pivot hint");
+        assert!(hint.contains("update_steps"), "{hint}");
+        assert!(mon.take_loop_break().is_none());
+        assert!(mon.observe_tool("update_steps", args, false, err).is_none());
+        assert!(mon.observe_tool("update_steps", args, false, err).is_none());
+        assert!(mon.observe_tool("update_steps", args, false, err).is_none());
+        let lb = mon
+            .take_loop_break()
+            .expect("6th identical update_steps rejection must hard-stop the turn");
+        assert_eq!(lb.kind, "identical failing call");
+        assert_eq!(lb.repeats, LOOP_META_IDENTICAL_FAILURE);
+    }
+
+    #[test]
+    fn loop_detector_cuts_varying_arg_update_steps_rejections() {
+        let mut mon = TurnProgressMonitor::new(None);
+        let err = "[sequential guard] Cannot mark 3 leaf steps `done` in a single call";
+        let mut fired = None;
+        for i in 0..LOOP_META_BUCKET_FAILURE + 2 {
+            let args = format!(r#"{{"action":"set","note":"retry {i}"}}"#);
+            let _ = mon.observe_tool("update_steps", &args, false, err);
+            if let Some(lb) = mon.take_loop_break() {
+                fired = Some(lb);
+                break;
+            }
+        }
+        let lb = fired.expect("varying-arg update_steps rejection loop must hard-stop");
+        assert_eq!(lb.kind, "same failing action");
+        assert_eq!(lb.repeats, LOOP_META_BUCKET_FAILURE);
+    }
+
+    #[test]
+    fn meta_failure_counter_resets_on_success() {
+        let mut mon = TurnProgressMonitor::new(None);
+        let args = r#"{"action":"update","updates":[]}"#;
+        let err = "no active checklist exists yet";
+        assert!(mon.observe_tool("update_steps", args, false, err).is_none());
+        assert!(mon.observe_tool("update_steps", args, false, err).is_none());
+        assert!(mon.observe_tool("update_steps", args, true, "Updated").is_none());
+        assert!(mon.observe_tool("update_steps", args, false, err).is_none());
+        assert!(mon.observe_tool("update_steps", args, false, err).is_none());
+        assert!(mon.take_loop_break().is_none());
     }
 }
