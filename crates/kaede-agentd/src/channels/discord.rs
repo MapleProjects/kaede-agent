@@ -3178,12 +3178,16 @@ async fn handle_discord_slash_command(
                          • **Estado:** {state}\n\
                          • **Sesión:** `{title}` (`{}`)\n\
                          • **Modelo:** `{}`\n\
+                         • **Reasoning:** `{}` (efectivo: `{}`)\n\
                          • **Modo:** `{}` · **Ruta:** `{:?}`\n\
                          • **Contexto:** `{active_ctx} / {ctx_win} tokens` (`{pct:.1}%` · caché `{cache_rate}`)\n\
                          • **Subagentes / procesos:** `{}` subagentes · `{}` procesos\n\
                          • **Directorio:** `{}`",
                         s.id,
                         s.model,
+                        app.active_reasoning_setting(),
+                        app.current_effective_reasoning_sync(&s.model)
+                            .unwrap_or_else(|| "ninguno".to_string()),
                         s.mode.as_str(),
                         s.route,
                         subs.len(),
@@ -3399,6 +3403,7 @@ fn format_help_md() -> String {
      • `/tasks` — Checklist vivo, subagentes y procesos\n\
      • `/mode <build|plan>` — Alternar Build y Plan (solo lectura)\n\
      • `/model <id>` — Cambiar modelo activo\n\
+     • `/reasoning [auto|max|xhigh|high|medium|low|minimal|none|detect]` — Reasoning global en caliente\n\
      • `/cwd <ruta>` — Cambiar directorio de trabajo\n\
      • `/route <all|origin|tui|telegram|discord|whatsapp>` — Entrega en vivo\n\
      • `/btw <pregunta>` — Pregunta rápida aparte\n\
@@ -3420,6 +3425,7 @@ fn format_command_reply_md(cmd: &ControlCommand, raw_reply: &str) -> String {
             format!("**Turno revertido**\n{raw_reply}")
         }
         ControlCommand::SetModel { model } => format!("Modelo cambiado a `{model}`"),
+        ControlCommand::SetReasoning { .. } => format!("**Reasoning global**\n```\n{raw_reply}\n```"),
         ControlCommand::SetMode { mode } => format!("Modo cambiado a `{}`", mode.as_str()),
         ControlCommand::SetCwd { cwd } => format!("Directorio cambiado a `{cwd}`"),
         ControlCommand::RenameSession { title } => format!("Título actualizado: **{title}**"),

@@ -16,7 +16,9 @@
 use crate::codebase_engine::{
     CodebaseEngine, default_graph_path, no_project_hint, project_name_for, require_project,
 };
-use crate::codebase_index::{architecture_summary, format_hits, format_report, index_repository};
+use crate::codebase_index::{
+    architecture_summary, format_file_symbols, format_hits, format_report, index_repository_with,
+};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -31,6 +33,9 @@ pub const NATIVE_CODEBASE_TOOLS: &[&str] = &[
     "get_code_snippet",
     "trace_path",
     "index_status",
+    "file_symbols",
+    "find_symbol",
+    "search_text",
 ];
 
 /// True si el nombre corresponde a una tool nativa del grafo.
@@ -52,7 +57,8 @@ pub fn tool_definitions() -> Vec<(&'static str, &'static str, Value)> {
                 "properties": {
                     "path": { "type": "string", "description": "Ruta del repo (soporta `~/` y rutas relativas). Por defecto el cwd." },
                     "project": { "type": "string", "description": "Nombre del proyecto. Por defecto el nombre del directorio." },
-                    "max_files": { "type": "integer", "description": "Tope de ficheros a indexar (default 5000)." }
+                    "max_files": { "type": "integer", "description": "Tope de ficheros a indexar (default 5000)." },
+                    "include_vendored": { "type": "boolean", "description": "Incluir código de terceros (third_party/, _deps/, build-*, vendor/). Por defecto NO: en repos reales es la mayor parte del grafo y contamina las búsquedas." }
                 }
             }),
         ),
@@ -96,7 +102,8 @@ pub fn tool_definitions() -> Vec<(&'static str, &'static str, Value)> {
                 "type": "object",
                 "properties": {
                     "qualified_name": { "type": "string", "description": "qualified_name o nombre corto." },
-                    "project": { "type": "string" }
+                    "project": { "type": "string" },
+                    "max_lines": { "type": "integer", "description": "Tope de líneas del cuerpo (default 200). Si el símbolo es más largo se recorta con aviso." }
                 },
                 "required": ["qualified_name"]
             }),
@@ -126,7 +133,102 @@ pub fn tool_definitions() -> Vec<(&'static str, &'static str, Value)> {
                 }
             }),
         ),
+        (
+            "file_symbols",
+            "Lista los símbolos de un fichero con sus rangos de líneas, sin leer el fichero. \
+             Sustituye a `file_outline` cuando el repo ya está indexado: una línea por símbolo \
+             en vez de re-extraer el fichero entero.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Ruta del fichero (relativa al repo, al cwd o absoluta)." },
+                    "project": { "type": "string" },
+                    "filter": { "type": "string", "description": "Subcadena para filtrar por nombre o firma." },
+                    "limit": { "type": "integer", "description": "Máximo de símbolos (default 200)." }
+                },
+                "required": ["path"]
+            }),
+        ),
+        (
+            "find_symbol",
+            "Busca un símbolo por nombre exacto en TODOS los proyectos indexados y devuelve \
+             proyecto, fichero y líneas. Úsala cuando no sepas en qué repo vive un símbolo.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Nombre exacto del símbolo (sin qualified_name)." },
+                    "limit": { "type": "integer", "description": "Máximo de resultados (default 20)." }
+                },
+                "required": ["name"]
+            }),
+        ),
+        (
+            "search_text",
+            "Busca texto literal o regex en los ficheros indexados de un proyecto y devuelve \
+             fichero:línea con el símbolo que la contiene. Más barato que `grep_search` porque \
+             no abre ficheros fuera del índice y anota el símbolo contenedor.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Texto o regex a buscar." },
+                    "project": { "type": "string" },
+                    "regex": { "type": "boolean", "description": "Interpretar `query` como regex (default false)." },
+                    "case_insensitive": { "type": "boolean", "description": "Ignorar mayúsculas (default false)." },
+                    "file_pattern": { "type": "string", "description": "Glob o subcadena de fichero (p.ej. `*.rs`)." },
+                    "limit": { "type": "integer", "description": "Máximo de coincidencias (default 40)." }
+                },
+                "required": ["query"]
+            }),
+        ),
     ]
+}
+
+/// Añade a cada línea de `grep_search` el símbolo que la contiene.
+///
+/// El resultado de `grep_search` es `ruta:línea: texto`. Aquí se resuelve, con
+/// el grafo ya en memoria, qué símbolo cubre esa línea y se anota al final:
+/// `  ↳ Symbol [Label]`. Así el agente sabe a qué función pertenece cada
+/// coincidencia sin abrir el fichero ni pedir un `file_outline` extra.
+fn annotate_grep_with_symbols(
+    engine: &CodebaseEngine,
+    project: &str,
+    root: &Path,
+    raw: &str,
+) -> String {
+    let mut out = String::new();
+    let mut cache: std::collections::HashMap<String, Vec<crate::codebase_engine::SearchHit>> =
+        std::collections::HashMap::new();
+
+    for line in raw.lines() {
+        out.push_str(line);
+        out.push('\n');
+        // Solo líneas de coincidencia: `ruta:línea: texto`.
+        let Some((path_part, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let Some((line_part, _)) = rest.split_once(':') else {
+            continue;
+        };
+        let Ok(line_no) = line_part.trim().parse::<usize>() else {
+            continue;
+        };
+        let abs = Path::new(path_part);
+        let rel = abs
+            .strip_prefix(root)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| path_part.to_string());
+        let symbols = cache
+            .entry(rel.clone())
+            .or_insert_with(|| engine.file_symbols(project, &rel).unwrap_or_default());
+        if let Some(sym) = symbols
+            .iter()
+            .filter(|s| s.label != "File" && s.start_line <= line_no && line_no <= s.end_line)
+            .min_by_key(|s| s.end_line.saturating_sub(s.start_line))
+        {
+            out.push_str(&format!("  ↳ {} [{}]\n", sym.name, sym.label));
+        }
+    }
+    out
 }
 
 /// Estado compartido del motor (una conexión SQLite reutilizada).
@@ -188,18 +290,28 @@ impl CodebaseTools {
         let tool = tool.to_string();
         let args = args.clone();
         let cwd = cwd.to_path_buf();
-        tokio::task::spawn_blocking(move || match tool.as_str() {
-            "index_repository" => me.index_repository(&args, &cwd),
-            "list_projects" => me.list_projects(),
-            "get_architecture" => me.get_architecture(&args, &cwd),
-            "search_graph" => me.search_graph(&args, &cwd),
-            "get_code_snippet" => me.get_code_snippet(&args, &cwd),
-            "trace_path" => me.trace_path(&args, &cwd),
-            "index_status" => me.index_status(&args, &cwd),
+        tokio::task::spawn_blocking(move || me.call_blocking(&tool, &args, &cwd))
+            .await
+            .context("codebase tool worker panicked")?
+    }
+
+    /// Versión síncrona de `call`, para llamadores que ya están en un hilo
+    /// bloqueante (por ejemplo `file_outline`, que corre dentro de
+    /// `spawn_blocking` y no puede volver a entrar en el runtime).
+    pub fn call_blocking(&self, tool: &str, args: &Value, cwd: &Path) -> Result<String> {
+        match tool {
+            "index_repository" => self.index_repository(args, cwd),
+            "list_projects" => self.list_projects(),
+            "get_architecture" => self.get_architecture(args, cwd),
+            "search_graph" => self.search_graph(args, cwd),
+            "get_code_snippet" => self.get_code_snippet(args, cwd),
+            "trace_path" => self.trace_path(args, cwd),
+            "index_status" => self.index_status(args, cwd),
+            "file_symbols" => self.file_symbols(args, cwd),
+            "find_symbol" => self.find_symbol(args),
+            "search_text" => self.search_text(args, cwd),
             other => bail!("tool de grafo desconocida: {other}"),
-        })
-        .await
-        .context("codebase tool worker panicked")?
+        }
     }
 
     fn index_repository(&self, args: &Value, cwd: &Path) -> Result<String> {
@@ -215,9 +327,19 @@ impl CodebaseTools {
             .get("max_files")
             .and_then(|v| v.as_u64())
             .unwrap_or(5000) as usize;
+        let include_vendored = args
+            .get("include_vendored")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
 
         let mut engine = self.engine.lock().unwrap();
-        let report = index_repository(&mut engine, &root, project, max_files)?;
+        let report = index_repository_with(
+            &mut engine,
+            &root,
+            project,
+            max_files,
+            include_vendored,
+        )?;
         Ok(format_report(&report))
     }
 
@@ -263,13 +385,18 @@ impl CodebaseTools {
             .get("qualified_name")
             .and_then(|v| v.as_str())
             .context("get_code_snippet requiere 'qualified_name'")?;
+        let max_lines = args
+            .get("max_lines")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(200);
 
         let engine = self.engine.lock().unwrap();
         let project = self.resolve_project(&engine, args, cwd)?;
         let root = require_project(&engine, &project)?;
 
         // Intento directo por qualified_name exacto.
-        if let Some(body) = engine.read_symbol(&project, qn, &root)? {
+        if let Some(body) = engine.read_symbol_bounded(&project, qn, &root, Some(max_lines))? {
             return Ok(body);
         }
 
@@ -307,7 +434,7 @@ impl CodebaseTools {
         }
         let best = candidates[0];
         engine
-            .read_symbol(&project, &best.qualified_name, &root)?
+            .read_symbol_bounded(&project, &best.qualified_name, &root, Some(max_lines))?
             .ok_or_else(|| anyhow::anyhow!("el símbolo existe en el grafo pero no se pudo leer"))
     }
 
@@ -353,6 +480,9 @@ impl CodebaseTools {
             for (caller, via) in callers.iter().take(40) {
                 out.push_str(&format!("  {caller}  ← {via}\n"));
             }
+            if callers.len() > 40 {
+                out.push_str(&format!("  … (+{} más)\n", callers.len() - 40));
+            }
         }
         if direction == "outbound" || direction == "both" {
             let callees = engine.callees(&project, &qn, depth)?;
@@ -362,6 +492,9 @@ impl CodebaseTools {
             }
             for (callee, from) in callees.iter().take(40) {
                 out.push_str(&format!("  {callee}  ← {from}\n"));
+            }
+            if callees.len() > 40 {
+                out.push_str(&format!("  … (+{} más)\n", callees.len() - 40));
             }
         }
         Ok(out)
@@ -376,6 +509,102 @@ impl CodebaseTools {
             "Proyecto '{project}'\n  símbolos: {nodes}\n  relaciones: {edges}\n  ficheros: {files}\n  raíz: {}",
             root.display()
         ))
+    }
+
+    /// Símbolos de un fichero, leídos del grafo (sin abrir el fichero).
+    fn file_symbols(&self, args: &Value, cwd: &Path) -> Result<String> {
+        let raw = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .context("file_symbols requiere 'path'")?;
+        let filter = args
+            .get("filter")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(200).max(1) as usize;
+
+        let engine = self.engine.lock().unwrap();
+        let project = self.resolve_project(&engine, args, cwd)?;
+        let root = require_project(&engine, &project)?;
+
+        // Normalizar a ruta relativa a la raíz del proyecto cuando sea posible.
+        let abs = crate::native::resolve_path(raw, cwd);
+        let canon = abs.canonicalize().unwrap_or_else(|_| abs.clone());
+        let rel = canon
+            .strip_prefix(&root)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| raw.to_string());
+
+        let mut hits = engine.file_symbols_by_path(&project, &rel)?;
+        if hits.is_empty() {
+            hits = engine.file_symbols_by_path(&project, raw)?;
+        }
+        if let Some(f) = filter.as_ref() {
+            hits.retain(|h| {
+                h.name.to_ascii_lowercase().contains(f)
+                    || h.signature.to_ascii_lowercase().contains(f)
+            });
+        }
+        Ok(format_file_symbols(&rel, &hits, limit))
+    }
+
+    /// Búsqueda por nombre exacto en todos los proyectos indexados.
+    fn find_symbol(&self, args: &Value) -> Result<String> {
+        let name = args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .context("find_symbol requiere 'name'")?;
+        let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20).max(1) as usize;
+
+        let engine = self.engine.lock().unwrap();
+        let hits = engine.find_symbol_any_project(name, limit)?;
+        if hits.is_empty() {
+            return Ok(format!(
+                "Ningún símbolo llamado '{name}' en los proyectos indexados. \
+                 Prueba `search_graph` (búsqueda parcial) o indexa el repo."
+            ));
+        }
+        let mut out = format!("{} coincidencias de '{name}':\n", hits.len());
+        for (project, h) in hits.iter().take(limit) {
+            out.push_str(&format!(
+                "  {project}  {} [{}] {}:{}-{}\n",
+                h.name, h.label, h.file_path, h.start_line, h.end_line
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Búsqueda de texto dentro de los ficheros indexados del proyecto.
+    fn search_text(&self, args: &Value, cwd: &Path) -> Result<String> {
+        let query = args
+            .get("query")
+            .and_then(|v| v.as_str())
+            .context("search_text requiere 'query'")?;
+        let is_regex = args.get("regex").and_then(|v| v.as_bool()).unwrap_or(false);
+        let case_insensitive = args
+            .get("case_insensitive")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let file_pattern = args.get("file_pattern").and_then(|v| v.as_str());
+        let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(40).max(1) as usize;
+
+        let engine = self.engine.lock().unwrap();
+        let project = self.resolve_project(&engine, args, cwd)?;
+        let root = require_project(&engine, &project)?;
+
+        let opts = crate::native::GrepOptions {
+            pattern: query.to_string(),
+            is_regex,
+            case_insensitive,
+            limit,
+            context_lines: 0,
+            file_pattern: file_pattern.map(|s| s.to_string()),
+            tail: false,
+        };
+        let raw = crate::native::grep_search_with_options(&root, &opts)?;
+        Ok(annotate_grep_with_symbols(&engine, &project, &root, &raw))
     }
 
     /// Resuelve el proyecto: argumento explícito, o el del cwd, o el único indexado.
@@ -633,7 +862,108 @@ mod tests {
     fn is_native_codebase_tool_matches() {
         assert!(is_native_codebase_tool("search_graph"));
         assert!(is_native_codebase_tool("index_repository"));
+        assert!(is_native_codebase_tool("file_symbols"));
+        assert!(is_native_codebase_tool("find_symbol"));
+        assert!(is_native_codebase_tool("search_text"));
         assert!(!is_native_codebase_tool("bash"));
         assert!(!is_native_codebase_tool("query_graph"));
+    }
+
+    #[tokio::test]
+    async fn file_symbols_lists_symbols_without_reading_the_file() {
+        let dir = temp_repo("fsym");
+        std::fs::write(
+            dir.join("src/lib.rs"),
+            "pub fn alpha() {\n    1\n}\n\npub fn beta() {\n    alpha();\n}\n",
+        )
+        .unwrap();
+        let tools = CodebaseTools::in_memory().unwrap();
+        tools
+            .call("index_repository", &json!({"path": dir.display().to_string()}), &dir)
+            .await
+            .unwrap();
+
+        let out = tools
+            .call("file_symbols", &json!({"path": "src/lib.rs"}), &dir)
+            .await
+            .unwrap();
+        assert!(out.contains("alpha"), "{out}");
+        assert!(out.contains("beta"), "{out}");
+        assert!(out.contains("1-3"), "debe mostrar rangos: {out}");
+
+        // Filtro por subcadena.
+        let filtered = tools
+            .call("file_symbols", &json!({"path": "src/lib.rs", "filter": "beta"}), &dir)
+            .await
+            .unwrap();
+        assert!(filtered.contains("beta"), "{filtered}");
+        assert!(!filtered.contains("alpha"), "{filtered}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn find_symbol_searches_across_projects() {
+        let dir = temp_repo("fsym2");
+        std::fs::write(dir.join("src/lib.rs"), "pub fn unique_needle() {}\n").unwrap();
+        let tools = CodebaseTools::in_memory().unwrap();
+        tools
+            .call("index_repository", &json!({"path": dir.display().to_string()}), &dir)
+            .await
+            .unwrap();
+
+        let out = tools
+            .call("find_symbol", &json!({"name": "unique_needle"}), Path::new("/tmp"))
+            .await
+            .unwrap();
+        assert!(out.contains("unique_needle"), "{out}");
+        assert!(out.contains("src/lib.rs"), "{out}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn search_text_annotates_the_containing_symbol() {
+        let dir = temp_repo("stext");
+        std::fs::write(
+            dir.join("src/lib.rs"),
+            "pub fn alpha() {\n    let marker = 42;\n}\n",
+        )
+        .unwrap();
+        let tools = CodebaseTools::in_memory().unwrap();
+        tools
+            .call("index_repository", &json!({"path": dir.display().to_string()}), &dir)
+            .await
+            .unwrap();
+
+        let out = tools
+            .call("search_text", &json!({"query": "marker"}), &dir)
+            .await
+            .unwrap();
+        assert!(out.contains("marker"), "{out}");
+        assert!(out.contains("alpha"), "debe anotar el símbolo contenedor: {out}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn get_code_snippet_truncates_long_symbols() {
+        let dir = temp_repo("trunc");
+        let body: String = (0..60).map(|i| format!("    let x{i} = {i};\n")).collect();
+        std::fs::write(dir.join("src/lib.rs"), format!("pub fn big() {{\n{body}}}\n")).unwrap();
+        let tools = CodebaseTools::in_memory().unwrap();
+        tools
+            .call("index_repository", &json!({"path": dir.display().to_string()}), &dir)
+            .await
+            .unwrap();
+
+        let out = tools
+            .call("get_code_snippet", &json!({"qualified_name": "big", "max_lines": 5}), &dir)
+            .await
+            .unwrap();
+        assert!(out.contains("truncado a 5"), "{out}");
+        assert!(!out.contains("x59"), "no debe volcar el cuerpo entero: {out}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

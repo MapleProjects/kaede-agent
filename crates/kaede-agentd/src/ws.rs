@@ -55,10 +55,21 @@ pub async fn serve(app: Arc<DaemonApp>) -> anyhow::Result<()> {
 async fn health_handler(State(app): State<Arc<DaemonApp>>) -> impl IntoResponse {
     let sessions = app.store.list_sessions().map(|s| s.len()).unwrap_or(0);
     let runs = app.active_runs_count().await;
+    let model = app.active_model();
+    let reasoning_setting = app.active_reasoning_setting();
+    let reasoning_effective = app.current_effective_reasoning_sync(&model);
+    let reasoning_modes = app
+        .llm
+        .get_reasoning_caps(&model)
+        .map(|c| c.supported_efforts)
+        .unwrap_or_default();
     Json(json!({
         "ok": true,
         "memory_backend": app.memory.backend_name(),
-        "model": app.active_model(),
+        "model": model,
+        "reasoning_setting": reasoning_setting,
+        "reasoning_effort": reasoning_effective,
+        "reasoning_modes": reasoning_modes,
         "sessions": sessions,
         "active_runs": runs
     }))

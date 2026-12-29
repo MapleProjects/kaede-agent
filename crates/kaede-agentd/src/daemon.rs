@@ -21,10 +21,12 @@ use kaede_core::protocol::{
 use kaede_core::steps::{NormalizedSteps, StepCommand, TreeRenderOpts};
 use kaede_core::store::{ScheduledJob, StateStore};
 use kaede_llm::{
-    ApiToolCall, ApiToolFunction, CancelSignal, ChatMessage, CompletionRequest, CompletionResult,
-    ContentPart, LlmClient, MessageContent, StreamObserver, StreamOutcome,
-    build_payload_with_reasoning, encode_image_attachment, normalized_reasoning_effort,
-    types::ImageUrlRef,
+    ACTIVE_TURN_REASONING_MAX_CHARS, ApiToolCall, ApiToolFunction, CancelSignal, ChatMessage,
+    CompletionRequest, CompletionResult, ContentPart, LlmClient, MessageContent,
+    ModelReasoningCaps, REASONING_HISTORY_SENTINEL, StreamObserver, StreamOutcome,
+    build_payload_with_reasoning_style, clip_reasoning_for_history, encode_image_attachment,
+    is_reasoning_history_rejected, is_reasoning_param_error, normalize_reasoning_setting,
+    normalized_reasoning_effort, reasoning_is_degenerate, types::ImageUrlRef,
 };
 use kaede_memory::{KaedeMemory, WorkflowSaveRequest, WriteRequest};
 use kaede_tools::{
@@ -299,6 +301,9 @@ pub struct DaemonApp {
     /// sesiones y surte efecto en el siguiente request LLM, incluso a mitad de
     /// turno. Se persiste en `config.toml` (`[provider].model`).
     active_model: std::sync::RwLock<String>,
+    /// Ajuste global de razonamiento (`auto`, `max`, `xhigh`, `high`, `medium`, `low`, `minimal`, `none`).
+    /// `"auto"` selecciona dinámicamente el nivel más alto detectado en la API para el modelo activo.
+    active_reasoning_effort: std::sync::RwLock<String>,
     /// Per-session workflow state for the current turn: whether a workflow was consulted
     /// (find/get/apply/none or preflight) and which workflow is bound to the checklist.
     workflow_turn: Mutex<HashMap<String, WorkflowTurnState>>,
@@ -455,6 +460,12 @@ impl DaemonApp {
             cfg.cache.clone(),
             Some(paths.data_dir.join("response-cache.json")),
         )?);
+        if let Ok(Some(raw_caps)) = store.get_kv(REASONING_CAPS_KV_KEY)
+            && let Ok(map) =
+                serde_json::from_str::<HashMap<String, ModelReasoningCaps>>(&raw_caps)
+        {
+            llm.load_reasoning_caps_map(map);
+        }
 
         // El grafo de codigo es NATIVO: ya no se auto-descubre ni se arranca
         // codebase-memory-mcp. Si el usuario lo tiene configurado a mano en
@@ -487,10 +498,14 @@ impl DaemonApp {
             },
         );
 
+        let initial_reasoning = normalize_reasoning_setting(&cfg.provider.reasoning_effort)
+            .unwrap_or("auto")
+            .to_string();
         let app = Arc::new(Self {
             subagent_sem: (cfg.daemon.max_concurrent_subagents > 0)
                 .then(|| Arc::new(Semaphore::new(cfg.daemon.max_concurrent_subagents))),
             active_model: std::sync::RwLock::new(cfg.provider.model.clone()),
+            active_reasoning_effort: std::sync::RwLock::new(initial_reasoning),
             workflow_turn: Mutex::new(HashMap::new()),
             cfg,
             paths,
@@ -721,6 +736,119 @@ impl DaemonApp {
         disk.save(&path)?;
         tracing::info!(model = %model, path = %path.display(), "active model switched (global, hot)");
         Ok(())
+    }
+
+    /// Ajuste global de razonamiento activo (`auto`, `max`, ..., `none`).
+    pub fn active_reasoning_setting(&self) -> String {
+        self.active_reasoning_effort
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "auto".to_string())
+    }
+
+    /// Cambia el ajuste global de razonamiento en caliente y lo persiste en `config.toml`.
+    pub fn set_active_reasoning_effort(&self, raw: &str) -> anyhow::Result<String> {
+        let Some(norm) = normalize_reasoning_setting(raw) else {
+            anyhow::bail!(
+                "invalid reasoning effort '{raw}'; expected auto, max, xhigh, high, medium, low, minimal, or none"
+            );
+        };
+        if let Ok(mut guard) = self.active_reasoning_effort.write() {
+            *guard = norm.to_string();
+        }
+        let path = self.paths.config_file.clone();
+        let mut disk = AgentConfig::load(&self.paths).unwrap_or_else(|_| self.cfg.clone());
+        disk.provider.reasoning_effort = norm.to_string();
+        disk.save(&path)?;
+        tracing::info!(reasoning_effort = %norm, path = %path.display(), "active reasoning effort switched (global, hot)");
+        Ok(norm.to_string())
+    }
+
+    /// Garantiza capacidades de razonamiento detectadas para `model` (con TTL de 24 h).
+    pub async fn ensure_reasoning_caps(&self, model: &str, force: bool) -> ModelReasoningCaps {
+        let now = Utc::now().timestamp().max(0) as u64;
+        if !force
+            && let Some(cached) = self.llm.get_reasoning_caps(model)
+        {
+            let ttl = if cached.source == "fallback" {
+                REASONING_FALLBACK_TTL_SECS
+            } else {
+                REASONING_CAPS_TTL_SECS
+            };
+            if !cached.is_stale(now, ttl) {
+                return cached;
+            }
+        }
+        let caps = self
+            .llm
+            .detect_reasoning_caps(model, self.cfg.provider.supports_reasoning)
+            .await;
+        if caps.source != "fallback" {
+            let map = self.llm.export_reasoning_caps_map();
+            if let Ok(raw) = serde_json::to_string(&map) {
+                let _ = self.store.set_kv(REASONING_CAPS_KV_KEY, &raw);
+            }
+        }
+        tracing::info!(
+            model = %caps.model,
+            supports = caps.supports_reasoning,
+            style = ?caps.param_style,
+            highest = ?caps.highest_effort,
+            source = %caps.source,
+            efforts = ?caps.supported_efforts,
+            note = ?caps.note,
+            "model reasoning capabilities detected"
+        );
+        caps
+    }
+
+    /// Esfuerzo de razonamiento efectivo (síncrono, desde caché) para `/health` y `/status`.
+    pub fn current_effective_reasoning_sync(&self, model: &str) -> Option<String> {
+        if !self.cfg.provider.supports_reasoning {
+            return None;
+        }
+        let setting = self.active_reasoning_setting();
+        if setting == "auto" {
+            self.llm
+                .get_reasoning_caps(model)
+                .and_then(|c| c.highest_effort)
+        } else {
+            normalized_reasoning_effort(&setting).map(str::to_string)
+        }
+    }
+
+    /// Resumen legible del estado global y de los modos detectados para el modelo activo.
+    pub fn format_reasoning_status(&self, model: &str) -> String {
+        let setting = self.active_reasoning_setting();
+        let caps = self.llm.get_reasoning_caps(model);
+        let eff = self
+            .current_effective_reasoning_sync(model)
+            .unwrap_or_else(|| "ninguno".to_string());
+        let (modes, style, source, note) = match caps {
+            Some(c) => (
+                if c.supported_efforts.is_empty() {
+                    "ninguno".to_string()
+                } else {
+                    c.supported_efforts.join(", ")
+                },
+                format!("{:?}", c.param_style).to_lowercase(),
+                c.source,
+                c.note.unwrap_or_default(),
+            ),
+            None => (
+                "sin detectar".to_string(),
+                "desconocido".to_string(),
+                "pending".to_string(),
+                String::new(),
+            ),
+        };
+        let mut out = format!(
+            "Modelo: {model}\nAjuste global: {setting}\nEsfuerzo efectivo: {eff}\nModos detectados: {modes}\nFormato API: {style} · Fuente: {source}"
+        );
+        if !note.is_empty() {
+            out.push_str(&format!("\nNota: {note}"));
+        }
+        out
     }
 
     pub fn ensure_session(&self, session_id: &str, cwd: Option<&str>) -> anyhow::Result<SessionSummary> {
@@ -1180,10 +1308,49 @@ impl DaemonApp {
                 // El modelo es global: un solo cambio afecta a todas las sesiones
                 // y al turno en curso (se lee en cada request LLM).
                 self.set_active_model(&model)?;
+                let caps = self.ensure_reasoning_caps(&model, false).await;
                 for s in self.store.list_sessions().unwrap_or_default() {
                     self.emit(ServerEvent::SessionUpdated { session: s });
                 }
-                Ok(format!("Active model set to {model} (global)"))
+                let eff_note = caps
+                    .highest_effort
+                    .as_deref()
+                    .map(|h| format!(", reasoning ceiling: {h}"))
+                    .unwrap_or_default();
+                Ok(format!(
+                    "Active model set to {model} (global{eff_note}, setting={})",
+                    self.active_reasoning_setting()
+                ))
+            }
+            ControlCommand::SetReasoning { effort } => {
+                let model = self.active_model();
+                match effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    None | Some("status") | Some("show") => {
+                        let _ = self.ensure_reasoning_caps(&model, false).await;
+                        Ok(self.format_reasoning_status(&model))
+                    }
+                    Some("detect") | Some("refresh") | Some("probe") => {
+                        let _ = self.ensure_reasoning_caps(&model, true).await;
+                        Ok(self.format_reasoning_status(&model))
+                    }
+                    Some(raw) => {
+                        let setting = self.set_active_reasoning_effort(raw)?;
+                        let caps = self.ensure_reasoning_caps(&model, false).await;
+                        let eff = if setting == "auto" {
+                            caps.highest_effort.clone().unwrap_or_else(|| "ninguno".into())
+                        } else {
+                            setting.clone()
+                        };
+                        self.emit(ServerEvent::Notice {
+                            session_id: String::new(),
+                            level: "info".to_string(),
+                            message: format!(
+                                "Reasoning global cambiado a {setting} (efectivo en {model}: {eff})"
+                            ),
+                        });
+                        Ok(self.format_reasoning_status(&model))
+                    }
+                }
             }
             ControlCommand::SetMode { mode } => {
                 let _ = self.ensure_session(session_id, None)?;
@@ -1542,6 +1709,30 @@ impl DaemonApp {
                 for s in self.store.list_sessions().unwrap_or_default() {
                     self.emit(ServerEvent::SessionUpdated { session: s });
                 }
+                let _ = self.ensure_reasoning_caps(&disk_model, false).await;
+            }
+            // Esfuerzo de razonamiento global: también se recarga en caliente.
+            if let Some(disk_effort) = normalize_reasoning_setting(&disk.provider.reasoning_effort)
+                && disk_effort != self.active_reasoning_setting()
+            {
+                if let Ok(mut guard) = self.active_reasoning_effort.write() {
+                    *guard = disk_effort.to_string();
+                }
+                let cur_model = self.active_model();
+                let eff = self
+                    .current_effective_reasoning_sync(&cur_model)
+                    .unwrap_or_else(|| "ninguno".to_string());
+                tracing::info!(
+                    reasoning_effort = %disk_effort,
+                    effective = %eff,
+                    model = %cur_model,
+                    "active reasoning effort hot-reloaded from config.toml"
+                );
+                self.emit(ServerEvent::Notice {
+                    session_id: String::new(),
+                    level: "info".to_string(),
+                    message: format!("Reasoning global cambiado a {disk_effort} (efectivo: {eff})"),
+                });
             }
             match self.mcp.sync_with_config(&disk.mcp.servers).await {
                 Ok(changes) if !changes.is_empty() => {
@@ -2196,9 +2387,14 @@ impl DaemonApp {
                 ctrl.compacting.store(false, Ordering::SeqCst);
 
                 let fresh_hist = self.store.get_messages(session_id, None)?;
-                let mut api_messages =
-                    self.build_api_messages_with_image_limit(&system_prompt, &fresh_hist, 0);
-                let effort = self.configured_reasoning_effort();
+                let effort = self.resolve_reasoning_effort(&model_name).await;
+                let mut api_messages = self.build_api_messages_for_model(
+                    &system_prompt,
+                    &fresh_hist,
+                    &model_name,
+                    effort.as_deref(),
+                    0,
+                );
                 let (before, after, clips) = fit_messages_to_payload_budget(
                     &mut api_messages,
                     &model_name,
@@ -2226,6 +2422,67 @@ impl DaemonApp {
                     max_tokens: self.cfg.provider.max_tokens,
                     reasoning_effort: effort,
                 };
+                outcome = self
+                    .llm
+                    .stream_chat_with_cancel(
+                        &req,
+                        Some(obs_tx.clone()),
+                        Some(&ctrl.redirect_signal),
+                    )
+                    .await;
+            }
+            if let Err(ref err) = outcome
+                && is_reasoning_param_error(&err.to_string())
+            {
+                tracing::warn!(
+                    session_id,
+                    model = %model_name,
+                    error = %err,
+                    "LLM rejected reasoning parameter; invalidating cache, re-detecting, and retrying once"
+                );
+                self.llm.invalidate_reasoning_caps(&model_name);
+                let caps = self.ensure_reasoning_caps(&model_name, true).await;
+                req.reasoning_effort = if self.active_reasoning_setting() == "auto" {
+                    caps.highest_effort.clone()
+                } else if caps.supports_reasoning {
+                    let want = self.active_reasoning_setting();
+                    if caps.supported_efforts.iter().any(|e| e == &want) {
+                        Some(want)
+                    } else {
+                        caps.highest_effort.clone()
+                    }
+                } else {
+                    None
+                };
+                outcome = self
+                    .llm
+                    .stream_chat_with_cancel(
+                        &req,
+                        Some(obs_tx.clone()),
+                        Some(&ctrl.redirect_signal),
+                    )
+                    .await;
+            }
+            if let Err(ref err) = outcome
+                && is_reasoning_history_rejected(&err.to_string())
+                && !self.llm.strips_reasoning_history(&model_name)
+            {
+                tracing::warn!(
+                    session_id,
+                    model = %model_name,
+                    error = %err,
+                    "LLM rejected reasoning_content in assistant history; disabling history echo for this model and retrying once"
+                );
+                self.llm.mark_strip_reasoning_history(&model_name);
+                let map = self.llm.export_reasoning_caps_map();
+                if let Ok(raw) = serde_json::to_string(&map) {
+                    let _ = self.store.set_kv(REASONING_CAPS_KV_KEY, &raw);
+                }
+                for msg in &mut req.messages {
+                    if msg.role == "assistant" {
+                        msg.reasoning_content = None;
+                    }
+                }
                 outcome = self
                     .llm
                     .stream_chat_with_cancel(
@@ -3372,11 +3629,22 @@ impl DaemonApp {
         MessageContent::Parts(parts)
     }
 
-    fn configured_reasoning_effort(&self) -> Option<String> {
+    async fn resolve_reasoning_effort(&self, model: &str) -> Option<String> {
         if !self.cfg.provider.supports_reasoning {
             return None;
         }
-        normalized_reasoning_effort(&self.cfg.provider.reasoning_effort).map(str::to_string)
+        let setting = self.active_reasoning_setting();
+        if setting == "auto" {
+            let caps = self.ensure_reasoning_caps(model, false).await;
+            return caps.highest_effort;
+        }
+        // Honor explicit user override, unless API metadata proved this model does not reason.
+        if let Some(caps) = self.llm.get_reasoning_caps(model)
+            && !caps.supports_reasoning
+        {
+            return None;
+        }
+        normalized_reasoning_effort(&setting).map(str::to_string)
     }
 
     async fn prepare_bounded_request(
@@ -3387,9 +3655,16 @@ impl DaemonApp {
         tools: &[kaede_llm::ToolDefinition],
         history: &[StoredMessage],
     ) -> anyhow::Result<CompletionRequest> {
-        let effort = self.configured_reasoning_effort();
+        let effort = self.resolve_reasoning_effort(model).await;
+        let style = self.llm.reasoning_param_style(model);
         for max_imgs in [2usize, 1usize, 0usize] {
-            let msgs = self.build_api_messages_with_image_limit(system_prompt, history, max_imgs);
+            let msgs = self.build_api_messages_for_model(
+                system_prompt,
+                history,
+                model,
+                effort.as_deref(),
+                max_imgs,
+            );
             let bytes = measure_payload_bytes(
                 model,
                 &msgs,
@@ -3397,6 +3672,7 @@ impl DaemonApp {
                 self.cfg.provider.temperature,
                 self.cfg.provider.max_tokens,
                 effort.as_deref(),
+                style,
             );
             if bytes <= MAX_HTTP_PAYLOAD_BYTES {
                 return Ok(CompletionRequest {
@@ -3413,8 +3689,13 @@ impl DaemonApp {
         let _ = self.compact_session(session_id).await;
         let fresh_hist = self.store.get_messages(session_id, None)?;
         for max_imgs in [1usize, 0usize] {
-            let mut msgs =
-                self.build_api_messages_with_image_limit(system_prompt, &fresh_hist, max_imgs);
+            let mut msgs = self.build_api_messages_for_model(
+                system_prompt,
+                &fresh_hist,
+                model,
+                effort.as_deref(),
+                max_imgs,
+            );
             let bytes = measure_payload_bytes(
                 model,
                 &msgs,
@@ -3422,6 +3703,7 @@ impl DaemonApp {
                 self.cfg.provider.temperature,
                 self.cfg.provider.max_tokens,
                 effort.as_deref(),
+                style,
             );
             if bytes <= MAX_HTTP_PAYLOAD_BYTES {
                 return Ok(CompletionRequest {
@@ -3466,6 +3748,35 @@ impl DaemonApp {
         unreachable!()
     }
 
+    /// Compute the `reasoning_content` field to emit on a historical assistant message.
+    ///
+    /// Keeps genuine, non-degenerate, bounded CoT inside the active user turn for
+    /// multi-step deduction, and uses a 1-space sentinel on older turns, empty legacy
+    /// DB rows, or filtered degenerate loops so models like DeepSeek V4.1 Flash 1214
+    /// never silently drop into non-reasoning mode. Returns `None` when reasoning is
+    /// disabled or the provider previously rejected `reasoning_content` on input.
+    fn assistant_reasoning_for_api(
+        &self,
+        model: &str,
+        raw_reasoning: &str,
+        in_active_turn: bool,
+        reasoning_active: bool,
+    ) -> Option<String> {
+        if !reasoning_active || self.llm.strips_reasoning_history(model) {
+            return None;
+        }
+        if in_active_turn {
+            let trimmed = raw_reasoning.trim();
+            if !trimmed.is_empty() && !reasoning_is_degenerate(trimmed) {
+                return Some(clip_reasoning_for_history(
+                    trimmed,
+                    ACTIVE_TURN_REASONING_MAX_CHARS,
+                ));
+            }
+        }
+        Some(REASONING_HISTORY_SENTINEL.to_string())
+    }
+
     fn build_api_messages(&self, system_prompt: &str, history: &[StoredMessage]) -> Vec<ChatMessage> {
         self.build_api_messages_with_image_limit(system_prompt, history, 2)
     }
@@ -3476,6 +3787,29 @@ impl DaemonApp {
         history: &[StoredMessage],
         max_inline_images: usize,
     ) -> Vec<ChatMessage> {
+        let model = self.active_model();
+        let effort = self.current_effective_reasoning_sync(&model);
+        self.build_api_messages_for_model(
+            system_prompt,
+            history,
+            &model,
+            effort.as_deref(),
+            max_inline_images,
+        )
+    }
+
+    fn build_api_messages_for_model(
+        &self,
+        system_prompt: &str,
+        history: &[StoredMessage],
+        model: &str,
+        reasoning_effort: Option<&str>,
+        max_inline_images: usize,
+    ) -> Vec<ChatMessage> {
+        let reasoning_active = reasoning_effort
+            .and_then(normalized_reasoning_effort)
+            .is_some_and(|e| e != "none");
+        let latest_user_idx = history.iter().rposition(|m| m.role == "user");
         let inline_threshold_idx = if max_inline_images == 0 {
             usize::MAX
         } else {
@@ -3574,13 +3908,22 @@ impl DaemonApp {
                 )
             };
 
+            let reasoning_content = if msg.role == "assistant" {
+                let in_active_turn = latest_user_idx.is_some_and(|u| idx > u);
+                self.assistant_reasoning_for_api(
+                    model,
+                    &msg.reasoning,
+                    in_active_turn,
+                    reasoning_active,
+                )
+            } else {
+                None
+            };
+
             out.push(ChatMessage {
                 role: msg.role.clone(),
                 content,
-                // El chain-of-thought NO se reenvia al proveedor: infla el payload
-                // (41k tokens de reasoning en un solo turno) y realimenta bucles
-                // degenerados. Solo se persiste localmente para depuracion.
-                reasoning_content: None,
+                reasoning_content,
                 tool_calls: api_tool_calls,
                 tool_call_id: msg.tool_call_id.as_deref().map(collapse_repeated_call_id),
                 name: msg.tool_name.clone(),
@@ -4153,7 +4496,11 @@ impl DaemonApp {
                     .map(|r| r.messages.clone())
                     .context("subagent removed during execution")?
             };
-            let effort = self.configured_reasoning_effort();
+            let effort = self.resolve_reasoning_effort(&model).await;
+            let reasoning_active = effort
+                .as_deref()
+                .and_then(normalized_reasoning_effort)
+                .is_some_and(|e| e != "none");
             fit_messages_to_payload_budget(
                 &mut msgs_snapshot,
                 &model,
@@ -4199,7 +4546,12 @@ impl DaemonApp {
             let assistant_msg = ChatMessage {
                 role: "assistant".into(),
                 content: Some(MessageContent::Text(res.content.clone())),
-                reasoning_content: None,
+                reasoning_content: self.assistant_reasoning_for_api(
+                    &model,
+                    &res.reasoning,
+                    true,
+                    reasoning_active,
+                ),
                 tool_calls: api_calls,
                 tool_call_id: None,
                 name: None,
@@ -5218,6 +5570,9 @@ fn format_question_answers(
 
 const MAX_HTTP_PAYLOAD_BYTES: usize = 3_200_000;
 const RETRY_HTTP_PAYLOAD_BYTES: usize = 2_400_000;
+const REASONING_CAPS_KV_KEY: &str = "reasoning_caps_v1";
+const REASONING_CAPS_TTL_SECS: u64 = 86_400;
+const REASONING_FALLBACK_TTL_SECS: u64 = 60;
 
 fn clip_middle_utf8(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
@@ -5280,12 +5635,47 @@ fn fit_messages_to_payload_budget(
     reasoning_effort: Option<&str>,
     budget_bytes: usize,
 ) -> (usize, usize, usize) {
-    let before = measure_payload_bytes(model, messages, tools, temperature, max_tokens, reasoning_effort);
+    let before = measure_payload_bytes(
+        model,
+        messages,
+        tools,
+        temperature,
+        max_tokens,
+        reasoning_effort,
+        kaede_llm::ReasoningParamStyle::Nested,
+    );
     if before <= budget_bytes {
         return (before, before, 0);
     }
     let mut clips = 0usize;
     let mut current = before;
+    // Collapse verbose active-turn reasoning_content to the 1-space sentinel first
+    // so we reclaim payload bytes before sacrificing any tool output.
+    let mut collapsed_reasoning = false;
+    for msg in messages.iter_mut() {
+        if msg.role == "assistant"
+            && let Some(rc) = msg.reasoning_content.as_deref()
+            && rc.len() > REASONING_HISTORY_SENTINEL.len()
+        {
+            msg.reasoning_content = Some(REASONING_HISTORY_SENTINEL.to_string());
+            collapsed_reasoning = true;
+            clips += 1;
+        }
+    }
+    if collapsed_reasoning {
+        current = measure_payload_bytes(
+            model,
+            messages,
+            tools,
+            temperature,
+            max_tokens,
+            reasoning_effort,
+            kaede_llm::ReasoningParamStyle::Nested,
+        );
+        if current <= budget_bytes {
+            return (before, current, clips);
+        }
+    }
     for cap in [512_000usize, 128_000, 32_000, 8_000, 2_000, 512] {
         let mut any = false;
         for msg in messages.iter_mut() {
@@ -5295,8 +5685,15 @@ fn fit_messages_to_payload_budget(
             }
         }
         if any {
-            current =
-                measure_payload_bytes(model, messages, tools, temperature, max_tokens, reasoning_effort);
+            current = measure_payload_bytes(
+                model,
+                messages,
+                tools,
+                temperature,
+                max_tokens,
+                reasoning_effort,
+                kaede_llm::ReasoningParamStyle::Nested,
+            );
             if current <= budget_bytes {
                 return (before, current, clips);
             }
@@ -5311,8 +5708,15 @@ fn fit_messages_to_payload_budget(
             }
         }
         if any {
-            current =
-                measure_payload_bytes(model, messages, tools, temperature, max_tokens, reasoning_effort);
+            current = measure_payload_bytes(
+                model,
+                messages,
+                tools,
+                temperature,
+                max_tokens,
+                reasoning_effort,
+                kaede_llm::ReasoningParamStyle::Nested,
+            );
             if current <= budget_bytes {
                 return (before, current, clips);
             }
@@ -5328,14 +5732,16 @@ fn measure_payload_bytes(
     temperature: f32,
     max_tokens: u32,
     reasoning_effort: Option<&str>,
+    style: kaede_llm::ReasoningParamStyle,
 ) -> usize {
-    let payload = build_payload_with_reasoning(
+    let payload = build_payload_with_reasoning_style(
         model,
         messages,
         tools,
         temperature,
         max_tokens,
         reasoning_effort,
+        style,
     );
     serde_json::to_vec(&payload).map(|v| v.len()).unwrap_or(0)
 }
@@ -5816,6 +6222,15 @@ pub async fn run_daemon(cfg: AgentConfig, paths: KaedePaths) -> anyhow::Result<(
         });
     }
 
+    // Dynamically detect reasoning modes for the active model immediately on startup.
+    {
+        let probe_app = Arc::clone(&app);
+        tokio::spawn(async move {
+            let model = probe_app.active_model();
+            let _ = probe_app.ensure_reasoning_caps(&model, false).await;
+        });
+    }
+
     // Recover sessions that were mid-flight when the daemon last stopped.
     if app.cfg.daemon.resume_on_start {
         let resume_app = Arc::clone(&app);
@@ -6201,6 +6616,8 @@ mod tests {
         cfg.provider.base_url = format!("http://{addr}");
         cfg.provider.api_key = "test-key".to_string();
         cfg.provider.model = "mock-model".to_string();
+        // Skip live reasoning probe against the scripted SSE-only mock server.
+        cfg.provider.reasoning_effort = "high".to_string();
         cfg.channels.telegram.enabled = false;
         cfg.channels.whatsapp.enabled = false;
         cfg.daemon.wait_for_background_jobs = false;
@@ -6325,6 +6742,136 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn set_reasoning_is_global_hot_and_auto_picks_highest() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let seen_efforts: Arc<std::sync::Mutex<Vec<Option<String>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen_efforts);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen = Arc::clone(&seen_srv);
+                tokio::spawn(async move {
+                    let mut raw_bytes = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw_bytes.extend_from_slice(&chunk[..n]);
+                        if let Some(hdr_end) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdr = String::from_utf8_lossy(&raw_bytes[..hdr_end]);
+                            let content_len: usize = hdr
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            if raw_bytes.len() >= hdr_end + 4 + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let raw = String::from_utf8_lossy(&raw_bytes).to_string();
+                    if raw.starts_with("GET /models") {
+                        let body = serde_json::json!({
+                            "data": [{
+                                "id": "m-auto",
+                                "capabilities": { "reasoning": true },
+                                "supported_parameters": { "/v1/chat/completions": ["reasoning"] }
+                            }]
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if raw.contains("\"stream\":false") {
+                        // Probe: accept max directly!
+                        let body = serde_json::json!({"choices":[{"message":{"content":"ok"}}]}).to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        if let Some(pos) = raw.find("\r\n\r\n") {
+                            let body_str = &raw[pos + 4..];
+                            let eff = serde_json::from_str::<Value>(body_str)
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("reasoning")
+                                        .and_then(|r| r.get("effort"))
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string)
+                                });
+                            seen.lock().unwrap().push(eff);
+                        }
+                        let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(headers.as_bytes()).await;
+                        let frame = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                        let _ = sock.write_all(frame.as_bytes()).await;
+                    }
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("kaede-reasoning-test-{}", Uuid::new_v4()));
+        let mut cfg = AgentConfig::default();
+        cfg.memory.enabled = false;
+        cfg.provider.base_url = format!("http://{addr}");
+        cfg.provider.api_key = "test-key".to_string();
+        cfg.provider.model = "m-auto".to_string();
+        cfg.provider.reasoning_effort = "".to_string(); // default -> auto (highest)
+        cfg.channels.telegram.enabled = false;
+        cfg.channels.whatsapp.enabled = false;
+        let paths = test_paths(&root);
+        let app = DaemonApp::initialize(cfg, paths.clone()).await.unwrap();
+        app.store.ensure_session("r-one", "One", "/tmp", "m-auto").unwrap();
+        app.store.ensure_session("r-two", "Two", "/tmp", "m-auto").unwrap();
+
+        // First turn in auto mode dynamically picks `max`.
+        app.run_turn("r-one", "hola", Vec::new(), ChannelKind::Cli, None).await.unwrap();
+        assert_eq!(app.active_reasoning_setting(), "auto");
+        assert_eq!(app.current_effective_reasoning_sync("m-auto").as_deref(), Some("max"));
+
+        // Global hot override to `low` persists and applies immediately to other sessions.
+        let reply = app
+            .handle_command(
+                "r-one",
+                kaede_core::protocol::ControlCommand::SetReasoning {
+                    effort: Some("low".into()),
+                },
+                ChannelKind::Cli,
+            )
+            .await
+            .unwrap();
+        assert!(reply.contains("Ajuste global: low"), "{reply}");
+        assert_eq!(AgentConfig::load(&paths).unwrap().provider.reasoning_effort, "low");
+
+        app.run_turn("r-two", "hola dos", Vec::new(), ChannelKind::Cli, None).await.unwrap();
+        let efforts = seen_efforts.lock().unwrap().clone();
+        assert_eq!(efforts, vec![Some("max".into()), Some("low".into())]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
     async fn submit_user_message_interrupts_active_llm_stream_and_steers_immediately() {
         use kaede_core::config::AgentConfig;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -6376,6 +6923,7 @@ mod tests {
         cfg.provider.base_url = format!("http://{addr}");
         cfg.provider.api_key = "test-key".to_string();
         cfg.provider.model = "mock-model".to_string();
+        cfg.provider.reasoning_effort = "high".to_string();
         cfg.provider.timeout_secs = 30;
         cfg.channels.telegram.enabled = false;
         cfg.channels.whatsapp.enabled = false;
@@ -6490,6 +7038,7 @@ mod tests {
         cfg.provider.base_url = format!("http://{addr}");
         cfg.provider.api_key = "test-key".to_string();
         cfg.provider.model = "mock-model".to_string();
+        cfg.provider.reasoning_effort = "high".to_string();
         cfg.channels.telegram.enabled = false;
         cfg.channels.whatsapp.enabled = false;
         // Este test verifica el yield de un bash en foreground; la espera de
@@ -7119,6 +7668,152 @@ mod tests {
 
         let bounded = format_retry_notice(2, 6, 5, "timeout");
         assert!(bounded.contains("(2/6)"), "got: {bounded}");
+    }
+
+    #[tokio::test]
+    async fn reasoning_history_hybrid_preserves_active_turn_and_sentinels_older_turns() {
+        let root = std::env::temp_dir().join(format!("kaede-rc-hist-{}", Uuid::new_v4()));
+        let mut cfg = AgentConfig::default();
+        cfg.memory.enabled = false;
+        cfg.provider.model = "deepseek-v4.1-flash-1214".to_string();
+        let app = DaemonApp::initialize(cfg, test_paths(&root)).await.unwrap();
+        let sid = "rc-hist-test";
+        app.store
+            .ensure_session(sid, "RC", &root.display().to_string(), "deepseek-v4.1-flash-1214")
+            .unwrap();
+
+        // Older completed turn with verbose reasoning -> collapses to sentinel " ".
+        app.store
+            .append_message(sid, "user", "turno 1", "", &[], None, None, &[], None, ChannelKind::Cli)
+            .unwrap();
+        app.store
+            .append_message(
+                sid,
+                "assistant",
+                "ok 1",
+                "Razonamiento viejo que no debe inflar el historial.",
+                &[],
+                None,
+                None,
+                &[],
+                None,
+                ChannelKind::Cli,
+            )
+            .unwrap();
+
+        // Active user turn with: (a) empty legacy row, (b) genuine reasoning,
+        // (c) oversized reasoning (>4000 chars), (d) degenerate loop reasoning.
+        app.store
+            .append_message(sid, "user", "turno 2", "", &[], None, None, &[], None, ChannelKind::Cli)
+            .unwrap();
+        app.store
+            .append_message(sid, "assistant", "sin cot", "", &[], None, None, &[], None, ChannelKind::Cli)
+            .unwrap();
+        app.store
+            .append_message(
+                sid,
+                "assistant",
+                "con cot",
+                "Analizando dependencias antes de editar Cargo.toml.",
+                &[],
+                None,
+                None,
+                &[],
+                None,
+                ChannelKind::Cli,
+            )
+            .unwrap();
+        let oversized = format!("PLAN-INICIO-{}DECISION-FINAL", "a".repeat(5_500));
+        app.store
+            .append_message(sid, "assistant", "largo", &oversized, &[], None, None, &[], None, ChannelKind::Cli)
+            .unwrap();
+        let degenerate = "Let me check again.\n".repeat(300);
+        assert!(reasoning_is_degenerate(&degenerate));
+        app.store
+            .append_message(sid, "assistant", "bucle", &degenerate, &[], None, None, &[], None, ChannelKind::Cli)
+            .unwrap();
+
+        let history = app.store.get_messages(sid, None).unwrap();
+        let msgs = app.build_api_messages_for_model(
+            "SYS",
+            &history,
+            "deepseek-v4.1-flash-1214",
+            Some("max"),
+            1,
+        );
+        let asst: Vec<Option<&str>> = msgs
+            .iter()
+            .filter(|m| m.role == "assistant")
+            .map(|m| m.reasoning_content.as_deref())
+            .collect();
+        assert_eq!(asst.len(), 5);
+        assert_eq!(asst[0], Some(REASONING_HISTORY_SENTINEL), "older turn collapses to sentinel");
+        assert_eq!(asst[1], Some(REASONING_HISTORY_SENTINEL), "legacy empty row rescued by sentinel");
+        assert_eq!(asst[2], Some("Analizando dependencias antes de editar Cargo.toml."));
+        let clipped = asst[3].expect("oversized active turn kept clipped");
+        assert!(clipped.chars().count() <= ACTIVE_TURN_REASONING_MAX_CHARS);
+        assert!(clipped.starts_with("PLAN-INICIO-"));
+        assert!(clipped.ends_with("DECISION-FINAL"));
+        assert_eq!(asst[4], Some(REASONING_HISTORY_SENTINEL), "degenerate CoT replaced by sentinel");
+
+        // Disabled effort (`none` or `None`) omits `reasoning_content` completely.
+        let off = app.build_api_messages_for_model(
+            "SYS",
+            &history,
+            "deepseek-v4.1-flash-1214",
+            Some("none"),
+            1,
+        );
+        assert!(off.iter().all(|m| m.reasoning_content.is_none()));
+
+        // Strict provider rejection flag omits `reasoning_content` for that model only.
+        app.llm.mark_strip_reasoning_history("deepseek-v4.1-flash-1214");
+        let stripped = app.build_api_messages_for_model(
+            "SYS",
+            &history,
+            "deepseek-v4.1-flash-1214",
+            Some("max"),
+            1,
+        );
+        assert!(stripped.iter().all(|m| m.reasoning_content.is_none()));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fit_messages_collapses_reasoning_before_clipping_tools() {
+        let mut msgs = vec![
+            ChatMessage {
+                role: "assistant".to_string(),
+                content: Some(MessageContent::Text("ok".to_string())),
+                reasoning_content: Some("r".repeat(4_000)),
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            ChatMessage {
+                role: "tool".to_string(),
+                content: Some(MessageContent::Text("tool-output-preserved".repeat(20))),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: Some("c1".to_string()),
+                name: Some("bash".to_string()),
+            },
+        ];
+        let original_tool = serde_json::to_value(&msgs[1].content).unwrap();
+        let (_, after, clips) = fit_messages_to_payload_budget(
+            &mut msgs,
+            "m",
+            &[],
+            0.2,
+            1024,
+            Some("max"),
+            1_200,
+        );
+        assert!(clips >= 1);
+        assert!(after <= 1_200);
+        assert_eq!(msgs[0].reasoning_content.as_deref(), Some(REASONING_HISTORY_SENTINEL));
+        assert_eq!(serde_json::to_value(&msgs[1].content).unwrap(), original_tool);
     }
 
     #[test]

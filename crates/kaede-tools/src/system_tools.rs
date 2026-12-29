@@ -342,10 +342,6 @@ fn file_outline(args: &Value, cwd: &Path) -> Result<String> {
         .and_then(|v| v.as_str())
         .context("file_outline requiere 'path'")?;
     let path = crate::native::resolve_path(raw, cwd);
-    let content = crate::native::read_text_bounded(&path, MAX_OUTLINE_FILE_BYTES)
-        .with_context(|| format!("no se pudo leer {}", path.display()))?;
-
-    let (symbols, relations) = crate::codebase_extract::extract(&path, raw, &content);
     let filter = args
         .get("filter")
         .and_then(|v| v.as_str())
@@ -357,6 +353,19 @@ fn file_outline(args: &Value, cwd: &Path) -> Result<String> {
         .and_then(|v| v.as_u64())
         .unwrap_or(150)
         .max(1) as usize;
+
+    // Camino barato: si el fichero ya está en el grafo, se listan sus símbolos
+    // desde SQLite sin abrir ni re-extraer el fichero. El extractor solo se usa
+    // cuando el fichero no está indexado (repo sin indexar, lenguaje sin
+    // extractor o fichero fuera de cualquier proyecto).
+    if let Some(out) = outline_from_graph(&path, filter.as_deref(), limit) {
+        return Ok(out);
+    }
+
+    let content = crate::native::read_text_bounded(&path, MAX_OUTLINE_FILE_BYTES)
+        .with_context(|| format!("no se pudo leer {}", path.display()))?;
+
+    let (symbols, relations) = crate::codebase_extract::extract(&path, raw, &content);
 
     let mut out = format!(
         "{} — {} líneas\n\n",
@@ -409,6 +418,30 @@ fn file_outline(args: &Value, cwd: &Path) -> Result<String> {
         }
     }
     Ok(out)
+}
+
+/// Outline servido desde el grafo nativo, sin tocar el fichero.
+///
+/// Devuelve `None` si el fichero no está en ningún proyecto indexado, para que
+/// el llamador caiga al extractor sobre el contenido real.
+fn outline_from_graph(path: &Path, filter: Option<&str>, limit: usize) -> Option<String> {
+    let cb = crate::codebase_tools::CodebaseTools::open_default().ok()?;
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if !cb.is_indexed_file(&canon) {
+        return None;
+    }
+    let args = serde_json::json!({
+        "path": canon.display().to_string(),
+        "filter": filter,
+        "limit": limit,
+    });
+    let out = cb
+        .call_blocking("file_symbols", &args, path.parent().unwrap_or(Path::new("/")))
+        .ok()?;
+    if out.contains("sin símbolos en el grafo") {
+        return None;
+    }
+    Some(format!("[grafo] {out}"))
 }
 
 #[cfg(test)]

@@ -465,6 +465,11 @@ pub enum ControlCommand {
     SetRoute { route: RouteTarget },
     SetCwd { cwd: String },
     SetModel { model: String },
+    /// Global hot reasoning effort control (`None` = inspect, `Some("auto")` = highest detected, `Some("detect")` = re-probe API, or explicit level).
+    SetReasoning {
+        #[serde(default)]
+        effort: Option<String>,
+    },
     SetMode { mode: SessionMode },
     RenameSession { title: String },
     BindChannel { channel: ChannelKind, peer_id: String },

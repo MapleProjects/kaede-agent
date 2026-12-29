@@ -63,8 +63,8 @@ pub const MCP_DOCTRINE: &str = "\
 
 Tool hierarchy: native file/codebase/process tools FIRST, MCP tools for domain integrations, `bash` ONLY when build/git/test/runtime commands require a shell.
 - Never use `bash` for `ls`/`stat` (use `list_dir`), `find` (use `find_files`), `grep`/`rg` (use `grep_search`), `cat`/`head`/`tail`/`sed` (use `file_outline` + `read_file`), or `ps`/`pgrep`/`pkill`/`sleep` loops (use `proc_inspect`).
-- Codebase graph tools are NATIVE (`index_repository`, `list_projects`, `get_architecture`, `search_graph`, `get_code_snippet`, `trace_path`, `index_status`). Notice `query_graph` and `/index` do not exist.
-- Before inspecting code in a repository, check `list_projects` or run `index_repository(path=...)` if the project is outside the session cwd (for example, fresh chat sessions starting in `~`). Then map architecture with `get_architecture`, find symbols via `search_graph`, inspect structure via `file_outline`, check callers/callees via `trace_path`, and read exact implementations via `get_code_snippet`. Only use `read_file` for targeted surrounding lines.
+- Codebase graph tools are NATIVE (`index_repository`, `list_projects`, `get_architecture`, `search_graph`, `get_code_snippet`, `trace_path`, `index_status`, `file_symbols`, `find_symbol`, `search_text`). Notice `query_graph` and `/index` do not exist.
+- Before inspecting code in a repository, check `list_projects` or run `index_repository(path=...)` if the project is outside the session cwd (for example, fresh chat sessions starting in `~`). Then map architecture with `get_architecture`, find symbols via `search_graph` (or `find_symbol` when you don't know which repo), list a file's symbols with `file_symbols` (cheaper than `file_outline`, which re-extracts the file), search text inside the indexed repo with `search_text` (annotates the containing symbol), check callers/callees via `trace_path`, and read exact implementations via `get_code_snippet` (pass `max_lines` to cap long bodies). Only use `read_file` for targeted surrounding lines.
 - Eager MCP tools are already in your schema. Use them directly; never re-discover them with `tool_search`.
 - Deferred MCP tools are hidden until discovered: call `tool_search` with concrete keywords (server name, action verb, domain noun) BEFORE concluding a capability is missing, then invoke with `tool_call_mcp`.
 - If an MCP tool fails with a transport/connection error, call `mcp_manage` action=reload for that server and retry once before falling back to native tools.
@@ -95,7 +95,7 @@ pub const PARALLEL_DOCTRINE: &str = "\
 ## Parallel tool batches (always active)
 
 When several calls are independent, emit them in the SAME assistant message instead of one per step: the daemon runs the whole batch concurrently and you get every result at once.
-- Safe to batch together: `read_file`, `view_image`, `list_dir`, `find_files`, `grep_search`, `file_outline`, `get_code_snippet`, `search_graph`, `trace_path`, `get_architecture`, `index_status`, `list_projects`, `json_query`, `web_fetch`, `web_search`, `sys_probe`, `port_scan`, `proc_inspect`, `service_ctl`, `bash`, `see`, `act`, `web`, `ui_screen`.
+- Safe to batch together: `read_file`, `view_image`, `list_dir`, `find_files`, `grep_search`, `file_outline`, `file_symbols`, `find_symbol`, `search_text`, `get_code_snippet`, `search_graph`, `trace_path`, `get_architecture`, `index_status`, `list_projects`, `json_query`, `web_fetch`, `web_search`, `sys_probe`, `port_scan`, `proc_inspect`, `service_ctl`, `bash`, `see`, `act`, `web`, `ui_screen`.
 - Never batch a mutating call with anything else: `update_steps`, `memory_*`, `credential`, `workflow`, `edit_file`, `write_file`, `invoke_subagent`, `parallel_tasks`, `ask_question`, `schedule`, `rename_session`. One mutating call in the batch forces the whole batch back to serial execution.
 - Typical wins: read 4 files at once, run 3 independent `bash` probes at once, `grep_search` + `list_dir` + `search_graph` in one message.
 - Ordering still matters inside a batch: results are returned in the order you emitted the calls, so never depend on one call's output to build another call's arguments in the same batch.
@@ -248,7 +248,8 @@ pub struct ProviderConfig {
     pub timeout_secs: u64,
     pub supports_vision: bool,
     pub supports_reasoning: bool,
-    /// Optional provider reasoning effort (`minimal`, `low`, `medium`, `high`, `xhigh`). Empty = provider default.
+    /// Global reasoning effort setting (`auto`, `max`, `xhigh`, `high`, `medium`, `low`, `minimal`, `none`).
+    /// `"auto"` (or empty) dynamically detects the model's supported modes from the API and selects the highest.
     pub reasoning_effort: String,
     pub fallbacks: Vec<ProviderFallback>,
 }
@@ -267,7 +268,7 @@ impl Default for ProviderConfig {
             timeout_secs: 180,
             supports_vision: true,
             supports_reasoning: true,
-            reasoning_effort: String::new(),
+            reasoning_effort: "auto".to_string(),
             fallbacks: Vec::new(),
         }
     }

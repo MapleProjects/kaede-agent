@@ -212,6 +212,26 @@ impl CodebaseEngine {
         Ok(())
     }
 
+    /// Reconstruye el índice FTS completo (tras purgas masivas).
+    pub fn rebuild_fts(&self) -> Result<()> {
+        self.conn
+            .execute("INSERT INTO nodes_fts(nodes_fts) VALUES('rebuild')", [])?;
+        Ok(())
+    }
+
+    /// Lista los `file_path` distintos de un proyecto.
+    ///
+    /// Se usa para purgar del grafo los ficheros que ya no se recorren (borrados
+    /// o excluidos por ser código vendored): el indexado incremental solo añade
+    /// y actualiza, nunca quita.
+    pub fn file_paths(&self, project: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT file_path FROM nodes WHERE project=?1 AND file_path<>''",
+        )?;
+        let rows = stmt.query_map(params![project], |r| r.get::<_, String>(0))?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
     /// Borra todos los nodos y aristas de un fichero (reindexado limpio).
     pub fn clear_file(&self, project: &str, rel_path: &str) -> Result<()> {
         self.conn.execute(
@@ -363,11 +383,25 @@ impl CodebaseEngine {
     }
 
     /// Lee el cuerpo de un símbolo desde el fichero real.
+    ///
+    /// `max_lines` recorta el cuerpo con un aviso explícito en vez de volcar
+    /// un símbolo de 800 líneas entero al contexto.
     pub fn read_symbol(
         &self,
         project: &str,
         qualified_name: &str,
         root: &Path,
+    ) -> Result<Option<String>> {
+        self.read_symbol_bounded(project, qualified_name, root, None)
+    }
+
+    /// Igual que `read_symbol`, con tope opcional de líneas del cuerpo.
+    pub fn read_symbol_bounded(
+        &self,
+        project: &str,
+        qualified_name: &str,
+        root: &Path,
+        max_lines: Option<usize>,
     ) -> Result<Option<String>> {
         let mut stmt = self.conn.prepare(
             "SELECT file_path, start_line, end_line, signature, label
@@ -393,11 +427,27 @@ impl CodebaseEngine {
         let lines: Vec<&str> = content.lines().collect();
         let from = start.saturating_sub(1).min(lines.len());
         let to = end.min(lines.len()).max(from);
-        let body = lines[from..to].join("\n");
+        let mut body = lines[from..to].join("\n");
+        let mut truncated = false;
+        if let Some(max) = max_lines
+            && max > 0
+            && to.saturating_sub(from) > max
+        {
+            body = lines[from..from + max].join("\n");
+            truncated = true;
+        }
 
-        Ok(Some(format!(
+        let mut out = format!(
             "// {label} {qualified_name}\n// {file_path}:{start}-{end}\n// {signature}\n\n{body}"
-        )))
+        );
+        if truncated {
+            let max = max_lines.unwrap_or(0);
+            out.push_str(&format!(
+                "\n\n[truncado a {max} de {} líneas; usa `start_line`/`end_line` o `max_lines` para el resto]",
+                to.saturating_sub(from)
+            ));
+        }
+        Ok(Some(out))
     }
 
     /// Quién llama a un símbolo (inbound CALLS).
@@ -530,6 +580,33 @@ impl CodebaseEngine {
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
+    /// Busca un símbolo por nombre exacto en TODOS los proyectos indexados.
+    ///
+    /// Devuelve `(proyecto, hit)`. Sirve para resolver un nombre corto sin
+    /// tener que adivinar en qué repo vive, y sin leer un solo fichero.
+    pub fn find_symbol_any_project(&self, name: &str, limit: usize) -> Result<Vec<(String, SearchHit)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT project, name, qualified_name, label, file_path, start_line, end_line, signature
+             FROM nodes WHERE name=?1 AND label<>'File' ORDER BY project, file_path, start_line LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![name, limit.max(1) as i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                SearchHit {
+                    name: r.get(1)?,
+                    qualified_name: r.get(2)?,
+                    label: r.get(3)?,
+                    file_path: r.get(4)?,
+                    start_line: r.get::<_, i64>(5)? as usize,
+                    end_line: r.get::<_, i64>(6)? as usize,
+                    signature: r.get(7)?,
+                    score: 0.0,
+                },
+            ))
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
     /// Nodos de un fichero concreto.
     pub fn file_symbols(&self, project: &str, rel_path: &str) -> Result<Vec<SearchHit>> {
         let mut stmt = self.conn.prepare(
@@ -549,6 +626,42 @@ impl CodebaseEngine {
             })
         })?;
         Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    /// Nodos de un fichero concreto, resolviendo el path relativo por sufijo.
+    ///
+    /// Acepta `src/lib.rs`, `lib.rs` o una ruta absoluta: se compara contra el
+    /// `file_path` guardado (relativo a la raíz del proyecto) y se queda con la
+    /// coincidencia más específica. Evita que el agente tenga que adivinar el
+    /// prefijo exacto antes de pedir el outline.
+    pub fn file_symbols_by_path(&self, project: &str, path: &str) -> Result<Vec<SearchHit>> {
+        let direct = self.file_symbols(project, path)?;
+        if !direct.is_empty() {
+            return Ok(direct);
+        }
+        let needle = path.trim_start_matches("./").trim_start_matches('/');
+        let mut stmt = self.conn.prepare(
+            "SELECT name, qualified_name, label, file_path, start_line, end_line, signature
+             FROM nodes WHERE project=?1 AND (file_path LIKE '%' || ?2 OR file_path = ?3)
+             ORDER BY start_line",
+        )?;
+        let rows = stmt.query_map(params![project, needle, needle], |r| {
+            Ok(SearchHit {
+                name: r.get(0)?,
+                qualified_name: r.get(1)?,
+                label: r.get(2)?,
+                file_path: r.get(3)?,
+                start_line: r.get::<_, i64>(4)? as usize,
+                end_line: r.get::<_, i64>(5)? as usize,
+                signature: r.get(6)?,
+                score: 0.0,
+            })
+        })?;
+        let mut hits: Vec<SearchHit> = rows.filter_map(|r| r.ok()).collect();
+        // Quedarse solo con el fichero cuyo sufijo coincide de verdad.
+        let suffix = format!("/{needle}");
+        hits.retain(|h| h.file_path == needle || h.file_path.ends_with(&suffix));
+        Ok(hits)
     }
 }
 
@@ -643,6 +756,29 @@ pub fn is_ignored_dir(name: &str) -> bool {
     )
 }
 
+/// Directorios de código de terceros: no son el proyecto.
+///
+/// Se excluyen del grafo por defecto porque en un repo real suponen la mayor
+/// parte de los símbolos (en Mapleblox, 20.256 de 27.687 = 73%) y contaminan
+/// cualquier búsqueda. `index_repository(include_vendored=true)` los incluye
+/// cuando de verdad se quiere analizar la dependencia.
+pub fn is_vendored_dir(name: &str) -> bool {
+    matches!(
+        name,
+        "third_party"
+            | "third-party"
+            | "3rdparty"
+            | "_deps"
+            | "external"
+            | "extern"
+            | "subprojects"
+            | "deps"
+            | "vendor"
+            | "vendored"
+    ) || name.starts_with("build-")
+        || name.starts_with("cmake-build-")
+}
+
 /// Calcula el sha256 de un fichero en streaming (memoria constante).
 pub fn file_sha256(path: &Path) -> Result<String> {
     use sha2::{Digest, Sha256};
@@ -721,7 +857,7 @@ pub fn is_safe_repo_root(path: &Path) -> bool {
         return false;
     }
     // Debe tener algún marcador de proyecto.
-    [
+    let has_marker = [
         "Cargo.toml",
         "package.json",
         "pubspec.yaml",
@@ -738,7 +874,25 @@ pub fn is_safe_repo_root(path: &Path) -> bool {
         ".git",
     ]
     .iter()
-    .any(|m| path.join(m).exists())
+    .any(|m| path.join(m).exists());
+    if has_marker {
+        return true;
+    }
+
+    // Sin manifiesto: se acepta si el propio directorio contiene fuentes
+    // indexables (carpetas de scripts sueltos, que antes se rechazaban). Se
+    // exige que estén en el primer nivel para no aceptar un directorio padre
+    // como ~/Proyectos, que solo tiene subdirectorios.
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+        .filter(|e| is_indexable(&e.path()))
+        .take(1)
+        .count()
+        > 0
 }
 
 /// Error accionable cuando no hay proyecto indexado.
@@ -954,5 +1108,23 @@ mod tests {
         if let Ok(home) = std::env::var("HOME") {
             assert!(!is_safe_repo_root(Path::new(&home)));
         }
+    }
+
+    #[test]
+    fn safe_repo_root_accepts_a_folder_of_loose_sources() {
+        // Un directorio sin manifiesto pero con fuentes en el primer nivel debe
+        // poder indexarse (scripts sueltos), mientras que un directorio padre
+        // que solo contiene subdirectorios sigue rechazandose.
+        let dir = std::env::temp_dir().join(format!("kaede-loose-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("script.py"), "def f():\n    pass\n").unwrap();
+        assert!(is_safe_repo_root(&dir), "deberia aceptar carpeta con fuentes");
+
+        let parent = std::env::temp_dir().join(format!("kaede-parent-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(parent.join("sub")).unwrap();
+        assert!(!is_safe_repo_root(&parent), "un padre de solo subdirectorios no");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&parent);
     }
 }

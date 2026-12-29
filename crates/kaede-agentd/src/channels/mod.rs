@@ -391,6 +391,13 @@ pub fn parse_control_command(text: &str) -> Option<ControlCommand> {
         "/model" if !arg.is_empty() => Some(ControlCommand::SetModel {
             model: arg.to_string(),
         }),
+        "/reasoning" | "/effort" => Some(ControlCommand::SetReasoning {
+            effort: if arg.is_empty() {
+                None
+            } else {
+                Some(arg.to_string())
+            },
+        }),
         "/mode" => {
             let mode = match arg.to_lowercase().as_str() {
                 "plan" | "readonly" | "ro" => SessionMode::Plan,

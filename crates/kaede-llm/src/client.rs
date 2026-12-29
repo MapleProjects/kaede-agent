@@ -1,4 +1,9 @@
 use crate::cache::{ResponseCache, cache_key};
+use crate::reasoning::{
+    ModelReasoningCaps, REASONING_EFFORT_LADDER, ReasoningParamStyle, caps_from_model_entry,
+    highest_non_none, is_reasoning_param_error, ladder_from_ceiling, normalized_reasoning_effort,
+    parse_allowed_efforts_from_error, parse_warning_served_effort,
+};
 use crate::types::{ChatMessage, CompletionRequest, CompletionResult, ToolDefinition};
 use anyhow::{Context, bail};
 use futures::StreamExt;
@@ -6,10 +11,10 @@ use kaede_core::config::{CacheConfig, ProviderConfig};
 use kaede_core::protocol::{ToolCallRecord, UsageMetrics};
 use reqwest::Client;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, RwLock};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Notify, mpsc};
 
 /// Cancellation handle allowing active turn redirection or `/abort` to interrupt in-flight LLM HTTP calls immediately.
@@ -72,6 +77,8 @@ pub struct LlmClient {
     /// Exact-match response cache. Always on: it is a core feature of the agent,
     /// not an opt-in extra.
     cache: Arc<ResponseCache>,
+    /// Per-model reasoning capabilities detected dynamically from the API.
+    reasoning_caps: Arc<RwLock<HashMap<String, ModelReasoningCaps>>>,
 }
 
 #[derive(Clone)]
@@ -133,6 +140,7 @@ impl LlmClient {
             endpoints,
             timeout,
             cache: Arc::new(ResponseCache::new(cache_cfg, cache_path)),
+            reasoning_caps: Arc::new(RwLock::new(HashMap::new())),
         })
     }
 
@@ -143,6 +151,356 @@ impl LlmClient {
 
     pub fn primary_model(&self) -> &str {
         &self.endpoints[0].default_model
+    }
+
+    /// Retrieve cached reasoning capabilities for `model`, if any.
+    pub fn get_reasoning_caps(&self, model: &str) -> Option<ModelReasoningCaps> {
+        self.reasoning_caps.read().ok()?.get(model).cloned()
+    }
+
+    /// Store reasoning capabilities for `model` in the client cache.
+    pub fn set_reasoning_caps(&self, caps: ModelReasoningCaps) {
+        if let Ok(mut guard) = self.reasoning_caps.write() {
+            guard.insert(caps.model.clone(), caps);
+        }
+    }
+
+    /// Remove cached reasoning capabilities for `model` so the next check re-probes the API.
+    pub fn invalidate_reasoning_caps(&self, model: &str) {
+        if let Ok(mut guard) = self.reasoning_caps.write() {
+            guard.remove(model);
+        }
+    }
+
+    /// Bulk-load previously persisted reasoning capabilities.
+    pub fn load_reasoning_caps_map(&self, map: HashMap<String, ModelReasoningCaps>) {
+        if let Ok(mut guard) = self.reasoning_caps.write() {
+            guard.extend(map);
+        }
+    }
+
+    /// Snapshot all cached reasoning capabilities for persistence.
+    pub fn export_reasoning_caps_map(&self) -> HashMap<String, ModelReasoningCaps> {
+        self.reasoning_caps
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Preferred wire format for `model` based on detected capabilities.
+    pub fn reasoning_param_style(&self, model: &str) -> ReasoningParamStyle {
+        self.get_reasoning_caps(model)
+            .map(|c| c.param_style)
+            .unwrap_or(ReasoningParamStyle::Nested)
+    }
+
+    /// True if the provider rejected `reasoning_content` on assistant input messages for `model`.
+    pub fn strips_reasoning_history(&self, model: &str) -> bool {
+        self.get_reasoning_caps(model)
+            .is_some_and(|c| c.strip_reasoning_history)
+    }
+
+    /// Remember that `model`'s API rejects `reasoning_content` on input assistant messages.
+    pub fn mark_strip_reasoning_history(&self, model: &str) {
+        let now = now_unix_secs();
+        if let Ok(mut guard) = self.reasoning_caps.write() {
+            let entry = guard
+                .entry(model.to_string())
+                .or_insert_with(|| ModelReasoningCaps::fallback(model, true, now, None));
+            entry.strip_reasoning_history = true;
+            entry.checked_at = now;
+        }
+    }
+
+    /// Dynamically detect the reasoning modes supported by `model` on the primary API.
+    ///
+    /// Queries `GET {base_url}/models` for capability and `supported_parameters`
+    /// metadata first, then probes from the highest tier (`max`) downward on
+    /// `/chat/completions` when the API does not enumerate effort values directly.
+    /// Probe calls always bypass the response cache.
+    pub async fn detect_reasoning_caps(
+        &self,
+        model: &str,
+        config_supports_reasoning: bool,
+    ) -> ModelReasoningCaps {
+        let now = now_unix_secs();
+        if !config_supports_reasoning {
+            let caps = ModelReasoningCaps::fallback(model, false, now, Some("disabled in config".into()));
+            self.set_reasoning_caps(caps.clone());
+            return caps;
+        }
+        let ep = &self.endpoints[0];
+        let mut meta_supports: Option<bool> = None;
+        let mut param_style = ReasoningParamStyle::Nested;
+        let mut explicit_enum: Option<Vec<String>> = None;
+
+        // 1. Inspect live `/models` metadata (short timeout, never fatal).
+        if let Ok(Some(entry)) = self.fetch_model_metadata(ep, model).await {
+            let (sup, style, enum_vals) = caps_from_model_entry(&entry);
+            meta_supports = sup;
+            param_style = style;
+            explicit_enum = enum_vals;
+        }
+
+        if meta_supports == Some(false) {
+            let caps = ModelReasoningCaps {
+                model: model.to_string(),
+                supports_reasoning: false,
+                param_style: ReasoningParamStyle::None,
+                supported_efforts: Vec::new(),
+                highest_effort: None,
+                source: "api-metadata".to_string(),
+                checked_at: now,
+                note: Some("API /models reports reasoning=false".to_string()),
+                strip_reasoning_history: false,
+            };
+            self.set_reasoning_caps(caps.clone());
+            return caps;
+        }
+
+        if let Some(efforts) = explicit_enum
+            && let Some(highest) = highest_non_none(&efforts)
+        {
+            let caps = ModelReasoningCaps {
+                model: model.to_string(),
+                supports_reasoning: true,
+                param_style,
+                supported_efforts: efforts,
+                highest_effort: Some(highest),
+                source: "api-enum".to_string(),
+                checked_at: now,
+                note: None,
+                strip_reasoning_history: false,
+            };
+            self.set_reasoning_caps(caps.clone());
+            return caps;
+        }
+
+        // 2. Live descending probe (`max` -> `xhigh` -> `high` -> `medium` -> `low` -> `minimal`).
+        let mut note: Option<String> = None;
+        let mut probe_style = if param_style == ReasoningParamStyle::None {
+            ReasoningParamStyle::Nested
+        } else {
+            param_style
+        };
+        let mut tried_alt_style = false;
+        let mut idx = 0usize;
+        let candidates: Vec<&str> = REASONING_EFFORT_LADDER
+            .iter()
+            .copied()
+            .filter(|&e| e != "none")
+            .collect();
+
+        while idx < candidates.len() {
+            let effort = candidates[idx];
+            match self.probe_reasoning_effort(ep, model, effort, probe_style).await {
+                ProbeOutcome::Accepted { warning } => {
+                    let effective = warning
+                        .as_deref()
+                        .and_then(parse_warning_served_effort)
+                        .unwrap_or_else(|| effort.to_string());
+                    let supported = ladder_from_ceiling(&effective);
+                    let caps = ModelReasoningCaps {
+                        model: model.to_string(),
+                        supports_reasoning: true,
+                        param_style: probe_style,
+                        supported_efforts: supported,
+                        highest_effort: Some(effective),
+                        source: if meta_supports.is_some() {
+                            "api+probe".to_string()
+                        } else {
+                            "probe".to_string()
+                        },
+                        checked_at: now,
+                        note: warning,
+                        strip_reasoning_history: false,
+                    };
+                    self.set_reasoning_caps(caps.clone());
+                    return caps;
+                }
+                ProbeOutcome::Rejected { body } => {
+                    let lower = body.to_ascii_lowercase();
+                    // If the API rejected the wrapper field itself, try the alias once.
+                    if !tried_alt_style
+                        && (lower.contains("unknown field")
+                            || lower.contains("unrecognized")
+                            || lower.contains("extra_forbidden")
+                            || (probe_style == ReasoningParamStyle::Nested
+                                && lower.contains("reasoning")
+                                && !lower.contains("effort")))
+                    {
+                        tried_alt_style = true;
+                        probe_style = match probe_style {
+                            ReasoningParamStyle::Nested => ReasoningParamStyle::TopLevel,
+                            ReasoningParamStyle::TopLevel => ReasoningParamStyle::Nested,
+                            ReasoningParamStyle::None => ReasoningParamStyle::TopLevel,
+                        };
+                        continue;
+                    }
+                    let allowed = parse_allowed_efforts_from_error(&body);
+                    if let Some(highest) = highest_non_none(&allowed) {
+                        let caps = ModelReasoningCaps {
+                            model: model.to_string(),
+                            supports_reasoning: true,
+                            param_style: probe_style,
+                            supported_efforts: allowed,
+                            highest_effort: Some(highest),
+                            source: "api+probe-enum".to_string(),
+                            checked_at: now,
+                            note: Some(format!("rejected '{effort}': {}", clip_inline(&body, 120))),
+                            strip_reasoning_history: false,
+                        };
+                        self.set_reasoning_caps(caps.clone());
+                        return caps;
+                    }
+                    note = Some(format!("rejected '{effort}': {}", clip_inline(&body, 120)));
+                    idx += 1;
+                }
+                ProbeOutcome::TransientError(err) => {
+                    let caps = ModelReasoningCaps::fallback(
+                        model,
+                        true,
+                        now,
+                        Some(format!("probe unavailable ({}); using safe default high", clip_inline(&err, 100))),
+                    );
+                    self.set_reasoning_caps(caps.clone());
+                    return caps;
+                }
+            }
+        }
+
+        // Every effort rejected with HTTP 400/422: treat as no portable effort param.
+        let caps = ModelReasoningCaps {
+            model: model.to_string(),
+            supports_reasoning: meta_supports.unwrap_or(false),
+            param_style: ReasoningParamStyle::None,
+            supported_efforts: Vec::new(),
+            highest_effort: None,
+            source: "api+probe".to_string(),
+            checked_at: now,
+            note,
+            strip_reasoning_history: false,
+        };
+        self.set_reasoning_caps(caps.clone());
+        caps
+    }
+
+    async fn fetch_model_metadata(&self, ep: &EndpointSpec, model: &str) -> anyhow::Result<Option<Value>> {
+        let url = format!("{}/models", ep.base_url);
+        let mut builder = self
+            .client
+            .get(&url)
+            .header("User-Agent", "kaede-agent/0.1")
+            .timeout(Duration::from_secs(10));
+        if !ep.api_key.is_empty() {
+            builder = builder.bearer_auth(&ep.api_key);
+        }
+        let resp = builder.send().await?;
+        if !resp.status().is_success() {
+            return Ok(None);
+        }
+        let json: Value = resp.json().await?;
+        let items = json
+            .get("data")
+            .or_else(|| json.get("models"))
+            .and_then(Value::as_array);
+        let Some(items) = items else {
+            return Ok(None);
+        };
+        Ok(items
+            .iter()
+            .find(|item| item.get("id").and_then(Value::as_str) == Some(model))
+            .cloned())
+    }
+
+    async fn probe_reasoning_effort(
+        &self,
+        ep: &EndpointSpec,
+        model: &str,
+        effort: &str,
+        style: ReasoningParamStyle,
+    ) -> ProbeOutcome {
+        let url = format!("{}/chat/completions", ep.base_url);
+        let mut body = json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "ok"}],
+            "temperature": 0.0,
+            "max_tokens": 16,
+            "stream": false
+        });
+        match style {
+            ReasoningParamStyle::Nested => body["reasoning"] = json!({ "effort": effort }),
+            ReasoningParamStyle::TopLevel => body["reasoning_effort"] = json!(effort),
+            ReasoningParamStyle::None => {}
+        }
+        let mut builder = self
+            .client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("User-Agent", "kaede-agent/0.1")
+            .timeout(Duration::from_secs(15))
+            .json(&body);
+        if !ep.api_key.is_empty() {
+            builder = builder.bearer_auth(&ep.api_key);
+        }
+        let resp = match builder.send().await {
+            Ok(r) => r,
+            Err(err) => return ProbeOutcome::TransientError(err.to_string()),
+        };
+        let status = resp.status();
+        let warning = resp
+            .headers()
+            .get("x-ci-warning")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        if status.is_success() {
+            // Drain body cleanly so the HTTP connection can return to the pool.
+            let _ = resp.bytes().await;
+            return ProbeOutcome::Accepted { warning };
+        }
+        let text = resp.text().await.unwrap_or_default();
+        if status.as_u16() == 400 || status.as_u16() == 422 || is_reasoning_param_error(&format!("{status}: {text}")) {
+            ProbeOutcome::Rejected { body: text }
+        } else {
+            ProbeOutcome::TransientError(format!("HTTP {status}: {text}"))
+        }
+    }
+
+    fn record_warning_downgrade(&self, model: &str, requested: Option<&str>, warning: &str) {
+        let Some(served) = parse_warning_served_effort(warning) else {
+            return;
+        };
+        tracing::warn!(
+            model = %model,
+            requested = ?requested,
+            served = %served,
+            warning = %warning,
+            "gateway downgraded reasoning effort"
+        );
+        let now = now_unix_secs();
+        if let Ok(mut guard) = self.reasoning_caps.write() {
+            let entry = guard.entry(model.to_string()).or_insert_with(|| ModelReasoningCaps {
+                model: model.to_string(),
+                supports_reasoning: true,
+                param_style: ReasoningParamStyle::Nested,
+                supported_efforts: ladder_from_ceiling(&served),
+                highest_effort: Some(served.clone()),
+                source: "warning-header".to_string(),
+                checked_at: now,
+                note: Some(warning.to_string()),
+                strip_reasoning_history: false,
+            });
+            // Only lower highest_effort if the requested effort was supposed to be higher.
+            if let Some(req_eff) = requested.and_then(normalized_reasoning_effort)
+                && req_eff != served
+                && req_eff == entry.highest_effort.as_deref().unwrap_or("")
+            {
+                entry.highest_effort = Some(served.clone());
+                entry.supported_efforts = ladder_from_ceiling(&served);
+            }
+            entry.note = Some(warning.to_string());
+            entry.checked_at = now;
+        }
     }
 
     /// Stream chat completions, retrying transient upstream 429/5xx errors with exponential backoff.
@@ -338,13 +696,15 @@ impl LlmClient {
         } else {
             req.model.as_str()
         };
-        let payload = build_payload_with_reasoning(
+        let style = self.reasoning_param_style(model);
+        let payload = build_payload_with_reasoning_style(
             model,
             &req.messages,
             &req.tools,
             req.temperature,
             req.max_tokens,
             req.reasoning_effort.as_deref(),
+            style,
         );
         Some(cache_key(&payload))
     }
@@ -358,13 +718,15 @@ impl LlmClient {
         cancel: Option<&CancelSignal>,
     ) -> anyhow::Result<StreamOutcome> {
         let url = format!("{}/chat/completions", ep.base_url);
-        let payload = build_payload_with_reasoning(
+        let style = self.reasoning_param_style(model);
+        let payload = build_payload_with_reasoning_style(
             model,
             &req.messages,
             &req.tools,
             req.temperature,
             req.max_tokens,
             req.reasoning_effort.as_deref(),
+            style,
         );
 
         let mut builder = self
@@ -399,6 +761,14 @@ impl LlmClient {
                 bail!("provider {} returned {status} (retry_after={secs}s): {text}", ep.name);
             }
             bail!("provider {} returned {status}: {text}", ep.name);
+        }
+
+        if let Some(warn_hdr) = resp
+            .headers()
+            .get("x-ci-warning")
+            .and_then(|v| v.to_str().ok())
+        {
+            self.record_warning_downgrade(model, req.reasoning_effort.as_deref(), warn_hdr);
         }
 
         let mut stream = resp.bytes_stream();
@@ -542,15 +912,22 @@ fn is_transient_llm_error(err: &anyhow::Error) -> bool {
         || s.contains("stream chunk error")
 }
 
-pub fn normalized_reasoning_effort(raw: &str) -> Option<&'static str> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "minimal" => Some("minimal"),
-        "low" => Some("low"),
-        "medium" => Some("medium"),
-        "high" => Some("high"),
-        "xhigh" => Some("xhigh"),
-        _ => None,
-    }
+enum ProbeOutcome {
+    Accepted { warning: Option<String> },
+    Rejected { body: String },
+    TransientError(String),
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn clip_inline(s: &str, max_chars: usize) -> String {
+    let single = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    single.chars().take(max_chars).collect()
 }
 
 pub fn build_payload(
@@ -571,6 +948,26 @@ pub fn build_payload_with_reasoning(
     max_tokens: u32,
     reasoning_effort: Option<&str>,
 ) -> Value {
+    build_payload_with_reasoning_style(
+        model,
+        messages,
+        tools,
+        temperature,
+        max_tokens,
+        reasoning_effort,
+        ReasoningParamStyle::Nested,
+    )
+}
+
+pub fn build_payload_with_reasoning_style(
+    model: &str,
+    messages: &[ChatMessage],
+    tools: &[ToolDefinition],
+    temperature: f32,
+    max_tokens: u32,
+    reasoning_effort: Option<&str>,
+    style: ReasoningParamStyle,
+) -> Value {
     let mut body = json!({
         "model": model,
         "messages": messages,
@@ -580,7 +977,11 @@ pub fn build_payload_with_reasoning(
         "stream_options": { "include_usage": true }
     });
     if let Some(effort) = reasoning_effort.and_then(normalized_reasoning_effort) {
-        body["reasoning"] = json!({ "effort": effort });
+        match style {
+            ReasoningParamStyle::Nested => body["reasoning"] = json!({ "effort": effort }),
+            ReasoningParamStyle::TopLevel => body["reasoning_effort"] = json!(effort),
+            ReasoningParamStyle::None => {}
+        }
     }
     if !tools.is_empty() {
         body["tools"] = json!(tools);
@@ -787,8 +1188,134 @@ mod tests {
 
         let hi = build_payload_with_reasoning("m", &[], &[], 0.2, 1000, Some("HIGH"));
         assert_eq!(hi["reasoning"], json!({"effort": "high"}));
+        let max = build_payload_with_reasoning("m", &[], &[], 0.2, 1000, Some("max"));
+        assert_eq!(max["reasoning"], json!({"effort": "max"}));
+        let top = build_payload_with_reasoning_style(
+            "m",
+            &[],
+            &[],
+            0.2,
+            1000,
+            Some("xhigh"),
+            ReasoningParamStyle::TopLevel,
+        );
+        assert_eq!(top["reasoning_effort"], json!("xhigh"));
+        assert!(top.get("reasoning").is_none());
         let invalid = build_payload_with_reasoning("m", &[], &[], 0.2, 1000, Some("turbo"));
         assert!(invalid.get("reasoning").is_none());
+    }
+
+    #[tokio::test]
+    async fn detect_reasoning_caps_steps_down_on_400_and_honors_warning_header() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut raw_bytes = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw_bytes.extend_from_slice(&chunk[..n]);
+                        if let Some(hdr_end) = raw_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let hdr = String::from_utf8_lossy(&raw_bytes[..hdr_end]);
+                            let content_len: usize = hdr
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        v.trim().parse().ok()
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(0);
+                            if raw_bytes.len() >= hdr_end + 4 + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let raw = String::from_utf8_lossy(&raw_bytes).to_string();
+                    if raw.starts_with("GET /models") {
+                        let body = json!({
+                            "data": [
+                                {
+                                    "id": "m-step",
+                                    "capabilities": { "reasoning": true },
+                                    "supported_parameters": { "/v1/chat/completions": ["reasoning"] }
+                                },
+                                {
+                                    "id": "m-warn",
+                                    "capabilities": { "reasoning": true },
+                                    "supported_parameters": { "/v1/chat/completions": ["reasoning_effort"] }
+                                }
+                            ]
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if raw.contains("\"m-step\"") && raw.contains("\"max\"") {
+                        let body = json!({"error":{"message":"unsupported effort max"}}).to_string();
+                        let resp = format!(
+                            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if raw.contains("\"m-warn\"") {
+                        let body = json!({"choices":[{"message":{"content":"ok"}}]}).to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-ci-warning: reasoning_effort max is served as high\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let body = json!({"choices":[{"message":{"content":"ok"}}]}).to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                    let _ = sock.flush().await;
+                });
+            }
+        });
+
+        let cfg = ProviderConfig {
+            name: "mock".into(),
+            base_url: format!("http://{addr}"),
+            api_key: "test".into(),
+            api_key_env: "".into(),
+            model: "m-step".into(),
+            ..ProviderConfig::default()
+        };
+        let client = LlmClient::new(&cfg, "test".into(), Vec::new()).unwrap();
+
+        let step_caps = client.detect_reasoning_caps("m-step", true).await;
+        assert!(step_caps.supports_reasoning);
+        assert_eq!(step_caps.param_style, ReasoningParamStyle::Nested);
+        assert_eq!(step_caps.highest_effort.as_deref(), Some("xhigh"));
+
+        let warn_caps = client.detect_reasoning_caps("m-warn", true).await;
+        assert_eq!(warn_caps.param_style, ReasoningParamStyle::TopLevel);
+        assert_eq!(warn_caps.highest_effort.as_deref(), Some("high"));
+        assert!(warn_caps.note.unwrap_or_default().contains("served as high"));
     }
 
     #[test]

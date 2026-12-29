@@ -69,6 +69,7 @@ const SLASH_HINTS: &[(&str, &str)] = &[
     ("/btw", "Ask a quick side question without mutating session"),
     ("/copy", "Copy the latest Kaede response to clipboard"),
     ("/model", "Switch active model (/model <id>)"),
+    ("/reasoning", "Global reasoning effort (/reasoning [auto|max|xhigh|high|medium|low|minimal|none|detect])"),
     ("/cwd", "Change workspace directory (/cwd <dir>)"),
     ("/rename", "Rename current session (/rename <title>)"),
     ("/route", "all | origin | telegram | discord | whatsapp | tui"),
@@ -2255,7 +2256,7 @@ async fn tui_loop(
                                 if let Some((cmd, _)) = slash_matches.get(state.slash_idx) {
                                     let needs_arg = matches!(
                                         *cmd,
-                                        "/resume" | "/plan" | "/mode" | "/cwd" | "/model" | "/rename" | "/route" | "/btw" | "/rewind"
+                                        "/resume" | "/plan" | "/mode" | "/cwd" | "/model" | "/reasoning" | "/rename" | "/route" | "/btw" | "/rewind"
                                     );
                                     state.set_input(if needs_arg {
                                         format!("{cmd} ")
@@ -3151,6 +3152,13 @@ fn parse_tui_command(text: &str, current_session: &mut String) -> Option<Control
         }),
         "/model" if !arg.is_empty() => Some(ControlCommand::SetModel {
             model: arg.to_string(),
+        }),
+        "/reasoning" | "/effort" => Some(ControlCommand::SetReasoning {
+            effort: if arg.is_empty() {
+                None
+            } else {
+                Some(arg.to_string())
+            },
         }),
         "/mode" => {
             let mode = match arg.to_lowercase().as_str() {

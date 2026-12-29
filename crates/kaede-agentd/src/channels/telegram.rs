@@ -1763,6 +1763,7 @@ async fn register_bot_commands(http: &Client, base: &str) {
         { "command": "tasks", "description": "Ver checklist, subagentes y tareas activas" },
         { "command": "mode", "description": "Cambiar modo build o plan" },
         { "command": "model", "description": "Cambiar el modelo de la sesión" },
+        { "command": "reasoning", "description": "Ver o cambiar el reasoning global (auto|max|...|none|detect)" },
         { "command": "cwd", "description": "Cambiar directorio de trabajo" },
         { "command": "route", "description": "Cambiar entrega en vivo (all, tui, telegram)" },
         { "command": "rename", "description": "Renombrar la sesión actual" },
@@ -2676,6 +2677,7 @@ async fn handle_telegram_slash_command(
                      <b>Título:</b> {}\n\
                      <b>Modo:</b> <code>{}</code>\n\
                      <b>Modelo:</b> <code>{}</code>\n\
+                     <b>Reasoning:</b> <code>{}</code> (efectivo: <code>{}</code>)\n\
                      <b>Directorio:</b> <code>{}</code>\n\
                      <b>Ruta en vivo:</b> <code>{:?}</code>\n\
                      <b>Mensajes:</b> {} · <b>Checklist:</b> {}/{}\n\
@@ -2686,6 +2688,11 @@ async fn handle_telegram_slash_command(
                     escape_html_text(&s.title),
                     escape_html_text(s.mode.as_str()),
                     escape_html_text(&s.model),
+                    escape_html_text(&app.active_reasoning_setting()),
+                    escape_html_text(
+                        &app.current_effective_reasoning_sync(&s.model)
+                            .unwrap_or_else(|| "ninguno".to_string())
+                    ),
                     escape_html_text(&s.cwd),
                     s.route,
                     s.message_count,
@@ -2900,6 +2907,7 @@ fn format_help_html() -> String {
      • <code>/tasks</code> — Checklist vivo, subagentes y procesos\n\
      • <code>/mode &lt;build|plan&gt;</code> — Alternar entre Build y Plan (solo lectura)\n\
      • <code>/model &lt;id&gt;</code> — Cambiar modelo activo\n\
+     • <code>/reasoning [auto|max|xhigh|high|medium|low|minimal|none|detect]</code> — Reasoning global en caliente\n\
      • <code>/cwd &lt;ruta&gt;</code> — Cambiar directorio de trabajo\n\
      • <code>/route &lt;all|origin|tui|telegram|discord|whatsapp&gt;</code> — Entrega en vivo\n\
      • <code>/btw &lt;pregunta&gt;</code> — Pregunta rápida aparte\n\
@@ -2925,6 +2933,10 @@ fn format_command_reply_html(cmd: &ControlCommand, raw_reply: &str) -> String {
         ControlCommand::SetModel { model } => {
             format!("Modelo cambiado a <code>{}</code>", escape_html_text(model))
         }
+        ControlCommand::SetReasoning { .. } => format!(
+            "<b>Reasoning global</b>\n<pre>{}</pre>",
+            escape_html_text(raw_reply)
+        ),
         ControlCommand::SetMode { mode } => {
             format!("Modo cambiado a <code>{}</code>", escape_html_text(mode.as_str()))
         }

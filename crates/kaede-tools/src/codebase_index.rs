@@ -6,7 +6,7 @@
 
 use crate::codebase_engine::{
     CodebaseEngine, Symbol, file_sha256, is_ignored_dir, is_indexable, is_safe_repo_root,
-    language_breakdown, project_name_for,
+    is_vendored_dir, language_breakdown, project_name_for,
 };
 use crate::codebase_extract;
 use anyhow::{Context, Result, bail};
@@ -20,6 +20,7 @@ pub struct IndexReport {
     pub files_scanned: usize,
     pub files_indexed: usize,
     pub files_skipped: usize,
+    pub files_pruned: usize,
     pub symbols: usize,
     pub relations: usize,
     pub elapsed_ms: u128,
@@ -27,7 +28,16 @@ pub struct IndexReport {
 }
 
 /// Recorre un repo y devuelve los ficheros indexables.
+///
+/// `include_vendored` decide si se entra en `third_party/`, `_deps/`,
+/// `build-*`, etc. Por defecto no: ese código no es el proyecto y en repos
+/// reales supone la mayor parte del grafo.
 pub fn collect_files(root: &Path, max_files: usize) -> Vec<PathBuf> {
+    collect_files_with(root, max_files, false)
+}
+
+/// Igual que `collect_files`, con control explícito del código vendored.
+pub fn collect_files_with(root: &Path, max_files: usize, include_vendored: bool) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
 
@@ -43,7 +53,10 @@ pub fn collect_files(root: &Path, max_files: usize) -> Vec<PathBuf> {
             let Ok(ft) = entry.file_type() else { continue };
             if ft.is_dir() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if !is_ignored_dir(&name) && !name.starts_with('.') {
+                if !is_ignored_dir(&name)
+                    && !name.starts_with('.')
+                    && (include_vendored || !is_vendored_dir(&name))
+                {
                     stack.push(path);
                 }
             } else if ft.is_file() && is_indexable(&path) {
@@ -65,6 +78,17 @@ pub fn index_repository(
     project_override: Option<&str>,
     max_files: usize,
 ) -> Result<IndexReport> {
+    index_repository_with(engine, root, project_override, max_files, false)
+}
+
+/// Igual que `index_repository`, con control del código vendored.
+pub fn index_repository_with(
+    engine: &mut CodebaseEngine,
+    root: &Path,
+    project_override: Option<&str>,
+    max_files: usize,
+    include_vendored: bool,
+) -> Result<IndexReport> {
     let started = std::time::Instant::now();
     let root = root
         .canonicalize()
@@ -84,7 +108,7 @@ pub fn index_repository(
 
     engine.upsert_project(&project, &root)?;
 
-    let files = collect_files(&root, max_files);
+    let files = collect_files_with(&root, max_files, include_vendored);
     let files_scanned = files.len();
     let mut files_indexed = 0usize;
     let mut files_skipped = 0usize;
@@ -148,12 +172,36 @@ pub fn index_repository(
         .collect();
     languages.sort_by(|a, b| b.1.cmp(&a.1));
 
+    // Purga: el indexado incremental solo añade y actualiza, así que un fichero
+    // borrado o que deja de recorrerse (p.ej. al excluir código vendored) se
+    // quedaría en el grafo para siempre. Se comparan los ficheros vistos ahora
+    // con los que el grafo tiene y se borran los que ya no están.
+    let seen: std::collections::HashSet<String> = files
+        .iter()
+        .filter_map(|abs| {
+            abs.strip_prefix(&root)
+                .ok()
+                .map(|p| p.to_string_lossy().to_string())
+        })
+        .collect();
+    let mut files_pruned = 0usize;
+    for rel in engine.file_paths(&project)? {
+        if !seen.contains(&rel) {
+            engine.clear_file(&project, &rel)?;
+            files_pruned += 1;
+        }
+    }
+    if files_pruned > 0 {
+        engine.rebuild_fts()?;
+    }
+
     Ok(IndexReport {
         project,
         root: root.display().to_string(),
         files_scanned,
         files_indexed,
         files_skipped,
+        files_pruned,
         symbols: total_symbols,
         relations: total_relations,
         elapsed_ms: started.elapsed().as_millis(),
@@ -171,7 +219,7 @@ pub fn format_report(r: &IndexReport) -> String {
         .collect();
     format!(
         "Indexado '{project}' en {ms}ms\n\
-         Ficheros: {scanned} escaneados, {indexed} indexados, {skipped} sin cambios\n\
+         Ficheros: {scanned} escaneados, {indexed} indexados, {skipped} sin cambios, {pruned} purgados\n\
          Grafo: {symbols} símbolos, {relations} relaciones\n\
          Lenguajes: {langs}\n\
          Raíz: {root}",
@@ -180,6 +228,7 @@ pub fn format_report(r: &IndexReport) -> String {
         scanned = r.files_scanned,
         indexed = r.files_indexed,
         skipped = r.files_skipped,
+        pruned = r.files_pruned,
         symbols = r.symbols,
         relations = r.relations,
         langs = if langs.is_empty() {
@@ -237,6 +286,11 @@ pub fn architecture_summary(
 }
 
 /// Formatea resultados de búsqueda de forma compacta.
+///
+/// Una línea por hit: `nombre [Label] ruta:inicio-fin — firma`. El
+/// `qualified_name` solo se imprime cuando aporta algo (difiere del nombre),
+/// porque en el 90% de los casos es `ruta::nombre` y repetirlo duplica el
+/// coste en tokens de cada búsqueda.
 pub fn format_hits(hits: &[crate::codebase_engine::SearchHit], limit: usize) -> String {
     if hits.is_empty() {
         return "Sin resultados en el grafo. Prueba otros términos o indexa el repo con `index_repository`.".to_string();
@@ -246,15 +300,52 @@ pub fn format_hits(hits: &[crate::codebase_engine::SearchHit], limit: usize) -> 
         let sig = if h.signature.is_empty() {
             String::new()
         } else {
-            format!(" — {}", clip(&h.signature, 90))
+            format!(" — {}", clip(&h.signature, 70))
         };
         out.push_str(&format!(
-            "{} [{}] {}:{}-{}{}\n  {}\n",
-            h.name, h.label, h.file_path, h.start_line, h.end_line, sig, h.qualified_name
+            "{} [{}] {}:{}-{}{}\n",
+            h.name, h.label, h.file_path, h.start_line, h.end_line, sig
         ));
+        if h.qualified_name != h.name && !h.qualified_name.ends_with(&format!("::{name}", name = h.name)) {
+            out.push_str(&format!("  qn: {}\n", h.qualified_name));
+        }
     }
     if hits.len() > limit {
         out.push_str(&format!("\n(+{} más)", hits.len() - limit));
+    }
+    out
+}
+
+/// Formatea la lista de símbolos de un fichero (una línea por símbolo).
+///
+/// Cuando dos símbolos comparten nombre (típico: métodos `label`/`icon` de dos
+/// enums distintos en el mismo fichero) se añade el `qualified_name` para poder
+/// distinguirlos; si no hay colisión no se imprime, para no gastar tokens.
+pub fn format_file_symbols(file: &str, hits: &[crate::codebase_engine::SearchHit], limit: usize) -> String {
+    let real: Vec<&crate::codebase_engine::SearchHit> =
+        hits.iter().filter(|h| h.label != "File").collect();
+    if real.is_empty() {
+        return format!("{file}: sin símbolos en el grafo (¿fichero no indexado o lenguaje sin extractor?)");
+    }
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for h in &real {
+        *counts.entry(h.name.as_str()).or_insert(0) += 1;
+    }
+    let mut out = format!("{file} — {} símbolos\n", real.len());
+    for h in real.iter().take(limit) {
+        let dup = counts.get(h.name.as_str()).copied().unwrap_or(0) > 1;
+        let extra = if dup {
+            format!("  ({})", h.qualified_name)
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "  {:>5}-{:<5} {:<10} {}{}\n",
+            h.start_line, h.end_line, h.label, h.name, extra
+        ));
+    }
+    if real.len() > limit {
+        out.push_str(&format!("  … (+{} más; sube `limit`)\n", real.len() - limit));
     }
     out
 }
@@ -331,6 +422,36 @@ mod tests {
     }
 
     #[test]
+    fn reindex_prunes_files_that_are_no_longer_walked() {
+        let dir = temp_repo("prune");
+        std::fs::write(dir.join("src/a.rs"), "pub fn one() {}\n").unwrap();
+        std::fs::create_dir_all(dir.join("third_party/lib")).unwrap();
+        std::fs::write(dir.join("third_party/lib/v.rs"), "pub fn vendored() {}\n").unwrap();
+
+        let mut engine = CodebaseEngine::open_memory().unwrap();
+        // Primera pasada incluyendo vendored: el símbolo entra en el grafo.
+        index_repository_with(&mut engine, &dir, Some("prune"), 1000, true).unwrap();
+        assert!(
+            engine.search("prune", "vendored", None, 10).unwrap().iter().any(|h| h.name == "vendored"),
+            "vendored deberia estar indexado"
+        );
+
+        // Segunda pasada por defecto: el fichero vendored deja de recorrerse y se purga.
+        let report = index_repository(&mut engine, &dir, Some("prune"), 1000).unwrap();
+        assert!(report.files_pruned >= 1, "deberia purgar el fichero vendored: {report:?}");
+        assert!(
+            !engine.search("prune", "vendored", None, 10).unwrap().iter().any(|h| h.name == "vendored"),
+            "vendored no deberia seguir en el grafo"
+        );
+        assert!(
+            engine.search("prune", "one", None, 10).unwrap().iter().any(|h| h.name == "one"),
+            "el codigo propio debe seguir"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn rejects_non_repo_paths() {
         let mut engine = CodebaseEngine::open_memory().unwrap();
         let err = index_repository(&mut engine, Path::new("/tmp"), None, 100).unwrap_err();
@@ -351,6 +472,34 @@ mod tests {
             .collect();
         assert!(names.contains(&"keep.rs".to_string()), "{names:?}");
         assert!(!names.contains(&"junk.rs".to_string()), "target no debe indexarse");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vendored_code_is_excluded_unless_requested() {
+        let dir = temp_repo("vendored");
+        std::fs::create_dir_all(dir.join("third_party/lib")).unwrap();
+        std::fs::create_dir_all(dir.join("build-sync/_deps/x")).unwrap();
+        std::fs::write(dir.join("third_party/lib/vendored.rs"), "pub fn v() {}").unwrap();
+        std::fs::write(dir.join("build-sync/_deps/x/dep.rs"), "pub fn d() {}").unwrap();
+        std::fs::write(dir.join("src/own.rs"), "pub fn own() {}").unwrap();
+
+        let names = |files: Vec<PathBuf>| -> Vec<String> {
+            files
+                .iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+                .collect()
+        };
+
+        let default = names(collect_files(&dir, 1000));
+        assert!(default.contains(&"own.rs".to_string()), "{default:?}");
+        assert!(!default.contains(&"vendored.rs".to_string()), "{default:?}");
+        assert!(!default.contains(&"dep.rs".to_string()), "{default:?}");
+
+        let with_vendored = names(collect_files_with(&dir, 1000, true));
+        assert!(with_vendored.contains(&"vendored.rs".to_string()), "{with_vendored:?}");
+        assert!(with_vendored.contains(&"dep.rs".to_string()), "{with_vendored:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
