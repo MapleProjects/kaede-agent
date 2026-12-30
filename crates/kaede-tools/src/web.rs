@@ -75,15 +75,25 @@ pub async fn web_fetch_with_options(
         let attempt = tokio::time::timeout(
             Duration::from_secs(35),
             Command::new(obscura_bin)
-                .args(["fetch", url])
+                .args(["fetch", "--dump", "markdown", url])
                 .output(),
         )
         .await;
         if let Ok(Ok(output)) = attempt
             && output.status.success()
         {
+            if output.stdout.len() > MAX_WEB_FETCH_BYTES {
+                bail!(
+                    "obscura fetch from {url} is {} bytes (exceeds {} MiB web_fetch cap); use web(action='download') to stream large files to disk.",
+                    output.stdout.len(),
+                    MAX_WEB_FETCH_BYTES / (1024 * 1024)
+                );
+            }
             let txt = String::from_utf8_lossy(&output.stdout).to_string();
             if !txt.trim().is_empty() {
+                if looks_like_raw_html(&txt) {
+                    return Ok(html_to_readable_text(&txt));
+                }
                 return Ok(txt);
             }
         }
@@ -146,6 +156,12 @@ pub async fn web_fetch_with_options(
         return Ok(body);
     }
     Ok(html_to_readable_text(&body))
+}
+
+fn looks_like_raw_html(body: &str) -> bool {
+    let head = body.trim_start();
+    let prefix: String = head.chars().take(64).collect::<String>().to_ascii_lowercase();
+    prefix.starts_with("<!doctype html") || prefix.starts_with("<html")
 }
 
 fn is_structured_or_plain_content(content_type: &str, body: &str) -> bool {

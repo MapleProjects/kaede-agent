@@ -809,6 +809,9 @@ impl LlmClient {
                     break 'sse;
                 }
                 if let Ok(val) = serde_json::from_str::<Value>(data) {
+                    if let Some(err_msg) = extract_sse_error(&val) {
+                        bail!("provider {} returned SSE error: {err_msg}", ep.name);
+                    }
                     apply_sse_frame(&val, &mut result, &mut tool_acc, observer);
                     if result.finish_reason == "degenerate_reasoning" {
                         break 'sse;
@@ -1022,6 +1025,48 @@ pub fn reasoning_is_degenerate(reasoning: &str) -> bool {
     let window = &lines[lines.len() - DEGENERATE_WINDOW..];
     let unique: std::collections::HashSet<&str> = window.iter().copied().collect();
     unique.len() * 100 / window.len() < DEGENERATE_UNIQUE_PCT
+}
+
+fn extract_sse_error(val: &Value) -> Option<String> {
+    let err = val.get("error").or_else(|| {
+        val.get("choices")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("error"))
+    })?;
+    if err.is_null() {
+        return None;
+    }
+    if let Some(s) = err.as_str() {
+        return Some(s.to_string());
+    }
+    let status = err.get("status").or_else(|| err.get("code")).and_then(|v| {
+        v.as_u64()
+            .map(|n| n.to_string())
+            .or_else(|| v.as_str().map(str::to_string))
+    });
+    let code = err.get("code").and_then(Value::as_str);
+    let err_type = err.get("type").and_then(Value::as_str);
+    let msg = err
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| err.to_string());
+    let mut parts = Vec::new();
+    if let Some(s) = status {
+        parts.push(format!("status={s}"));
+    }
+    if let Some(c) = code {
+        parts.push(format!("code={c}"));
+    }
+    if let Some(t) = err_type {
+        parts.push(format!("type={t}"));
+    }
+    if parts.is_empty() {
+        Some(msg)
+    } else {
+        Some(format!("{} ({}): {msg}", parts[0], parts[1..].join(", ")))
+    }
 }
 
 fn apply_sse_frame(
@@ -1547,5 +1592,59 @@ mod tests {
             }
             StreamOutcome::Completed(_) => panic!("expected cancellation"),
         }
+    }
+
+    #[tokio::test]
+    async fn sse_error_frame_is_extracted_and_fails_loudly() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = concat!(
+                ": processing\n\n",
+                "data: {\"error\":{\"type\":\"invalid_request_error\",\"code\":\"request_rejected\",\"message\":\"Every route rejected this request\",\"status\":400}}\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let cfg = ProviderConfig {
+            name: "mock-sse-err".to_string(),
+            base_url: format!("http://{addr}"),
+            api_key: String::new(),
+            api_key_env: String::new(),
+            model: "mock-model".to_string(),
+            timeout_secs: 10,
+            fallbacks: Vec::new(),
+            ..ProviderConfig::default()
+        };
+        let client = LlmClient::new(&cfg, "test".to_string(), Vec::new()).unwrap();
+        let req = CompletionRequest {
+            model: "mock-model".to_string(),
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: Some(crate::MessageContent::Text("hi".to_string())),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            }],
+            tools: Vec::new(),
+            temperature: 0.0,
+            max_tokens: 128,
+            reasoning_effort: None,
+        };
+
+        let err = client.stream_chat(&req, None).await.unwrap_err().to_string();
+        assert!(err.contains("SSE error"), "got: {err}");
+        assert!(err.contains("400"), "got: {err}");
+        assert!(err.contains("request_rejected"), "got: {err}");
     }
 }

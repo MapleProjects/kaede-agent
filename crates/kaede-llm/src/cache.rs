@@ -143,6 +143,13 @@ impl ResponseCache {
         if self.cfg.max_entries == 0 {
             return;
         }
+        if result.finish_reason == "degenerate_reasoning"
+            || (result.content.trim().is_empty()
+                && result.reasoning.trim().is_empty()
+                && result.tool_calls.is_empty())
+        {
+            return;
+        }
         if self.cfg.max_entry_bytes > 0 {
             let approx = result.content.len()
                 + result.reasoning.len()
@@ -348,10 +355,17 @@ fn now_secs() -> u64 {
 
 fn load_file(path: &Path) -> Option<HashMap<String, CacheEntry>> {
     let raw = std::fs::read_to_string(path).ok()?;
-    let file: CacheFile = serde_json::from_str(&raw).ok()?;
+    let mut file: CacheFile = serde_json::from_str(&raw).ok()?;
     if file.version != CACHE_FORMAT_VERSION {
         return None;
     }
+    file.entries.retain(|_, entry| {
+        let r = &entry.result;
+        r.finish_reason != "degenerate_reasoning"
+            && (!r.content.trim().is_empty()
+                || !r.reasoning.trim().is_empty()
+                || !r.tool_calls.is_empty())
+    });
     Some(file.entries)
 }
 
@@ -467,6 +481,21 @@ mod tests {
         let cache = ResponseCache::new(c, None);
         cache.put("k".to_string(), &answer("una respuesta larga"));
         assert!(cache.get("k").is_none());
+        assert_eq!(cache.stats().stores, 0);
+    }
+
+    #[test]
+    fn empty_and_degenerate_answers_are_not_cached() {
+        let cache = ResponseCache::new(cfg(), None);
+        cache.put("empty".to_string(), &CompletionResult::default());
+        let deg = CompletionResult {
+            reasoning: "repeat".to_string(),
+            finish_reason: "degenerate_reasoning".to_string(),
+            ..Default::default()
+        };
+        cache.put("deg".to_string(), &deg);
+        assert!(cache.get("empty").is_none());
+        assert!(cache.get("deg").is_none());
         assert_eq!(cache.stats().stores, 0);
     }
 

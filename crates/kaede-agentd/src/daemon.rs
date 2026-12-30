@@ -2370,11 +2370,12 @@ impl DaemonApp {
                 .stream_chat_with_cancel(&req, Some(obs_tx.clone()), Some(&ctrl.redirect_signal))
                 .await;
             if let Err(ref err) = outcome
-                && is_payload_too_large_error(err)
+                && should_compact_and_clip_on_error(err, &req)
             {
                 tracing::warn!(
                     session_id,
-                    "LLM returned 413 Payload Too Large; auto-compacting and stripping older images"
+                    error = %err,
+                    "LLM rejected oversized/invalid payload; auto-compacting, clipping oversized messages, and retrying once"
                 );
                 let _ = self.events.send(ServerEvent::Notice {
                     session_id: session_id.to_string(),
@@ -5568,8 +5569,8 @@ fn format_question_answers(
     }
 }
 
-const MAX_HTTP_PAYLOAD_BYTES: usize = 3_200_000;
-const RETRY_HTTP_PAYLOAD_BYTES: usize = 2_400_000;
+const MAX_HTTP_PAYLOAD_BYTES: usize = 1_500_000;
+const RETRY_HTTP_PAYLOAD_BYTES: usize = 800_000;
 const REASONING_CAPS_KV_KEY: &str = "reasoning_caps_v1";
 const REASONING_CAPS_TTL_SECS: u64 = 86_400;
 const REASONING_FALLBACK_TTL_SECS: u64 = 60;
@@ -5749,6 +5750,45 @@ fn measure_payload_bytes(
 fn is_payload_too_large_error(err: &anyhow::Error) -> bool {
     let s = err.to_string().to_lowercase();
     s.contains("413") || s.contains("payload too large") || s.contains("request entity too large")
+}
+
+fn should_compact_and_clip_on_error(err: &anyhow::Error, req: &CompletionRequest) -> bool {
+    if is_payload_too_large_error(err) {
+        return true;
+    }
+    let s = err.to_string().to_lowercase();
+    let explicit_ctx = s.contains("context length")
+        || s.contains("context_length_exceeded")
+        || s.contains("maximum context")
+        || s.contains("too many tokens")
+        || s.contains("prompt is too long");
+    if explicit_ctx {
+        return true;
+    }
+    let route_reject = s.contains("request_rejected") || s.contains("every route");
+    if !route_reject {
+        return false;
+    }
+    let mut total_bytes = 0usize;
+    let mut has_huge_tool = false;
+    for msg in &req.messages {
+        let len = match &msg.content {
+            Some(MessageContent::Text(t)) => t.len(),
+            Some(MessageContent::Parts(parts)) => parts
+                .iter()
+                .map(|p| match p {
+                    ContentPart::Text { text } => text.len(),
+                    ContentPart::ImageUrl { image_url } => image_url.url.len(),
+                })
+                .sum(),
+            None => 0,
+        };
+        total_bytes = total_bytes.saturating_add(len);
+        if msg.role == "tool" && len > 100_000 {
+            has_huge_tool = true;
+        }
+    }
+    has_huge_tool || total_bytes > 500_000
 }
 
 /// Normaliza texto para comparaciones robustas: minúsculas y sin acentos.
@@ -7814,6 +7854,43 @@ mod tests {
         assert!(after <= 1_200);
         assert_eq!(msgs[0].reasoning_content.as_deref(), Some(REASONING_HISTORY_SENTINEL));
         assert_eq!(serde_json::to_value(&msgs[1].content).unwrap(), original_tool);
+    }
+
+    #[test]
+    fn route_reject_triggers_compact_only_when_payload_is_bloated() {
+        let small = CompletionRequest {
+            model: "m".to_string(),
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: Some(MessageContent::Text("hola".to_string())),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            }],
+            tools: Vec::new(),
+            temperature: 0.2,
+            max_tokens: 1024,
+            reasoning_effort: Some("max".to_string()),
+        };
+        let reject_err = anyhow::anyhow!(
+            "provider cheaperinference returned SSE error: status=400 (code=request_rejected): Every route rejected"
+        );
+        assert!(!should_compact_and_clip_on_error(&reject_err, &small));
+
+        let mut huge = small.clone();
+        huge.messages.push(ChatMessage {
+            role: "tool".to_string(),
+            content: Some(MessageContent::Text("<html>".repeat(30_000))),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: Some("c1".to_string()),
+            name: Some("web_fetch".to_string()),
+        });
+        assert!(should_compact_and_clip_on_error(&reject_err, &huge));
+
+        let ctx_err = anyhow::anyhow!("context_length_exceeded: maximum context length");
+        assert!(should_compact_and_clip_on_error(&ctx_err, &small));
     }
 
     #[test]
