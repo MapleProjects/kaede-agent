@@ -1,5 +1,5 @@
 use crate::cache::{ResponseCache, cache_key};
-use crate::json_minify::{minify_json, minify_json_in_text};
+use kaede_core::json_minify::{minify_json, minify_json_in_text};
 use crate::reasoning::{
     ModelReasoningCaps, REASONING_EFFORT_LADDER, ReasoningParamStyle, caps_from_model_entry,
     highest_non_none, is_reasoning_param_error, ladder_from_ceiling, normalized_reasoning_effort,

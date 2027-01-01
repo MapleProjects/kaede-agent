@@ -30,7 +30,6 @@ const DUAL_MARGIN: f32 = 0.047;
 const DUAL_MIN_SECOND: f32 = 0.33;
 const BODY_DUAL: usize = 450;
 const BODY_SINGLE_RATIO: f32 = 0.6;
-const PROCEDURE_FULL_SCORE: f32 = 0.42;
 const EXACT_BONUS: f32 = 0.08;
 const ENTITY_SLOT_MIN_BASE: f32 = 0.33;
 const SWAP_GAP: f32 = 0.12;
@@ -579,7 +578,12 @@ impl KaedeMemory {
         if last_role != "user" {
             return None;
         }
-        let text = user_message.trim();
+        let text_raw = user_message.trim();
+        // Normalize embedded/standalone RFC 8259 JSON before entity matching,
+        // embedding, and cache keying so pretty and compact JSON prompts share
+        // the exact same PreflightCache entry, retrieved hits, and ResponseCache key.
+        let text_norm = kaede_core::json_minify::minify_json_in_text(text_raw);
+        let text = text_norm.as_ref();
         // Standing rules are injected even for a trivial prompt: they are rules
         // the user said must ALWAYS hold, so they cannot depend on the prompt
         // resembling them. Everything else still short-circuits.
@@ -688,7 +692,11 @@ impl KaedeMemory {
         let passes = !wf_hits.is_empty() || general_passed;
         let output = if passes && !merged_hits.is_empty() {
             merged_hits.truncate(self.cfg.preflight_limit.max(2));
-            let block = Self::render(&merged_hits, self.cfg.preflight_max_chars);
+            merged_hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+            // Preflight is injected automatically on every turn, so keep ALL memory
+            // kinds header-only (matching the workflow lazy-fetch model). Full bodies
+            // are fetched on demand via `memory_recall(ids="...")` or `workflow(action="get", id="...")`.
+            let block = Self::render_headers(&merged_hits, self.cfg.preflight_max_chars);
             let matched_workflows: Vec<WorkflowMatch> = merged_hits
                 .iter()
                 .filter(|h| h.kind == "workflow" || h.kind == "procedure")
@@ -699,7 +707,6 @@ impl KaedeMemory {
             let mut ctx_tags: Vec<String> = Vec::new();
             for h in &merged_hits {
                 ctx_parts.push(h.summary.clone());
-                ctx_parts.push(h.text.clone());
                 if let Some(arr) = h.payload.get("tags").and_then(|v| v.as_array()) {
                     for t in arr {
                         if let Some(s) = t.as_str() {
@@ -781,17 +788,19 @@ impl KaedeMemory {
                 h.score = 1.0;
                 h.base = 1.0;
             }
-            let block = Self::render(&hits, max_chars);
+            let block = Self::render_with_mode(&hits, max_chars, true);
             return Ok((hits, block));
         }
 
         let Some(ref query_raw) = req.query else {
             return Ok((Vec::new(), String::new()));
         };
-        let query = query_raw.trim();
-        if query.is_empty() {
+        let query_trimmed = query_raw.trim();
+        if query_trimmed.is_empty() {
             return Ok((Vec::new(), String::new()));
         }
+        let query_norm = kaede_core::json_minify::minify_json_in_text(query_trimmed);
+        let query = query_norm.as_ref();
 
         let query_entities = self
             .registry
@@ -1805,12 +1814,55 @@ impl KaedeMemory {
         complementary && shared && second.score >= 0.60 && gap <= 0.09
     }
 
+    fn render_headers(hits: &[RecallHit], max_chars: usize) -> String {
+        if hits.is_empty() {
+            return String::new();
+        }
+        const FOOTER: &str =
+            "Fetch full body lazily with memory_recall(ids=\"...\") or workflow(action=\"get\", id=\"...\").";
+        let budget = if max_chars > FOOTER.len() + 160 {
+            max_chars - FOOTER.len() - 1
+        } else {
+            max_chars
+        };
+        let mut lines = Vec::new();
+        let mut used = 0usize;
+        for (index, hit) in hits.iter().enumerate() {
+            let line = format!(
+                "{}. [{} {:.3}] {} id={}",
+                index + 1,
+                hit.kind,
+                hit.score,
+                hit.trigger(160),
+                hit.id
+            );
+            if used + line.len() + 1 > budget {
+                break;
+            }
+            used += line.len() + 1;
+            lines.push(line);
+        }
+        if lines.is_empty() {
+            return String::new();
+        }
+        if used + FOOTER.len() + 1 <= max_chars {
+            lines.push(FOOTER.to_string());
+        }
+        lines.join("\n")
+    }
+
     fn render(hits: &[RecallHit], max_chars: usize) -> String {
+        Self::render_with_mode(hits, max_chars, false)
+    }
+
+    fn render_with_mode(hits: &[RecallHit], max_chars: usize, open_all_bodies: bool) -> String {
         if hits.is_empty() {
             return String::new();
         }
         let dual = hits.len() >= 2 && Self::dual_open(&hits[0], &hits[1]);
-        let per_body = if dual {
+        let per_body = if open_all_bodies {
+            (max_chars / hits.len().max(1)).max(150)
+        } else if dual {
             ((max_chars.saturating_sub(400)) / 2).max(150).min(BODY_DUAL)
         } else {
             ((max_chars as f32 * BODY_SINGLE_RATIO) as usize).max(400)
@@ -1827,12 +1879,13 @@ impl KaedeMemory {
                 hit.trigger(160),
                 hit.id
             );
-            // Workflows never open their body in a recall: only the header (title, trigger,
-            // steps, rev, verified) is surfaced. The body is fetched on demand via
-            // `workflow(action="get", id=...)`, so a recall costs ~20 tokens per candidate.
-            let opens_body = (index == 0 && hit.score >= FULL_TEXT_MIN_SCORE && hit.kind != "workflow")
-                || (index == 1
-                    && (dual || (hit.kind == "procedure" && hit.score >= PROCEDURE_FULL_SCORE)));
+            // Workflows and procedures stay header-only on search; full bodies are
+            // fetched explicitly via `memory_recall(ids="...")` or `workflow(action="get", id="...")`.
+            let is_lazy_kind = matches!(hit.kind.as_str(), "workflow" | "procedure");
+            let opens_body = open_all_bodies
+                || (!is_lazy_kind
+                    && ((index == 0 && hit.score >= FULL_TEXT_MIN_SCORE)
+                        || (index == 1 && dual)));
             let mut full = String::new();
             if opens_body {
                 let room = per_body.min(max_chars.saturating_sub(used + line.len() + 2));
@@ -2509,5 +2562,70 @@ mod tests {
         dead.score = 0.9;
         dead.payload.insert("deprecated".into(), json!(true));
         assert!(!workflow_preflight_passes("mockup design", &[], &dead));
+    }
+
+    #[tokio::test]
+    async fn preflight_normalizes_json_reuses_cache_and_stays_header_only() {
+        let cfg = MemoryConfig {
+            embed_dim: 256,
+            ..Default::default()
+        };
+        let backend = Arc::new(MockVectorBackend::new());
+        let embedder = Arc::new(TestHashEmbedder::new(256));
+        let mem = KaedeMemory::with_components(cfg, backend, embedder);
+
+        let body_sentinel = "DETAILED_BODY_ONLY_SENTINEL_XYZ";
+        let written = mem
+            .write_node(WriteRequest {
+                kind: "procedure".into(),
+                text: format!("Step details {body_sentinel} for processing JSON payload items."),
+                summary: Some("JSON payload procedure".into()),
+                scope: "global".into(),
+                project: None,
+                tags: vec!["json".into()],
+                entities: vec!["json".into()],
+                links: vec![],
+                supersedes_id: None,
+                source: Some("test".into()),
+            })
+            .await
+            .unwrap();
+
+        let pretty = "process json payload:\n```json\n{\n  \"alpha\": 1,\n  \"beta\": [ 2 , 3 ]\n}\n```";
+        let compact = "process json payload:\n```json\n{\"alpha\":1,\"beta\":[2,3]}\n```";
+        let pf_pretty = mem.preflight("user", pretty, None).await;
+        let pf_compact = mem.preflight("user", compact, None).await;
+
+        assert_eq!(pf_pretty.as_ref().map(|p| &p.block), pf_compact.as_ref().map(|p| &p.block));
+        assert_eq!(mem.cache.lock().await.entries.len(), 1);
+
+        // render_headers never expands bodies, even for high-score procedures/facts.
+        let sample_hits = vec![RecallHit {
+            id: written.id.clone(),
+            kind: "procedure".into(),
+            score: 0.95,
+            base: 0.95,
+            text: format!("Long body {body_sentinel}"),
+            summary: "JSON payload procedure".into(),
+            entities: vec!["json".into()],
+            payload: Map::new(),
+            via: "search".into(),
+        }];
+        let header_block = KaedeMemory::render_headers(&sample_hits, 1800);
+        assert!(header_block.contains("JSON payload procedure"));
+        assert!(!header_block.contains(body_sentinel));
+        assert!(header_block.contains("memory_recall(ids="));
+
+        // Search render keeps procedure header-only, while explicit id lookup opens full body.
+        let search_block = KaedeMemory::render(&sample_hits, 1800);
+        assert!(!search_block.contains(body_sentinel));
+        let full_by_id = mem
+            .recall(&RecallRequest {
+                ids: Some(vec![written.id]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(full_by_id.contains(body_sentinel));
     }
 }

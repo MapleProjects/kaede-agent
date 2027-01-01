@@ -899,15 +899,8 @@ pub fn build_turn_memory_gate(
                 }
                 out.push_str(&format!(
                     "\n<kaede_workflow_directive>\n\
-                     Candidate workflow match(es) retrieved:\n{}\n\
-                     Decide explicitly BEFORE planning: apply EVERY candidate that matches part of the request, not just one. \
-                     A request can need several procedures at once (e.g. unlock the machine AND fetch a file): call `workflow(action=\"apply\", id=\"...\")` once per matching workflow so each one materializes its own steps (do not retype them by hand). \
-                     Apply them all up front, before the first plan, so the checklist is complete from the start; use `parent_id` to hang a procedure on a specific step and `prepend=true` when it must run before the rest of that step. \
-                     You can also apply another workflow later, at any point of the run, if a step turns out to need one. \
-                     If none matches, call `workflow(action=\"none\", reason=\"...\")`. \
-                     A plan with 3+ actionable nodes is rejected until at least one of those calls happens. \
-                     If unrelated, ignore it silently without mentioning or repeating that it is a false positive. \
-                     Only if genuinely relevant, follow its steps in `update_steps` while avoiding listed pitfalls, and optimize/minimize steps with `workflow(action=\"optimize\", id=\"...\")` if you find shorter/better paths before finishing.\n\
+                     Candidate workflow(s):\n{}\n\
+                     Before planning (3+ actionable steps), call `workflow(action=\"apply\", id=\"...\")` for EVERY relevant candidate (use `parent_id`/`prepend=true` to nest or run first), or `workflow(action=\"none\", reason=\"...\")` if none matches. Ignore unrelated matches silently. If relevant, follow its steps and call `workflow(action=\"optimize\", id=\"...\")` when you find a shorter path.\n\
                      </kaede_workflow_directive>",
                     wf_lines.join("\n")
                 ));
@@ -1013,7 +1006,8 @@ pub fn build_correction_directive(user_text: &str, has_open_plan: bool) -> Optio
     if !is_correction_prompt(user_text) {
         return None;
     }
-    let preview: String = user_text.trim().chars().take(200).collect();
+    let normalized = kaede_core::json_minify::minify_json_in_text(user_text.trim());
+    let preview: String = normalized.chars().take(200).collect();
     let placement = if has_open_plan {
         "The checklist already has open work, so this correction MUST be inserted into it before you continue:\n\
          - Blocks later steps, breaks the architecture, or invalidates work already done -> `update_steps(action=\"add_subtasks\", prepend=true)` on the affected task, or `action=\"add_tasks\"` with `after_id` pointing at the task it must precede.\n\
@@ -1272,6 +1266,14 @@ mod tests {
         let d2 = build_correction_directive("falta el paso de instalación", false)
             .expect("correction without a plan must still be directed");
         assert!(d2.contains("action=\"set\""), "{d2}");
+
+        // Pretty JSON in a correction preview is minified deterministically.
+        let d3 = build_correction_directive(
+            "corrige este json:\n```json\n{\n  \"a\": 1,\n  \"b\": 2\n}\n```",
+            false,
+        )
+        .unwrap();
+        assert!(d3.contains("{\"a\":1,\"b\":2}"), "{d3}");
     }
 
     #[test]

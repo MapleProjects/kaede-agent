@@ -3,7 +3,6 @@
 
 pub mod cache;
 pub mod client;
-pub mod json_minify;
 pub mod reasoning;
 pub mod types;
 pub mod vision;
@@ -13,7 +12,7 @@ pub use client::{
     CancelSignal, LlmClient, StreamObserver, StreamOutcome, build_payload,
     build_payload_with_reasoning, build_payload_with_reasoning_style, reasoning_is_degenerate,
 };
-pub use json_minify::{minify_json, minify_json_in_text};
+pub use kaede_core::json_minify::{self, minify_json, minify_json_in_text};
 pub use reasoning::{
     ACTIVE_TURN_REASONING_MAX_CHARS, ModelReasoningCaps, REASONING_EFFORT_LADDER,
     REASONING_HISTORY_SENTINEL, ReasoningParamStyle, caps_from_model_entry,
