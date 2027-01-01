@@ -773,9 +773,39 @@ impl LlmClient {
         }
 
         let mut stream = resp.bytes_stream();
-        let mut buffer = String::new();
+        // Accumulate raw bytes before UTF-8 decoding so multibyte characters
+        // split across TCP packets are never corrupted into U+FFFD.
+        let mut buffer: Vec<u8> = Vec::new();
         let mut result = CompletionResult::default();
         let mut tool_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+
+        let process_sse_line = |raw_line: &[u8],
+                                result: &mut CompletionResult,
+                                tool_acc: &mut BTreeMap<usize, (String, String, String)>|
+         -> anyhow::Result<bool> {
+            let line = String::from_utf8_lossy(raw_line);
+            let line = line.trim();
+            if line.is_empty() || line.starts_with(':') {
+                return Ok(false);
+            }
+            let Some(data) = line.strip_prefix("data:") else {
+                return Ok(false);
+            };
+            let data = data.trim();
+            if data == "[DONE]" {
+                return Ok(true);
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(data) {
+                if let Some(err_msg) = extract_sse_error(&val) {
+                    bail!("provider {} returned SSE error: {err_msg}", ep.name);
+                }
+                apply_sse_frame(&val, result, tool_acc, observer);
+                if result.finish_reason == "degenerate_reasoning" {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
 
         'sse: loop {
             let next_chunk = if let Some(sig) = cancel {
@@ -790,52 +820,50 @@ impl LlmClient {
                 stream.next().await
             };
             let Some(chunk_res) = next_chunk else {
+                if !buffer.is_empty() {
+                    let _ = process_sse_line(&buffer, &mut result, &mut tool_acc)?;
+                    buffer.clear();
+                }
                 break;
             };
             let bytes = chunk_res.context("stream chunk error")?;
-            let chunk = String::from_utf8_lossy(&bytes);
-            buffer.push_str(&chunk);
+            buffer.extend_from_slice(&bytes);
 
-            while let Some(newline_pos) = buffer.find('\n') {
-                let line = buffer[..newline_pos].trim().to_string();
+            while let Some(newline_pos) = buffer.iter().position(|&b| b == b'\n') {
+                let done = process_sse_line(&buffer[..newline_pos], &mut result, &mut tool_acc)?;
                 buffer.drain(..=newline_pos);
-                if line.is_empty() || line.starts_with(':') {
-                    continue;
-                }
-                let Some(data) = line.strip_prefix("data:") else {
-                    continue;
-                };
-                let data = data.trim();
-                if data == "[DONE]" {
+                if done {
                     break 'sse;
-                }
-                if let Ok(val) = serde_json::from_str::<Value>(data) {
-                    if let Some(err_msg) = extract_sse_error(&val) {
-                        bail!("provider {} returned SSE error: {err_msg}", ep.name);
-                    }
-                    apply_sse_frame(&val, &mut result, &mut tool_acc, observer);
-                    if result.finish_reason == "degenerate_reasoning" {
-                        break 'sse;
-                    }
                 }
             }
         }
 
+        let mut used_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
         result.tool_calls = tool_acc
-            .into_values()
-            .filter(|(_, name, _)| !name.is_empty())
-            .map(|(id, name, arguments)| ToolCallRecord {
-                id: if id.is_empty() {
-                    format!("call_{}", result.content.len())
+            .into_iter()
+            .filter(|(_, (_, name, _))| !name.is_empty())
+            .map(|(idx, (id, name, arguments))| {
+                let base_id = if id.is_empty() {
+                    format!("call_{idx}")
                 } else {
                     id
-                },
-                name,
-                arguments: if arguments.trim().is_empty() {
-                    "{}".to_string()
+                };
+                let final_id = if used_ids.insert(base_id.clone()) {
+                    base_id
                 } else {
-                    arguments
-                },
+                    let dedup = format!("{base_id}_{idx}");
+                    used_ids.insert(dedup.clone());
+                    dedup
+                };
+                ToolCallRecord {
+                    id: final_id,
+                    name,
+                    arguments: if arguments.trim().is_empty() {
+                        "{}".to_string()
+                    } else {
+                        arguments
+                    },
+                }
             })
             .collect();
 
@@ -1410,6 +1438,53 @@ mod tests {
         );
         assert_eq!(p_pretty["messages"][3]["content"], json!(compact_tool));
         assert_eq!(cache_key(&p_pretty), cache_key(&p_compact));
+    }
+
+    #[tokio::test]
+    async fn stream_once_handles_split_utf8_and_missing_tool_call_ids() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let _ = sock.read(&mut buf).await;
+            let frame1 = "data: {\"choices\":[{\"delta\":{\"content\":\"café ñ\"},\"finish_reason\":null}]}\n\n";
+            let frame2 = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"a\",\"arguments\":\"{}\"}},{\"index\":1,\"function\":{\"name\":\"b\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}";
+            let raw = format!("{frame1}{frame2}");
+            let bytes = raw.as_bytes();
+            let split = raw.find('é').unwrap() + 1;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
+                .await;
+            let _ = sock.write_all(&bytes[..split]).await;
+            let _ = sock.flush().await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = sock.write_all(&bytes[split..]).await;
+            let _ = sock.flush().await;
+        });
+
+        let mut cfg = ProviderConfig::default();
+        cfg.base_url = format!("http://{addr}");
+        let client = LlmClient::new(&cfg, "k".into(), vec![]).unwrap();
+        let req = CompletionRequest {
+            model: "m".into(),
+            messages: vec![],
+            tools: vec![],
+            temperature: 0.0,
+            max_tokens: 100,
+            reasoning_effort: None,
+        };
+        let StreamOutcome::Completed(res) = client.stream_chat_with_cancel(&req, None, None).await.unwrap() else {
+            panic!("expected completed stream");
+        };
+        assert_eq!(res.content, "café ñ");
+        assert_eq!(res.tool_calls.len(), 2);
+        assert_ne!(res.tool_calls[0].id, res.tool_calls[1].id);
+        assert_eq!(res.tool_calls[0].id, "call_0");
+        assert_eq!(res.tool_calls[1].id, "call_1");
     }
 
     #[tokio::test]

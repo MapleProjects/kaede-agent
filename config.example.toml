@@ -5,15 +5,30 @@
 bind = "127.0.0.1:7460"
 # unix_socket defaults to ~/.local/share/kaede-agent/kaede.sock
 auth_token = ""
-max_turns = 200
-max_concurrent_subagents = 6
+max_turns = 0
+max_concurrent_subagents = 0
 fresh_session_idle_minutes = 120
+resume_on_start = true
+# 0 = unlimited sessions resumed on startup (no age cutoff)
+resume_max_sessions = 0
+# 0 = unlimited resume retries
+resume_max_attempts = 0
+resume_delay_secs = 8
+resume_stall_secs = 300
+wait_for_background_jobs = true
+background_wait_max_secs = 0
+background_nudge_secs = 60
+scheduler_poll_secs = 5
+scheduler_stale_claim_secs = 1800
+scheduler_max_attempts = 0
+scheduler_late_warn_secs = 300
+scheduler_keep_days = 30
 
 [provider]
 name = "cheaperinference"
 base_url = "https://api.cheaperinference.com/v1"
 api_key_env = "KAEDE_LLM_API_KEY"
-model = "deepseek-v4.1-flash-1017"
+model = "deepseek-v4.1-flash-1214"
 # Leave empty if the main model already supports vision
 vision_model = ""
 temperature = 0.2
@@ -21,6 +36,7 @@ max_tokens = 8192
 timeout_secs = 180
 supports_vision = true
 supports_reasoning = true
+reasoning_effort = "auto"
 
 # Optional fallback providers used on upstream 429/5xx failures
 # [[provider.fallbacks]]
@@ -39,8 +55,10 @@ Use built-in `memory_*`, `workflow`, and encrypted `credential` tools for durabl
 Never fabricate tool output, file paths, or command results.
 """
 compact_threshold_ratio = 0.85
+context_window_tokens = 1048576
 keep_recent_messages = 16
-max_tool_output_bytes = 12000
+# 0 = no cap (RFC 8259 JSON minification still applies on wire payloads)
+max_tool_output_bytes = 0
 vision_max_dim = 1568
 
 [memory]
@@ -120,10 +138,10 @@ shell_timeout_secs = 300
 obscura_bin = "obscura"
 # Optional SearXNG JSON endpoint for `web_search` (empty = zero-config built-in search)
 web_search_url = ""
-# Checklist (`update_steps`). Ya no hay un techo fijo de 12 pasos: el agente
-# debe trocear tareas grandes en decenas de pasos atomicos.
-# Techo de pasos aceptados (se recorta a 200 como maximo absoluto).
-max_steps = 60
+intercept_bash = true
+# Checklist (`update_steps`): 0 = no artificial ceiling.
+max_steps = 0
+max_total_steps = 0
 # Tamano minimo de plan que se le exige al modelo para trabajo no trivial.
 # 0 desactiva el aviso.
 min_plan_steps = 8
@@ -133,6 +151,8 @@ auto_memory_step = true
 # Rechazar pasos cuyo titulo sea un comando de shell, un flag o el nombre de
 # una tool: un paso es un resultado, no el mecanismo para lograrlo.
 reject_command_steps = true
+strict_sequential = true
+parallel_tool_calls = true
 
 # Global external MCP servers (stdio JSON-RPC 2.0, shared across CLI, Telegram, and WhatsApp)
 # Note: Kaede Memory lives natively inside `[memory]` (`kaede-memory`) — never configure a memory MCP here.

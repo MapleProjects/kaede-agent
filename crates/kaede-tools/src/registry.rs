@@ -635,23 +635,11 @@ impl ToolRegistry {
             defs.push(tool_def(name, desc, params));
         }
 
-        // Programación de reinicio/apagado como paso del checklist.
-        {
-            let (name, desc, params) = crate::power_tool::tool_definition();
-            defs.push(tool_def(name, desc, params));
-        }
-
-        // Control nativo de la interfaz (ratón, teclado, pantalla, ventanas).
-        // Solo tiene sentido cuando hay sesión gráfica; si no la hay, las tools
-        // se anuncian igual y responden con un error claro al invocarlas.
-        for (name, desc, params) in crate::ui_tools::tool_definitions() {
-            defs.push(tool_def(name, desc, params));
-        }
-
-        // Navegador real por CDP: antes era el MCP kaede-web, ahora nativo.
-        for (name, desc, params) in crate::web_browser::tool_definitions() {
-            defs.push(tool_def(name, desc, params));
-        }
+        // Programación de reinicio/apagado (`power`), control nativo de UI (`ui_*`)
+        // y navegador real por CDP (`see`/`act`/`web`) se cargan de forma diferida
+        // via `tool_search` + `tool_call_mcp(server="native", ...)` para ahorrar
+        // ~11.5 KB (~2.9K tokens) en cada petición. Siguen siendo invocables
+        // directamente en `dispatch` si el modelo ya conoce su nombre.
 
         // json_query: sustituye el patron `python3 -c "import json; ..."`.
         let (jq_name, jq_desc, jq_params) = crate::json_query::tool_definition();
@@ -665,57 +653,59 @@ impl ToolRegistry {
                     spec.parameters.clone(),
                 ));
             }
+        }
 
-            if self.mcp.has_deferred().await {
-                defs.push(tool_def(
-                    "tool_search",
-                    "Discover deferred MCP tools and inspect their JSON argument schemas.",
-                    json!({
-                        "type": "object",
-                        "properties": {
-                            "query": { "type": "string" },
-                            "limit": { "type": "integer" }
-                        },
-                        "required": ["query"]
-                    }),
-                ));
-                defs.push(tool_def(
-                    "tool_call_mcp",
-                    "Invoke a deferred MCP tool discovered via tool_search.",
-                    json!({
-                        "type": "object",
-                        "properties": {
-                            "server": { "type": "string" },
-                            "tool": { "type": "string" },
-                            "arguments": { "type": "object" }
-                        },
-                        "required": ["server", "tool", "arguments"]
-                    }),
-                ));
-            }
+        // Always expose lazy tool discovery/invocation when native deferred tools
+        // exist or deferred MCP tools are attached.
+        if !policy.read_only || policy.allow_mcp {
+            defs.push(tool_def(
+                "tool_search",
+                "Discover deferred native (UI, browser, power) or MCP tools and inspect their JSON schemas.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string" },
+                        "limit": { "type": "integer" }
+                    },
+                    "required": ["query"]
+                }),
+            ));
+            defs.push(tool_def(
+                "tool_call_mcp",
+                "Invoke a deferred tool discovered via tool_search (use server='native' for deferred native tools).",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "server": { "type": "string" },
+                        "tool": { "type": "string" },
+                        "arguments": { "type": "object" }
+                    },
+                    "required": ["server", "tool", "arguments"]
+                }),
+            ));
+        }
 
-            if policy.depth == 0 {
-                defs.push(tool_def(
-                    "mcp_manage",
-                    "Hotplug MCP servers at runtime without restarting the daemon or session: list status, add a server (command/args/env/deferred), remove one, reload/reconnect one or all, or persist the current set to config.toml.",
-                    json!({
-                        "type": "object",
-                        "properties": {
-                            "action": {
-                                "type": "string",
-                                "enum": ["list", "add", "remove", "reload", "reload_all", "persist"]
-                            },
-                            "name": { "type": "string" },
-                            "command": { "type": "string" },
-                            "args": { "type": "array", "items": { "type": "string" } },
-                            "env": { "type": "object", "additionalProperties": { "type": "string" } },
-                            "deferred": { "type": "boolean" },
-                            "timeout_secs": { "type": "integer" }
+        if policy.allow_mcp && policy.depth == 0 {
+            defs.push(tool_def(
+                "mcp_manage",
+                "Hotplug MCP servers at runtime: list, add, remove, reload, reload_all, or persist to config.toml.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["list", "add", "remove", "reload", "reload_all", "persist"]
                         },
-                        "required": ["action"]
-                    }),
-                ));
-            }
+                        "name": { "type": "string" },
+                        "command": { "type": "string" },
+                        "args": { "type": "array", "items": { "type": "string" } },
+                        "env": { "type": "object", "additionalProperties": { "type": "string" } },
+                        "deferred": { "type": "boolean" },
+                        "timeout_secs": { "type": "integer" }
+                    },
+                    "required": ["action"]
+                }),
+            ));
         }
 
         if self.callbacks.is_some() {
@@ -729,10 +719,7 @@ impl ToolRegistry {
                             "type": "string",
                             "enum": ["pending", "in_progress", "done", "skipped", "failed"]
                         },
-                        "note": {
-                            "type": "string",
-                            "description": "Concrete verification evidence required when marking a non-memory leaf done (>= 12 chars, 2+ words; never 'ok'/'listo') or skipped (>= 8 chars)."
-                        }
+                        "note": { "type": "string" }
                     },
                     "required": ["title", "status"]
                 });
@@ -745,14 +732,8 @@ impl ToolRegistry {
                             "type": "string",
                             "enum": ["pending", "in_progress", "done", "skipped", "failed"]
                         },
-                        "note": {
-                            "type": "string",
-                            "description": "Concrete verification evidence required when marking a non-memory leaf done (>= 12 chars) or skipped (>= 8 chars)."
-                        },
-                        "subtasks": {
-                            "type": "array",
-                            "items": leaf_schema
-                        }
+                        "note": { "type": "string" },
+                        "subtasks": { "type": "array", "items": leaf_schema }
                     },
                     "required": ["title", "status"]
                 });
@@ -765,67 +746,42 @@ impl ToolRegistry {
                             "type": "string",
                             "enum": ["pending", "in_progress", "done", "skipped", "failed"]
                         },
-                        "note": {
-                            "type": "string",
-                            "description": "Concrete verification evidence required when marking a non-memory leaf done (>= 12 chars) or skipped (>= 8 chars)."
-                        },
-                        "subtasks": {
-                            "type": "array",
-                            "items": sub_schema
-                        }
+                        "note": { "type": "string" },
+                        "subtasks": { "type": "array", "items": sub_schema }
                     },
                     "required": ["title", "status"]
                 });
                 defs.push(tool_def(
                     "update_steps",
-                    "Manage the hierarchical task + subtask checklist tree shown live in TUI and chat channels. \
-                     There is no artificial step limit; split large projects into main tasks and arbitrary nested `subtasks` (depth up to 64). \
-                     STRICT SEQUENTIAL EXECUTION: only ONE non-memory leaf step can be `in_progress` at a time. NEVER bulk-close multiple leaves `done` in one call, and NEVER jump ahead past earlier open steps. \
-                     Every leaf marked `done` requires real tool work executed while active plus a concrete verification `note` (>= 12 chars, 2+ words; never 'ok'/'listo'/'done'). \
-                     The runtime auto-advances the next sequential leaf (or highlights a resumable parent when its subtasks finish). \
-                     FULL PLAN AWARENESS: you always see the full plan so user clarifications can edit existing steps (`action='update'`), prepend urgent detours (`action='add_subtasks', prepend=true`), or add new tasks (`action='add_tasks'`) without overwriting unfinished main work. \
-                     Each title must be a natural-language OUTCOME, never a shell command, flag, or tool name. \
-                     A parent task cannot be marked done while non-memory subtasks remain pending/in_progress.",
+                    "Manage live hierarchical task tree (unlimited steps, nested `subtasks` up to depth 64). \
+                     Keep only ONE non-memory leaf `in_progress`, never bulk-close leaves, and include concrete verification `note` (>=12 chars, 2+ words) on done (>=8 on skipped). \
+                     Titles must describe outcomes, never shell commands or tool names. Parents close only after subtasks close.",
                     json!({
                         "type": "object",
                         "properties": {
                             "action": {
                                 "type": "string",
                                 "enum": ["set", "add_subtasks", "add_tasks", "update", "remove", "replace"],
-                                "description": "Default 'set' sets initial plan or full tree (refused if unfinished root tasks would be lost). 'add_subtasks' nests subtasks under parent_id (or active in_progress task). 'add_tasks' appends/inserts new root tasks. 'update' applies targeted status/note/title/subtask patches by node id or path. 'remove' deletes nodes by id. 'replace' wipes active plan only when explicitly abandoned (requires reason)."
+                                "description": "set (initial/full), add_subtasks (under parent_id or active task), add_tasks, update (patch by id/path), remove, replace (requires reason)."
                             },
                             "steps": {
                                 "type": "array",
-                                "description": "Task or subtask objects for 'set', 'add_subtasks', 'add_tasks', or 'replace'. Supports nested `subtasks`.",
                                 "items": step_schema
                             },
-                            "parent_id": {
-                                "type": "string",
-                                "description": "For 'add_subtasks': node id (e.g. 't2'), dot-path ('2.1'), or exact title. If omitted, attaches under the current active in_progress task."
-                            },
-                            "prepend": {
-                                "type": "boolean",
-                                "description": "For 'add_subtasks' or 'update.add_subtasks': insert at front instead of end (use for urgent detours so they become active first)."
-                            },
-                            "after_id": {
-                                "type": "string",
-                                "description": "For 'add_tasks': optional root id/path after which to insert."
-                            },
+                            "parent_id": { "type": "string" },
+                            "prepend": { "type": "boolean" },
+                            "after_id": { "type": "string" },
                             "updates": {
                                 "type": "array",
-                                "description": "For 'update': targeted node patches.",
                                 "items": {
                                     "type": "object",
                                     "properties": {
-                                        "id": { "type": "string", "description": "Node id ('t2.1'), dot-path ('2.1'), or unique title." },
+                                        "id": { "type": "string" },
                                         "status": {
                                             "type": "string",
                                             "enum": ["pending", "in_progress", "done", "skipped", "failed"]
                                         },
-                                        "note": {
-                                            "type": "string",
-                                            "description": "Concrete verification evidence required when closing a non-memory leaf done (>= 12 chars, 2+ words) or skipped (>= 8 chars)."
-                                        },
+                                        "note": { "type": "string" },
                                         "title": { "type": "string" },
                                         "subtasks": { "type": "array", "items": sub_schema },
                                         "add_subtasks": { "type": "array", "items": sub_schema },
@@ -834,15 +790,8 @@ impl ToolRegistry {
                                     "required": ["id"]
                                 }
                             },
-                            "ids": {
-                                "type": "array",
-                                "items": { "type": "string" },
-                                "description": "For 'remove': node ids or paths to delete."
-                            },
-                            "reason": {
-                                "type": "string",
-                                "description": "Required when action='replace': why the previous plan was cancelled."
-                            }
+                            "ids": { "type": "array", "items": { "type": "string" } },
+                            "reason": { "type": "string" }
                         }
                     }),
                 ));
@@ -1668,35 +1617,69 @@ impl ToolRegistry {
                 Ok(ToolOutput::ok(lines.join("\n")))
             }
             "tool_search" => {
-                if !ctx.allow_mcp {
-                    bail!("MCP tools disabled in this subagent");
-                }
                 let query = req_str(&args, "query")?;
-                let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
-                let hits = self.mcp.search_deferred(query, limit.max(1)).await;
-                if hits.is_empty() {
-                    return Ok(ToolOutput::ok("No deferred MCP tools matched.".to_string()));
-                }
-                let list: Vec<Value> = hits
-                    .into_iter()
-                    .map(|t| {
-                        json!({
-                            "server": t.server,
-                            "tool": t.tool_name,
-                            "description": t.description,
-                            "parameters": t.parameters
-                        })
-                    })
+                let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(5).max(1) as usize;
+                let tokens: Vec<String> = query
+                    .to_ascii_lowercase()
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string)
                     .collect();
-                Ok(ToolOutput::ok(serde_json::to_string_pretty(&list)?))
+
+                let mut scored: Vec<(usize, Value)> = Vec::new();
+                // Deferred native tools (desktop UI, CDP browser, power).
+                let mut native_defs = Vec::new();
+                native_defs.push(crate::power_tool::tool_definition());
+                native_defs.extend(crate::ui_tools::tool_definitions());
+                native_defs.extend(crate::web_browser::tool_definitions());
+                for (t_name, t_desc, t_params) in native_defs {
+                    let hay = format!("native {} {}", t_name.to_ascii_lowercase(), t_desc.to_ascii_lowercase());
+                    let score = tokens.iter().filter(|tok| hay.contains(tok.as_str())).count();
+                    if score > 0 || tokens.is_empty() {
+                        scored.push((
+                            score,
+                            json!({
+                                "server": "native",
+                                "tool": t_name,
+                                "description": t_desc,
+                                "parameters": t_params
+                            }),
+                        ));
+                    }
+                }
+                if ctx.allow_mcp {
+                    for t in self.mcp.search_deferred(query, limit).await {
+                        scored.push((
+                            usize::MAX / 2,
+                            json!({
+                                "server": t.server,
+                                "tool": t.tool_name,
+                                "description": t.description,
+                                "parameters": t.parameters
+                            }),
+                        ));
+                    }
+                }
+                scored.sort_by(|a, b| b.0.cmp(&a.0));
+                let list: Vec<Value> = scored.into_iter().take(limit).map(|(_, v)| v).collect();
+                if list.is_empty() {
+                    return Ok(ToolOutput::ok("No deferred tools matched.".to_string()));
+                }
+                Ok(ToolOutput::ok(serde_json::to_string(&list)?))
             }
             "tool_call_mcp" => {
-                if !ctx.allow_mcp {
-                    bail!("MCP tools disabled in this subagent");
-                }
                 let server = req_str(&args, "server")?;
                 let tool = req_str(&args, "tool")?;
                 let call_args = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                if server == "native" {
+                    if matches!(tool, "tool_search" | "tool_call_mcp") {
+                        bail!("Refusing recursive native dispatch for '{tool}'");
+                    }
+                    return Box::pin(self.dispatch(tool, call_args, ctx)).await;
+                }
+                if !ctx.allow_mcp {
+                    bail!("MCP tools disabled in this subagent");
+                }
                 Ok(ToolOutput::ok(
                     self.mcp.call_direct(server, tool, call_args).await?,
                 ))
@@ -2814,5 +2797,53 @@ mod tests {
         let capped = registry.cap_output(&huge);
         assert!(capped.contains(&format!("of {} total", huge_compact.len())), "{capped}");
         assert!(capped.contains("{\"id\":0,\"label\":\"entry\"}"), "{capped}");
+    }
+
+    #[tokio::test]
+    async fn tool_search_discovers_deferred_native_tools_and_keeps_schemas_compact() {
+        let cfg = kaede_core::config::AgentConfig::default();
+        let memory = std::sync::Arc::new(
+            kaede_memory::KaedeMemory::open(cfg.memory.clone(), String::new(), String::new())
+                .expect("in-memory KaedeMemory"),
+        );
+        let mcp = std::sync::Arc::new(crate::mcp::McpManager::empty());
+        let registry = ToolRegistry::new(
+            cfg,
+            memory,
+            mcp,
+            std::path::PathBuf::from("/tmp"),
+            None,
+            std::path::PathBuf::from("/tmp/kaede-test-config.toml"),
+        );
+        let defs = registry
+            .tool_definitions_with_policy(ToolPolicy {
+                depth: 0,
+                read_only: false,
+                allow_mcp: true,
+                allow_subagents: true,
+            })
+            .await;
+        let names: Vec<&str> = defs.iter().map(|d| d.function.name.as_str()).collect();
+        assert!(!names.contains(&"ui_screen"));
+        assert!(!names.contains(&"web"));
+        assert!(!names.contains(&"power"));
+        assert!(names.contains(&"tool_search"));
+        assert!(names.contains(&"tool_call_mcp"));
+
+        let ctx = ToolExecutionContext {
+            session_id: "s".into(),
+            cwd: std::path::PathBuf::from("/tmp"),
+            depth: 0,
+            read_only: false,
+            allow_mcp: true,
+            allow_subagents: true,
+            cancel: None,
+        };
+        let out = registry
+            .execute("tool_search", r#"{"query":"ui_screen"}"#, &ctx)
+            .await;
+        assert!(out.ok);
+        assert!(out.text.contains("\"server\":\"native\""), "{}", out.text);
+        assert!(out.text.contains("\"tool\":\"ui_screen\""), "{}", out.text);
     }
 }

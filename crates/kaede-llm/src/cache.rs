@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Bump when the key derivation or the stored shape changes, so stale entries
@@ -53,6 +53,8 @@ pub struct ResponseCache {
     cfg: CacheConfig,
     path: Option<PathBuf>,
     inner: Mutex<Inner>,
+    persist_lock: Arc<Mutex<()>>,
+    saved_seq: Arc<Mutex<u64>>,
 }
 
 struct Inner {
@@ -63,6 +65,7 @@ struct Inner {
     stores: u64,
     evictions: u64,
     dirty: bool,
+    dirty_seq: u64,
 }
 
 impl ResponseCache {
@@ -77,6 +80,7 @@ impl ResponseCache {
             stores: 0,
             evictions: 0,
             dirty: false,
+            dirty_seq: 0,
         };
         if cfg.persist
             && let Some(ref p) = path
@@ -90,6 +94,8 @@ impl ResponseCache {
             cfg,
             path: persist_path,
             inner: Mutex::new(inner),
+            persist_lock: Arc::new(Mutex::new(())),
+            saved_seq: Arc::new(Mutex::new(0)),
         };
         cache.purge_expired();
         cache
@@ -179,22 +185,31 @@ impl ResponseCache {
         );
         inner.stores = inner.stores.saturating_add(1);
         inner.dirty = true;
+        inner.dirty_seq = inner.dirty_seq.saturating_add(1);
+        let seq = inner.dirty_seq;
         self.evict_locked(&mut inner, now);
         let snapshot = self.snapshot_locked(&inner);
         drop(inner);
-        self.persist(snapshot);
+        self.persist_async(snapshot, seq);
     }
 
     /// Drop every entry (used by `/cache clear` style operations and tests).
     pub fn clear(&self) {
-        if let Ok(mut inner) = self.inner.lock() {
+        let seq = if let Ok(mut inner) = self.inner.lock() {
             inner.entries.clear();
             inner.dirty = true;
-        }
-        self.persist(Some(CacheFile {
-            version: CACHE_FORMAT_VERSION,
-            entries: HashMap::new(),
-        }));
+            inner.dirty_seq = inner.dirty_seq.saturating_add(1);
+            inner.dirty_seq
+        } else {
+            0
+        };
+        self.persist_sync(
+            Some(CacheFile {
+                version: CACHE_FORMAT_VERSION,
+                entries: HashMap::new(),
+            }),
+            seq,
+        );
     }
 
     /// Remove expired entries and enforce the entry ceiling.
@@ -206,24 +221,27 @@ impl ResponseCache {
         let before = inner.entries.len();
         inner.entries.retain(|_, e| !self.is_expired(e, now));
         let removed = before.saturating_sub(inner.entries.len());
+        let mut seq = inner.dirty_seq;
         if removed > 0 {
             inner.dirty = true;
+            inner.dirty_seq = inner.dirty_seq.saturating_add(1);
+            seq = inner.dirty_seq;
         }
         self.evict_locked(&mut inner, now);
         let snapshot = self.snapshot_locked(&inner);
         drop(inner);
         if removed > 0 {
-            self.persist(snapshot);
+            self.persist_sync(snapshot, seq);
         }
     }
 
     /// Flush the cache to disk if it has unsaved changes.
     pub fn flush(&self) {
-        let snapshot = match self.inner.lock() {
-            Ok(inner) if inner.dirty => self.snapshot_locked(&inner),
+        let (snapshot, seq) = match self.inner.lock() {
+            Ok(inner) if inner.dirty => (self.snapshot_locked(&inner), inner.dirty_seq),
             _ => return,
         };
-        self.persist(snapshot);
+        self.persist_sync(snapshot, seq);
     }
 
     /// `(entries, hits, misses, stores, evictions)` counters for telemetry.
@@ -272,17 +290,54 @@ impl ResponseCache {
         })
     }
 
-    fn persist(&self, snapshot: Option<CacheFile>) {
-        let (Some(path), Some(file)) = (self.path.as_ref(), snapshot) else {
+    fn persist_sync(&self, snapshot: Option<CacheFile>, seq: u64) {
+        let (Some(path), Some(file)) = (self.path.clone(), snapshot) else {
             return;
         };
-        if let Err(err) = save_file(path, &file) {
-            tracing::warn!(error = %err, path = %path.display(), "failed to persist response cache");
-            return;
-        }
-        if let Ok(mut inner) = self.inner.lock() {
+        let wrote = Self::write_snapshot(&path, &file, seq, &self.persist_lock, &self.saved_seq);
+        if wrote && let Ok(mut inner) = self.inner.lock() && inner.dirty_seq <= seq {
             inner.dirty = false;
         }
+    }
+
+    fn persist_async(&self, snapshot: Option<CacheFile>, seq: u64) {
+        let (Some(path), Some(file)) = (self.path.clone(), snapshot) else {
+            return;
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let persist_lock = Arc::clone(&self.persist_lock);
+            let saved_seq = Arc::clone(&self.saved_seq);
+            handle.spawn_blocking(move || {
+                Self::write_snapshot(&path, &file, seq, &persist_lock, &saved_seq);
+            });
+            return;
+        }
+        self.persist_sync(Some(file), seq);
+    }
+
+    fn write_snapshot(
+        path: &Path,
+        file: &CacheFile,
+        seq: u64,
+        persist_lock: &Mutex<()>,
+        saved_seq: &Mutex<u64>,
+    ) -> bool {
+        let _guard = persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let last = saved_seq.lock().unwrap_or_else(|e| e.into_inner());
+            if seq < *last {
+                return false;
+            }
+        }
+        if let Err(err) = save_file(path, file) {
+            tracing::warn!(error = %err, path = %path.display(), "failed to persist response cache");
+            return false;
+        }
+        let mut last = saved_seq.lock().unwrap_or_else(|e| e.into_inner());
+        if seq > *last {
+            *last = seq;
+        }
+        true
     }
 }
 

@@ -2389,6 +2389,7 @@ impl DaemonApp {
 
                 let fresh_hist = self.store.get_messages(session_id, None)?;
                 let effort = self.resolve_reasoning_effort(&model_name).await;
+                let style = self.llm.reasoning_param_style(&model_name);
                 let mut api_messages = self.build_api_messages_for_model(
                     &system_prompt,
                     &fresh_hist,
@@ -2403,6 +2404,7 @@ impl DaemonApp {
                     self.cfg.provider.temperature,
                     self.cfg.provider.max_tokens,
                     effort.as_deref(),
+                    style,
                     RETRY_HTTP_PAYLOAD_BYTES,
                 );
                 if clips > 0 {
@@ -3504,6 +3506,7 @@ impl DaemonApp {
         }
         let _ = self.store.reset_resume_attempts(session_id);
         let _ = self.store.mark_turn_in_progress(session_id, false);
+        self.prune_idle_session_state().await;
 
         if let Some(updated) = self.store.get_session(session_id)? {
             self.emit(ServerEvent::SessionUpdated {
@@ -3552,6 +3555,67 @@ impl DaemonApp {
         }
 
         Ok(final_text)
+    }
+
+    /// Reclaim idle per-session map entries so long-running daemons stay bounded.
+    /// Locks/abort flags are removed only when `strong_count == 1` (no task holds a clone).
+    async fn prune_idle_session_state(&self) {
+        {
+            let mut locks = self.session_locks.lock().await;
+            if locks.len() > 64 {
+                locks.retain(|_, v| Arc::strong_count(v) > 1);
+            }
+        }
+        {
+            let mut flags = self.abort_flags.lock().await;
+            if flags.len() > 64 {
+                flags.retain(|_, v| Arc::strong_count(v) > 1);
+            }
+        }
+        {
+            let mut wf = self.workflow_turn.lock().await;
+            if wf.len() > 128 {
+                let active_sids: HashSet<String> = self
+                    .list_active_runs()
+                    .into_iter()
+                    .map(|r| r.session_id)
+                    .collect();
+                wf.retain(|sid, _| {
+                    if active_sids.contains(sid) {
+                        return true;
+                    }
+                    self.store
+                        .get_session(sid)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|s| kaede_core::steps::has_open_non_memory_nodes(&s.steps))
+                });
+            }
+        }
+        {
+            let mut subs = self.subagent_records.lock().await;
+            const MAX_FINISHED_SUBAGENTS: usize = 64;
+            let finished: Vec<(String, String)> = subs
+                .iter()
+                .filter(|(_, r)| matches!(r.info.status, SubagentStatus::Killed))
+                .map(|(k, r)| {
+                    let ts = r
+                        .info
+                        .finished_at
+                        .clone()
+                        .unwrap_or_else(|| r.info.started_at.clone());
+                    (k.clone(), ts)
+                })
+                .collect();
+            if finished.len() > MAX_FINISHED_SUBAGENTS {
+                let mut sorted = finished;
+                sorted.sort_by(|a, b| a.1.cmp(&b.1));
+                let drop_n = sorted.len() - MAX_FINISHED_SUBAGENTS;
+                for (id, _) in sorted.into_iter().take(drop_n) {
+                    subs.remove(&id);
+                }
+            }
+        }
     }
 
     fn flush_pending_tool_images(
@@ -3724,6 +3788,7 @@ impl DaemonApp {
                     self.cfg.provider.temperature,
                     self.cfg.provider.max_tokens,
                     effort.as_deref(),
+                    style,
                     MAX_HTTP_PAYLOAD_BYTES,
                 );
                 if clips > 0 {
@@ -4047,9 +4112,15 @@ impl DaemonApp {
             tracing::info!("no interrupted sessions to resume");
             return Ok(0);
         }
-        let limit = self.cfg.daemon.resume_max_sessions.max(1);
         let total = candidates.len();
-        let selected: Vec<InterruptedSession> = candidates.into_iter().take(limit).collect();
+        let selected: Vec<InterruptedSession> = if self.cfg.daemon.resume_max_sessions == 0 {
+            candidates
+        } else {
+            candidates
+                .into_iter()
+                .take(self.cfg.daemon.resume_max_sessions)
+                .collect()
+        };
         tracing::info!(
             found = total,
             resuming = selected.len(),
@@ -4497,6 +4568,7 @@ impl DaemonApp {
                     .context("subagent removed during execution")?
             };
             let effort = self.resolve_reasoning_effort(&model).await;
+            let style = self.llm.reasoning_param_style(&model);
             let reasoning_active = effort
                 .as_deref()
                 .and_then(normalized_reasoning_effort)
@@ -4506,8 +4578,9 @@ impl DaemonApp {
                 &model,
                 &tools,
                 self.cfg.provider.temperature,
-                self.cfg.provider.max_tokens.min(4096),
+                self.cfg.provider.max_tokens,
                 effort.as_deref(),
+                style,
                 MAX_HTTP_PAYLOAD_BYTES,
             );
 
@@ -4519,7 +4592,7 @@ impl DaemonApp {
                         messages: msgs_snapshot,
                         tools: tools.clone(),
                         temperature: self.cfg.provider.temperature,
-                        max_tokens: self.cfg.provider.max_tokens.min(4096),
+                        max_tokens: self.cfg.provider.max_tokens,
                         reasoning_effort: effort,
                     },
                     None,
@@ -5633,6 +5706,7 @@ fn fit_messages_to_payload_budget(
     temperature: f32,
     max_tokens: u32,
     reasoning_effort: Option<&str>,
+    style: kaede_llm::ReasoningParamStyle,
     budget_bytes: usize,
 ) -> (usize, usize, usize) {
     let before = measure_payload_bytes(
@@ -5642,7 +5716,7 @@ fn fit_messages_to_payload_budget(
         temperature,
         max_tokens,
         reasoning_effort,
-        kaede_llm::ReasoningParamStyle::Nested,
+        style,
     );
     if before <= budget_bytes {
         return (before, before, 0);
@@ -5670,7 +5744,7 @@ fn fit_messages_to_payload_budget(
             temperature,
             max_tokens,
             reasoning_effort,
-            kaede_llm::ReasoningParamStyle::Nested,
+            style,
         );
         if current <= budget_bytes {
             return (before, current, clips);
@@ -5692,7 +5766,7 @@ fn fit_messages_to_payload_budget(
                 temperature,
                 max_tokens,
                 reasoning_effort,
-                kaede_llm::ReasoningParamStyle::Nested,
+                style,
             );
             if current <= budget_bytes {
                 return (before, current, clips);
@@ -5715,7 +5789,7 @@ fn fit_messages_to_payload_budget(
                 temperature,
                 max_tokens,
                 reasoning_effort,
-                kaede_llm::ReasoningParamStyle::Nested,
+                style,
             );
             if current <= budget_bytes {
                 return (before, current, clips);
@@ -6578,6 +6652,7 @@ mod tests {
             0.2,
             1024,
             None,
+            kaede_llm::ReasoningParamStyle::Nested,
             MAX_HTTP_PAYLOAD_BYTES,
         );
         assert!(before > MAX_HTTP_PAYLOAD_BYTES);
@@ -7847,6 +7922,7 @@ mod tests {
             0.2,
             1024,
             Some("max"),
+            kaede_llm::ReasoningParamStyle::Nested,
             1_200,
         );
         assert!(clips >= 1);

@@ -143,7 +143,7 @@ pub struct DaemonConfig {
     pub fresh_session_idle_minutes: u64,
     /// Auto-resume sessions that were mid-flight when the daemon last stopped.
     pub resume_on_start: bool,
-    /// Maximum number of sessions resumed per daemon start.
+    /// Maximum number of sessions resumed per daemon start. `0` = no limit.
     pub resume_max_sessions: usize,
     /// Give up auto-resuming a session after this many consecutive attempts.
     /// 0 = sin limite: la sesion se reanuda siempre, por muchos reinicios que
@@ -193,7 +193,7 @@ impl Default for DaemonConfig {
             max_concurrent_subagents: 0,
             fresh_session_idle_minutes: 120,
             resume_on_start: true,
-            resume_max_sessions: 5,
+            resume_max_sessions: 0,
             resume_max_attempts: 0,
             resume_delay_secs: 8,
             resume_stall_secs: 300,
@@ -258,7 +258,7 @@ impl Default for ProviderConfig {
             base_url: "https://api.cheaperinference.com/v1".to_string(),
             api_key: String::new(),
             api_key_env: "KAEDE_LLM_API_KEY".to_string(),
-            model: "deepseek-v4.1-flash-1017".to_string(),
+            model: "deepseek-v4.1-flash-1214".to_string(),
             vision_model: String::new(),
             temperature: 0.2,
             max_tokens: 8192,

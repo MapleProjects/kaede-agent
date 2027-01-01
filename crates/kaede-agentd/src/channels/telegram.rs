@@ -3662,10 +3662,8 @@ struct PanelSession {
     session_id: String,
     title: String,
     running: bool,
-    background: bool,
     done: usize,
     total: usize,
-    active_step: Option<String>,
     pending_result: bool,
 }
 
@@ -3685,10 +3683,8 @@ async fn collect_panel_sessions(
             session_id: run.session_id.clone(),
             title: run.title.clone(),
             running: true,
-            background: run.session_id != active_session,
             done: run.done_steps,
             total: run.total_steps,
-            active_step: run.active_step_title.clone(),
             pending_result: false,
         });
     }
@@ -3728,10 +3724,8 @@ async fn collect_panel_sessions(
             session_id: sid,
             title,
             running: false,
-            background: true,
             done,
             total,
-            active_step: None,
             pending_result: true,
         });
     }
@@ -5793,20 +5787,16 @@ mod tests {
                 session_id: "tg-1".into(),
                 title: "Sesión activa".into(),
                 running: true,
-                background: false,
                 done: 2,
                 total: 4,
-                active_step: None,
                 pending_result: false,
             },
             PanelSession {
                 session_id: "tg-2".into(),
                 title: "Tarea de fondo".into(),
                 running: false,
-                background: true,
                 done: 3,
                 total: 3,
-                active_step: None,
                 pending_result: true,
             },
         ];
@@ -5865,20 +5855,16 @@ mod tests {
                 session_id: "tg-1".into(),
                 title: "Sesión activa".into(),
                 running: true,
-                background: false,
                 done: 1,
                 total: 2,
-                active_step: None,
                 pending_result: false,
             },
             PanelSession {
                 session_id: "tg-2".into(),
                 title: "Tarea de fondo".into(),
                 running: false,
-                background: true,
                 done: 3,
                 total: 3,
-                active_step: None,
                 pending_result: true,
             },
         ];

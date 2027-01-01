@@ -9,7 +9,7 @@ use crate::types::{
 use anyhow::bail;
 use chrono::Utc;
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 const MAX_WORKFLOW_STEPS: usize = 24;
 const MAX_WORKFLOW_OBS: usize = 16;

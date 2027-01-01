@@ -46,7 +46,7 @@ pub fn tool_definition() -> (&'static str, &'static str, Value) {
                 },
                 "pretty": {
                     "type": "boolean",
-                    "description": "Indentar la salida (default true)."
+                    "description": "Indentar la salida (default false)."
                 },
                 "limit": {
                     "type": "integer",
@@ -67,7 +67,7 @@ pub fn call(args: &Value, cwd: &Path) -> Result<String> {
         .and_then(|v| v.as_str())
         .unwrap_or("$")
         .trim();
-    let pretty = args.get("pretty").and_then(|v| v.as_bool()).unwrap_or(true);
+    let pretty = args.get("pretty").and_then(|v| v.as_bool()).unwrap_or(false);
     let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
 
     let result = evaluate(&parsed, query)?;

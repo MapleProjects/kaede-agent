@@ -156,6 +156,11 @@ pub struct StateStore {
 }
 
 impl StateStore {
+    /// Acquire the SQLite connection lock without panicking on poison.
+    fn lock_conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Open or initialize the SQLite database with WAL mode enabled.
     pub fn open(path: &Path, default_cwd: &str, default_model: &str) -> anyhow::Result<Self> {
         if let Some(parent) = path.parent() {
@@ -271,7 +276,7 @@ impl StateStore {
     ) -> anyhow::Result<SessionSummary> {
         let now = Utc::now().to_rfc3339();
         let route_json = serde_json::to_string(&RouteTarget::default())?;
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "INSERT OR IGNORE INTO sessions
              (id, title, cwd, model, route_json, steps_json, mode, created_at, updated_at)
@@ -348,7 +353,7 @@ impl StateStore {
         s.last_prompt_tokens, s.last_cache_read_tokens, s.last_context_tokens";
 
     pub fn get_session(&self, session_id: &str) -> anyhow::Result<Option<SessionSummary>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let sql = format!("SELECT {} FROM sessions s WHERE s.id = ?1", Self::SESSION_COLUMNS);
         let row = conn
             .query_row(&sql, params![session_id], Self::row_to_session)
@@ -357,7 +362,7 @@ impl StateStore {
     }
 
     pub fn get_latest_session(&self) -> anyhow::Result<Option<SessionSummary>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let sql = format!(
             "SELECT {} FROM sessions s ORDER BY CASE WHEN cnt > 0 THEN 0 ELSE 1 END, s.updated_at DESC LIMIT 1",
             Self::SESSION_COLUMNS
@@ -367,7 +372,7 @@ impl StateStore {
     }
 
     pub fn list_sessions(&self) -> anyhow::Result<Vec<SessionSummary>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let sql = format!("SELECT {} FROM sessions s ORDER BY s.updated_at DESC", Self::SESSION_COLUMNS);
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
@@ -388,7 +393,7 @@ impl StateStore {
         &self,
         max_attempts: u32,
     ) -> anyhow::Result<Vec<InterruptedSession>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT s.id, s.title, s.cwd, s.steps_json, s.updated_at, s.resume_attempts,
                     s.in_progress, m.role, m.tool_calls_json
@@ -502,7 +507,7 @@ impl StateStore {
     pub fn mark_turn_in_progress(&self, session_id: &str, active: bool) -> anyhow::Result<()> {
         let now = Utc::now().to_rfc3339();
         let flag = if active { 1i64 } else { 0i64 };
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "UPDATE sessions SET in_progress = ?1, updated_at = ?2 WHERE id = ?3",
             params![flag, now, session_id],
@@ -603,7 +608,7 @@ impl StateStore {
 
     /// Return the role of the latest message persisted in `session_id`.
     pub fn tail_role(&self, session_id: &str) -> anyhow::Result<Option<String>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let role = conn
             .query_row(
                 "SELECT role FROM messages WHERE session_id = ?1 ORDER BY id DESC LIMIT 1",
@@ -616,7 +621,7 @@ impl StateStore {
 
     /// Return the most recent user-facing originating channel for a session (Telegram, Discord, WhatsApp, TUI, CLI).
     pub fn last_user_channel(&self, session_id: &str) -> anyhow::Result<Option<ChannelKind>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let raw = conn
             .query_row(
                 "SELECT source_channel FROM messages
@@ -641,7 +646,7 @@ impl StateStore {
 
     /// Increment the auto-resume counter and return the new value.
     pub fn bump_resume_attempts(&self, session_id: &str) -> anyhow::Result<u32> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "UPDATE sessions SET resume_attempts = resume_attempts + 1 WHERE id = ?1",
             params![session_id],
@@ -656,7 +661,7 @@ impl StateStore {
 
     /// Clear the auto-resume counter once a turn completes normally.
     pub fn reset_resume_attempts(&self, session_id: &str) -> anyhow::Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "UPDATE sessions SET resume_attempts = 0 WHERE id = ?1 AND resume_attempts != 0",
             params![session_id],
@@ -665,7 +670,7 @@ impl StateStore {
     }
 
     pub fn set_kv(&self, key: &str, value: &str) -> anyhow::Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "INSERT INTO kv_state (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -675,7 +680,7 @@ impl StateStore {
     }
 
     pub fn get_kv(&self, key: &str) -> anyhow::Result<Option<String>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let val = conn
             .query_row("SELECT value FROM kv_state WHERE key = ?1", params![key], |r| r.get(0))
             .optional()?;
@@ -683,13 +688,13 @@ impl StateStore {
     }
 
     pub fn delete_kv(&self, key: &str) -> anyhow::Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute("DELETE FROM kv_state WHERE key = ?1", params![key])?;
         Ok(())
     }
 
     pub fn list_kv_prefix(&self, prefix: &str) -> anyhow::Result<Vec<(String, String)>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let pattern = format!("{prefix}%");
         let mut stmt = conn.prepare("SELECT key, value FROM kv_state WHERE key LIKE ?1")?;
         let rows = stmt
@@ -700,7 +705,7 @@ impl StateStore {
 
     pub fn update_session_cwd(&self, session_id: &str, cwd: &str) -> anyhow::Result<()> {
         let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "UPDATE sessions SET cwd = ?1, updated_at = ?2 WHERE id = ?3",
             params![cwd, now, session_id],
@@ -710,7 +715,7 @@ impl StateStore {
 
     pub fn update_session_model(&self, session_id: &str, model: &str) -> anyhow::Result<()> {
         let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "UPDATE sessions SET model = ?1, updated_at = ?2 WHERE id = ?3",
             params![model, now, session_id],
@@ -721,7 +726,7 @@ impl StateStore {
     /// Set the model on every session (global model switch).
     pub fn update_all_sessions_model(&self, model: &str) -> anyhow::Result<()> {
         let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "UPDATE sessions SET model = ?1, updated_at = ?2",
             params![model, now],
@@ -732,7 +737,7 @@ impl StateStore {
     pub fn update_session_route(&self, session_id: &str, route: &RouteTarget) -> anyhow::Result<()> {
         let now = Utc::now().to_rfc3339();
         let raw = serde_json::to_string(route)?;
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "UPDATE sessions SET route_json = ?1, updated_at = ?2 WHERE id = ?3",
             params![raw, now, session_id],
@@ -743,7 +748,7 @@ impl StateStore {
     pub fn update_session_steps(&self, session_id: &str, steps: &[StepItem]) -> anyhow::Result<()> {
         let now = Utc::now().to_rfc3339();
         let raw = serde_json::to_string(steps)?;
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "UPDATE sessions SET steps_json = ?1, updated_at = ?2 WHERE id = ?3",
             params![raw, now, session_id],
@@ -753,7 +758,7 @@ impl StateStore {
 
     pub fn update_session_mode(&self, session_id: &str, mode: SessionMode) -> anyhow::Result<()> {
         let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "UPDATE sessions SET mode = ?1, updated_at = ?2 WHERE id = ?3",
             params![mode.as_str(), now, session_id],
@@ -763,7 +768,7 @@ impl StateStore {
 
     pub fn update_session_title(&self, session_id: &str, title: &str) -> anyhow::Result<()> {
         let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "UPDATE sessions SET title = ?1, updated_at = ?2 WHERE id = ?3",
             params![title, now, session_id],
@@ -788,7 +793,7 @@ impl StateStore {
         } else {
             last_prompt + usage.output_tokens
         };
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "UPDATE sessions SET
                 input_tokens = input_tokens + ?1,
@@ -835,7 +840,7 @@ impl StateStore {
         let now = Utc::now().to_rfc3339();
         let tc_json = serde_json::to_string(tool_calls)?;
         let img_json = serde_json::to_string(images)?;
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "INSERT INTO messages
              (session_id, role, content, reasoning, tool_calls_json, tool_call_id, tool_name,
@@ -878,7 +883,7 @@ impl StateStore {
 
     /// Fetch messages in chronological order (optionally capped to the last `limit`).
     pub fn get_messages(&self, session_id: &str, limit: Option<usize>) -> anyhow::Result<Vec<StoredMessage>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let sql = match limit {
             Some(n) => format!(
                 "SELECT id, session_id, role, content, reasoning, tool_calls_json, tool_call_id,
@@ -930,7 +935,7 @@ impl StateStore {
 
     /// Fetch the text content of the latest `user` message in `session_id`.
     pub fn latest_user_prompt(&self, session_id: &str) -> Option<String> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.query_row(
             "SELECT content FROM messages
              WHERE session_id = ?1 AND role = 'user'
@@ -950,7 +955,7 @@ impl StateStore {
         session_id: &str,
         preflight_context: Option<&str>,
     ) -> anyhow::Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "UPDATE messages SET preflight_context = ?1
              WHERE id = (
@@ -965,7 +970,7 @@ impl StateStore {
 
     /// Replace older messages before the tail with a single summary message during compaction.
     pub fn compact_session_history(&self, session_id: &str, summary: &str, keep_last_n: usize) -> anyhow::Result<usize> {
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         let all_ids: Vec<i64> = {
             let mut stmt = tx.prepare("SELECT id FROM messages WHERE session_id = ?1 ORDER BY id ASC")?;
@@ -1007,7 +1012,7 @@ impl StateStore {
         turns: usize,
     ) -> anyhow::Result<(usize, Option<String>)> {
         let keep_turns = turns.max(1);
-        let mut conn = self.conn.lock().unwrap();
+        let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         let user_rows: Vec<(i64, String)> = {
             let mut stmt = tx.prepare(
@@ -1044,7 +1049,7 @@ impl StateStore {
         pinned: bool,
     ) -> anyhow::Result<()> {
         let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "INSERT INTO channel_bindings (channel, peer_id, session_id, pinned, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -1058,7 +1063,7 @@ impl StateStore {
     }
 
     pub fn get_channel_binding(&self, channel: ChannelKind, peer_id: &str) -> anyhow::Result<Option<String>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let val = conn
             .query_row(
                 "SELECT session_id FROM channel_bindings WHERE channel = ?1 AND peer_id = ?2",
@@ -1074,7 +1079,7 @@ impl StateStore {
         channel: ChannelKind,
         peer_id: &str,
     ) -> anyhow::Result<Option<ChannelBinding>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let val = conn
             .query_row(
                 "SELECT channel, peer_id, session_id, pinned, updated_at
@@ -1095,7 +1100,7 @@ impl StateStore {
     }
 
     pub fn remove_channel_binding(&self, channel: ChannelKind, peer_id: &str) -> anyhow::Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "DELETE FROM channel_bindings WHERE channel = ?1 AND peer_id = ?2",
             params![channel.as_str(), peer_id],
@@ -1104,7 +1109,7 @@ impl StateStore {
     }
 
     pub fn list_bindings_for_session(&self, session_id: &str) -> anyhow::Result<Vec<(String, String)>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT channel, peer_id FROM channel_bindings WHERE session_id = ?1",
         )?;
@@ -1115,7 +1120,7 @@ impl StateStore {
     }
 
     pub fn add_schedule(&self, job: &ScheduledJob) -> anyhow::Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let created_at = if job.created_at > 0 {
             job.created_at
         } else {
@@ -1157,7 +1162,7 @@ impl StateStore {
     /// second one sees `state = 'running'` and skips it. This replaces the old
     /// read-then-write pair, which had a real double-run window.
     pub fn claim_due_schedules(&self, now_epoch: i64) -> anyhow::Result<Vec<ScheduledJob>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(&format!(
             "UPDATE schedules
              SET state = 'running', claimed_at = ?1
@@ -1172,7 +1177,7 @@ impl StateStore {
 
     /// Read-only view of due jobs, without claiming them.
     pub fn due_schedules(&self, now_epoch: i64) -> anyhow::Result<Vec<ScheduledJob>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(&format!(
             "SELECT {SCHEDULE_COLUMNS} FROM schedules
              WHERE enabled = 1 AND state = 'pending' AND next_run_epoch <= ?1"
@@ -1195,7 +1200,7 @@ impl StateStore {
         next_run_epoch: Option<i64>,
         result_excerpt: Option<&str>,
     ) -> anyhow::Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let excerpt = result_excerpt.map(|s| s.chars().take(400).collect::<String>());
         if job.one_shot {
             conn.execute(
@@ -1232,7 +1237,7 @@ impl StateStore {
         now_epoch: i64,
         error: &str,
     ) -> anyhow::Result<bool> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let attempts = job.attempts.saturating_add(1);
         let max_attempts = job.max_attempts;
         let give_up = max_attempts > 0 && attempts >= max_attempts;
@@ -1284,7 +1289,7 @@ impl StateStore {
         stale_after_secs: i64,
     ) -> anyhow::Result<Vec<ScheduledJob>> {
         let cutoff = now_epoch - stale_after_secs.max(60);
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(&format!(
             "UPDATE schedules
              SET state = 'pending', claimed_at = NULL,
@@ -1300,7 +1305,7 @@ impl StateStore {
     }
 
     pub fn get_schedule(&self, id: &str) -> anyhow::Result<Option<ScheduledJob>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(&format!(
             "SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE id = ?1"
         ))?;
@@ -1311,7 +1316,7 @@ impl StateStore {
     }
 
     pub fn list_schedules(&self) -> anyhow::Result<Vec<ScheduledJob>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(&format!(
             "SELECT {SCHEDULE_COLUMNS} FROM schedules ORDER BY next_run_epoch ASC"
         ))?;
@@ -1324,7 +1329,7 @@ impl StateStore {
     /// Active jobs only: pending or running. This is what `/schedule` shows by
     /// default, so finished one-shots stop cluttering the list.
     pub fn list_active_schedules(&self) -> anyhow::Result<Vec<ScheduledJob>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(&format!(
             "SELECT {SCHEDULE_COLUMNS} FROM schedules
              WHERE state IN ('pending', 'running') ORDER BY next_run_epoch ASC"
@@ -1336,7 +1341,7 @@ impl StateStore {
     }
 
     pub fn cancel_schedule(&self, id: &str) -> anyhow::Result<bool> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let n = conn.execute(
             "UPDATE schedules SET enabled = 0, state = 'cancelled', claimed_at = NULL
              WHERE id = ?1 AND state IN ('pending', 'running')",
@@ -1349,7 +1354,7 @@ impl StateStore {
     /// without bound. Returns how many rows were removed.
     pub fn prune_schedules(&self, now_epoch: i64, keep_days: i64) -> anyhow::Result<usize> {
         let cutoff = now_epoch - keep_days.max(1) * 86_400;
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let n = conn.execute(
             "DELETE FROM schedules
              WHERE state IN ('done', 'failed', 'cancelled')
@@ -1596,7 +1601,7 @@ mod tests {
             .append_message("tg-old", "user", "pendiente", "", &[], None, None, &[], None, ChannelKind::Telegram)
             .unwrap();
         {
-            let conn = store.conn.lock().unwrap();
+            let conn = store.lock_conn();
             conn.execute(
                 "UPDATE sessions SET updated_at = '2020-01-01T00:00:00+00:00' WHERE id = 'tg-old'",
                 [],

@@ -25,9 +25,8 @@
 //! outside their project.
 
 use crate::engine::KaedeMemory;
-use crate::types::{BackendFilter, RecallRequest, WriteRequest};
+use crate::types::{BackendFilter, WriteRequest};
 use anyhow::bail;
-use serde_json::json;
 use std::collections::HashSet;
 
 /// Hard cap on how many rules can reach the prompt in one turn.

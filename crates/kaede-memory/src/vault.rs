@@ -845,6 +845,7 @@ impl KaedeMemory {
         };
         let saved = vault.save(req)?;
         self.sync_credential_pointer(&saved).await;
+        self.invalidate_caches().await;
         Ok(saved)
     }
 
@@ -858,6 +859,7 @@ impl KaedeMemory {
         let updated = vault.update(req)?;
         if let Some(ref cred) = updated {
             self.sync_credential_pointer(cred).await;
+            self.invalidate_caches().await;
         }
         Ok(updated)
     }
@@ -869,6 +871,7 @@ impl KaedeMemory {
         let removed = vault.delete(id)?;
         if removed {
             self.remove_credential_pointers(id).await;
+            self.invalidate_caches().await;
         }
         Ok(removed)
     }
@@ -883,6 +886,7 @@ impl KaedeMemory {
         if let Some(cred) = vault.find(Some(id), None, None, None, 1)?.into_iter().next() {
             self.sync_credential_pointer(&cred).await;
         }
+        self.invalidate_caches().await;
         Ok(true)
     }
 
@@ -896,6 +900,7 @@ impl KaedeMemory {
         if let Some(cred) = vault.find(Some(id), None, None, None, 1)?.into_iter().next() {
             self.sync_credential_pointer(&cred).await;
         }
+        self.invalidate_caches().await;
         Ok(true)
     }
 

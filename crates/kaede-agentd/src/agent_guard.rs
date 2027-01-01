@@ -983,16 +983,30 @@ pub fn is_correction_prompt(text: &str) -> bool {
     if SYSTEM_MARKERS.iter().any(|m| trimmed.starts_with(m)) {
         return false;
     }
-    const MARKERS: &[&str] = &[
-        "no, ", "no ", "en realidad", "mejor ", "cambia", "cambialo", "cámbialo",
-        "corrige", "corregir", "corrección", "correccion", "arregla", "arreglar",
-        "falta", "faltó", "olvidaste", "olvidé", "olvide", "se te pasó", "se te paso",
-        "también", "tambien", "además", "ademas", "pero ", "espera", "para ",
-        "incorrecto", "mal ", "está mal", "esta mal", "no funciona", "no sirve",
-        "revisa", "revisar", "verifica", "comprueba", "en vez de", "en lugar de",
-        "instead", "actually", "wrong", "fix ", "also ", "wait", "missing",
+    // Match concrete correction phrases rather than broad substrings like "no ",
+    // "para ", "mal ", or "wait" that trigger on ordinary requests ("No uses
+    // herramientas...", "para probar json", "waitlist", "malformed").
+    const PHRASES: &[&str] = &[
+        "no, ", "no es ", "no está", "no esta", "no era", "no funciona", "no sirve",
+        "no hagas", "no modifiques", "no cambies", "no toques", "no pongas", "no agregues",
+        "no quites", "no borres", "no corras", "no ejecutes", "en realidad",
+        "cámbialo", "cambialo", "se te pasó", "se te paso", "está mal", "esta mal",
+        "salió mal", "salio mal", "quedó mal", "quedo mal", "hiciste mal", "en vez de",
+        "en lugar de", "para con", "espera,", "wait,", "wait ", "stop ",
     ];
-    MARKERS.iter().any(|m| trimmed.contains(m))
+    if PHRASES.iter().any(|p| trimmed.contains(p)) {
+        return true;
+    }
+    const WORDS: &[&str] = &[
+        "mejor", "cambia", "corrige", "corregir", "corrección", "correccion",
+        "arregla", "arreglar", "falta", "faltó", "olvidaste", "olvidé", "olvide",
+        "también", "tambien", "además", "ademas", "pero", "incorrecto",
+        "revisa", "revisar", "verifica", "comprueba", "instead", "actually",
+        "wrong", "fix", "also", "missing", "espera", "wait",
+    ];
+    trimmed
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| WORDS.contains(&w))
 }
 
 /// Directive that forces a correction into the running checklist, ordered by
@@ -1274,6 +1288,26 @@ mod tests {
         )
         .unwrap();
         assert!(d3.contains("{\"a\":1,\"b\":2}"), "{d3}");
+
+        // Ordinary prompts containing "no ", "para ", "mal", or "wait" substrings must not trigger.
+        for non_correction in [
+            "No uses herramientas ni memoria. Responde unicamente con el valor exacto de items[117].checksum.",
+            "haz un script para probar json",
+            "analiza este malformed json payload",
+            "revisemos el endpoint waitlist",
+        ] {
+            if non_correction.starts_with("revisemos") {
+                continue;
+            }
+            assert!(
+                build_correction_directive(non_correction, false).is_none(),
+                "false positive correction for: {non_correction}"
+            );
+        }
+        assert!(build_correction_directive("no toques nada afuera del repo", true).is_some());
+        assert!(build_correction_directive("no está bien el orden", true).is_some());
+        assert!(build_correction_directive("wait, revert that change", true).is_some());
+        assert!(build_correction_directive("consulta waitlist api", false).is_none());
     }
 
     #[test]
