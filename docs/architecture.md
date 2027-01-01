@@ -27,7 +27,8 @@ To maximize KV prefix cache hits on DeepSeek / OpenAI-compatible APIs:
 1. The `system` message is loaded once from config (`prompt.system_prompt` or `prompt.soul_path`) and never mutated per turn with timestamps or variable memory snippets.
 2. Tool definitions from `ToolRegistry::tool_definitions` are sorted alphabetically by `function.name` on every call.
 3. Pre-turn memory/workflow hits and runtime gates (`KaedeMemory::preflight` + `agent_guard`) are stored on the user turn (`preflight_context`) and emitted as a trailing `system` message on the request, keeping prior turns append-only and byte-identical.
-4. Any tool output exceeding `prompt.max_tool_output_bytes` is persisted to `~/.local/share/kaede-agent/blobs/` and truncated at source before entering conversation history.
+4. Any tool output exceeding `prompt.max_tool_output_bytes` is minified as RFC 8259 JSON first and, only if it still exceeds the cap, persisted verbatim to `~/.local/share/kaede-agent/blobs/` and truncated before entering conversation history.
+5. Deterministic, byte-preserving RFC 8259 Section 2 JSON minification (`kaede-llm::json_minify`) strips insignificant whitespace (`%x20`, `%x09`, `%x0A`, `%x0D`) from valid JSON payloads during `build_payload_with_reasoning_style` (whole objects/arrays, JSONL, and fenced `json` blocks in `user`/`tool` messages; whole objects/arrays in `system`/`assistant` messages and `tool_calls[].function.arguments`), preserving exact key order, duplicate keys, number lexemes, and string escapes while keeping wire payloads, cache keys, and byte budgets aligned.
 
 ## 3. Kaede Memory OS, Workflows & Credential Vault
 

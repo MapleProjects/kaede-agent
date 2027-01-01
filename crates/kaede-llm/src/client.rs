@@ -1,4 +1,5 @@
 use crate::cache::{ResponseCache, cache_key};
+use crate::json_minify::{minify_json, minify_json_in_text};
 use crate::reasoning::{
     ModelReasoningCaps, REASONING_EFFORT_LADDER, ReasoningParamStyle, caps_from_model_entry,
     highest_non_none, is_reasoning_param_error, ladder_from_ceiling, normalized_reasoning_effort,
@@ -979,6 +980,9 @@ pub fn build_payload_with_reasoning_style(
         "stream": true,
         "stream_options": { "include_usage": true }
     });
+    if let Some(msgs) = body.get_mut("messages") {
+        minify_payload_messages(msgs);
+    }
     if let Some(effort) = reasoning_effort.and_then(normalized_reasoning_effort) {
         match style {
             ReasoningParamStyle::Nested => body["reasoning"] = json!({ "effort": effort }),
@@ -994,6 +998,64 @@ pub fn build_payload_with_reasoning_style(
         body["parallel_tool_calls"] = json!(true);
     }
     body
+}
+
+/// Applies deterministic RFC 8259 Section 2 JSON minification to message text
+/// and tool call arguments right before serialization / cache-key hashing.
+/// Mutates the already-serialized `Value` in place so image data URLs and
+/// untouched messages are never cloned.
+fn minify_payload_messages(messages: &mut Value) {
+    let Some(items) = messages.as_array_mut() else {
+        return;
+    };
+    for msg in items {
+        let Some(obj) = msg.as_object_mut() else {
+            continue;
+        };
+        let role = obj
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let allow_embedded = matches!(role, "tool" | "user");
+        let minify_str = |s: &mut String| {
+            if allow_embedded {
+                if let std::borrow::Cow::Owned(min) = minify_json_in_text(s) {
+                    *s = min;
+                }
+            } else if let Some(min) = minify_json(s) {
+                *s = min;
+            }
+        };
+
+        if let Some(content) = obj.get_mut("content") {
+            match content {
+                Value::String(s) => minify_str(s),
+                Value::Array(parts) => {
+                    for part in parts {
+                        if let Some(part_obj) = part.as_object_mut()
+                            && part_obj.get("type").and_then(Value::as_str) == Some("text")
+                            && let Some(Value::String(s)) = part_obj.get_mut("text")
+                        {
+                            minify_str(s);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(Value::Array(tool_calls)) = obj.get_mut("tool_calls") {
+            for tc in tool_calls {
+                if let Some(Value::String(args)) = tc
+                    .get_mut("function")
+                    .and_then(|f| f.get_mut("arguments"))
+                    && let Some(min) = minify_json(args)
+                {
+                    *args = min;
+                }
+            }
+        }
+    }
 }
 
 /// Umbral de caracteres de razonamiento a partir del cual se comprueba si el
@@ -1248,6 +1310,106 @@ mod tests {
         assert!(top.get("reasoning").is_none());
         let invalid = build_payload_with_reasoning("m", &[], &[], 0.2, 1000, Some("turbo"));
         assert!(invalid.get("reasoning").is_none());
+    }
+
+    #[test]
+    fn build_payload_minifies_json_by_role_and_stabilizes_cache_key() {
+        use crate::types::{ApiToolCall, ApiToolFunction, ContentPart, ImageUrlRef, MessageContent};
+
+        let pretty_tool = "{\n  \"items\": [\n    1,\n    2\n  ]\n}";
+        let compact_tool = r#"{"items":[1,2]}"#;
+        let pretty_args = "{\n  \"path\": \"a.json\",\n  \"limit\": 5\n}";
+        let compact_args = r#"{"path":"a.json","limit":5}"#;
+        let user_fenced = "Check:\n```json\n{\n  \"x\": 1\n}\n```";
+        let assistant_fenced = "Example:\n```json\n{\n  \"keep\": true\n}\n```";
+        let sys_fenced = "Format:\n```json\n{\n  \"pretty\": true\n}\n```";
+
+        let pretty_msgs = vec![
+            ChatMessage {
+                role: "system".into(),
+                content: Some(MessageContent::Text(sys_fenced.into())),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: Some(MessageContent::Parts(vec![
+                    ContentPart::Text { text: user_fenced.into() },
+                    ContentPart::ImageUrl {
+                        image_url: ImageUrlRef {
+                            url: "data:image/png;base64,AAAA".into(),
+                        },
+                    },
+                ])),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: Some(MessageContent::Text(assistant_fenced.into())),
+                reasoning_content: Some("{\n  \"thought\": 1\n}".into()),
+                tool_calls: Some(vec![ApiToolCall {
+                    id: "call_1".into(),
+                    kind: "function".into(),
+                    function: ApiToolFunction {
+                        name: "json_query".into(),
+                        arguments: pretty_args.into(),
+                    },
+                }]),
+                tool_call_id: None,
+                name: None,
+            },
+            ChatMessage {
+                role: "tool".into(),
+                content: Some(MessageContent::Text(pretty_tool.into())),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: Some("call_1".into()),
+                name: Some("json_query".into()),
+            },
+        ];
+
+        let mut compact_msgs = pretty_msgs.clone();
+        compact_msgs[1].content = Some(MessageContent::Parts(vec![
+            ContentPart::Text {
+                text: "Check:\n```json\n{\"x\":1}\n```".into(),
+            },
+            ContentPart::ImageUrl {
+                image_url: ImageUrlRef {
+                    url: "data:image/png;base64,AAAA".into(),
+                },
+            },
+        ]));
+        compact_msgs[2].tool_calls.as_mut().unwrap()[0].function.arguments = compact_args.into();
+        compact_msgs[3].content = Some(MessageContent::Text(compact_tool.into()));
+
+        let p_pretty = build_payload("m", &pretty_msgs, &[], 0.2, 1000);
+        let p_compact = build_payload("m", &compact_msgs, &[], 0.2, 1000);
+
+        assert_eq!(p_pretty["messages"][0]["content"], json!(sys_fenced));
+        assert_eq!(
+            p_pretty["messages"][1]["content"][0]["text"],
+            json!("Check:\n```json\n{\"x\":1}\n```")
+        );
+        assert_eq!(
+            p_pretty["messages"][1]["content"][1]["image_url"]["url"],
+            json!("data:image/png;base64,AAAA")
+        );
+        assert_eq!(p_pretty["messages"][2]["content"], json!(assistant_fenced));
+        assert_eq!(
+            p_pretty["messages"][2]["reasoning_content"],
+            json!("{\n  \"thought\": 1\n}")
+        );
+        assert_eq!(
+            p_pretty["messages"][2]["tool_calls"][0]["function"]["arguments"],
+            json!(compact_args)
+        );
+        assert_eq!(p_pretty["messages"][3]["content"], json!(compact_tool));
+        assert_eq!(cache_key(&p_pretty), cache_key(&p_compact));
     }
 
     #[tokio::test]

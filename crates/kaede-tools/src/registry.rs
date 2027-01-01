@@ -2167,6 +2167,13 @@ impl ToolRegistry {
         if cap == 0 || text.len() <= cap {
             return text.to_string();
         }
+        // Minify valid RFC 8259 JSON before deciding to truncate so pretty-printed
+        // payloads that fit once compacted reach the model intact.
+        let compacted = kaede_llm::minify_json_in_text(text);
+        if compacted.len() <= cap {
+            return compacted.into_owned();
+        }
+        let body = compacted.as_ref();
         let _ = std::fs::create_dir_all(&self.blobs_dir);
         let blob_path = self.blobs_dir.join(format!("{}.txt", Uuid::new_v4()));
         let saved = std::fs::write(&blob_path, text).is_ok();
@@ -2176,30 +2183,30 @@ impl ToolRegistry {
         let tail_budget = budget.saturating_sub(head_budget);
 
         let mut head = String::new();
-        for ch in text.chars() {
+        for ch in body.chars() {
             if head.len() + ch.len_utf8() > head_budget {
                 break;
             }
             head.push(ch);
         }
         let mut tail_rev = String::new();
-        for ch in text.chars().rev() {
+        for ch in body.chars().rev() {
             if tail_rev.len() + ch.len_utf8() > tail_budget {
                 break;
             }
             tail_rev.push(ch);
         }
         let tail: String = tail_rev.chars().rev().collect();
-        let omitted = text.len().saturating_sub(head.len() + tail.len());
+        let omitted = body.len().saturating_sub(head.len() + tail.len());
 
         let notice = if saved {
             format!(
                 "\n\n[... omitted {omitted} bytes of {} total -> full output at {} ...]\n\n",
-                text.len(),
+                body.len(),
                 blob_path.display()
             )
         } else {
-            format!("\n\n[... omitted {omitted} bytes of {} total ...]\n\n", text.len())
+            format!("\n\n[... omitted {omitted} bytes of {} total ...]\n\n", body.len())
         };
         format!("{head}{notice}{tail}")
     }
@@ -2770,5 +2777,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cap_output_minifies_valid_json_before_truncating() {
+        let mut cfg = kaede_core::config::AgentConfig::default();
+        cfg.prompt.max_tool_output_bytes = 512;
+        let memory = std::sync::Arc::new(
+            kaede_memory::KaedeMemory::open(cfg.memory.clone(), String::new(), String::new())
+                .expect("in-memory KaedeMemory"),
+        );
+        let mcp = std::sync::Arc::new(crate::mcp::McpManager::empty());
+        let registry = ToolRegistry::new(
+            cfg,
+            memory,
+            mcp,
+            std::path::PathBuf::from("/tmp"),
+            None,
+            std::path::PathBuf::from("/tmp/kaede-test-config.toml"),
+        );
+        let pretty = serde_json::to_string_pretty(&json!({
+            "items": (0..40).map(|i| json!({ "id": i })).collect::<Vec<_>>()
+        }))
+        .unwrap();
+        let compact = kaede_llm::minify_json(&pretty).unwrap();
+        assert!(pretty.len() > 512);
+        assert!(compact.len() <= 512);
+        assert_eq!(registry.cap_output(&pretty), compact);
+
+        let huge = serde_json::to_string_pretty(&json!({
+            "items": (0..200).map(|i| json!({ "id": i, "label": "entry" })).collect::<Vec<_>>()
+        }))
+        .unwrap();
+        let huge_compact = kaede_llm::minify_json(&huge).unwrap();
+        assert!(huge_compact.len() > 512);
+        let capped = registry.cap_output(&huge);
+        assert!(capped.contains(&format!("of {} total", huge_compact.len())), "{capped}");
+        assert!(capped.contains("{\"id\":0,\"label\":\"entry\"}"), "{capped}");
     }
 }
