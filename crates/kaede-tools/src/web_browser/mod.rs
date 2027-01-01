@@ -7,6 +7,7 @@
 pub mod adblock;
 pub mod browser;
 pub mod cdp;
+pub mod frames;
 pub mod gateway;
 pub mod page;
 pub mod shot;

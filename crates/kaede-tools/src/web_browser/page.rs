@@ -202,7 +202,7 @@ const SNAPSHOT_JS: &str = r##"
     '\nviewport=' + innerWidth + 'x' + innerHeight +
     ' scroll=' + Math.round(scrollY) + '/' + Math.round(document.body ? document.body.scrollHeight : 0) +
     ' controls=' + total +
-    (foreignHosts.length ? '\ncross-origin frames=' + foreignHosts.length + ' (' + foreignHosts.join(', ') + ') — not reachable from the DOM' : '');
+    (foreignHosts.length ? '\ncross-origin frames=' + foreignHosts.length + ' (' + foreignHosts.join(', ') + ') — their fields are listed below as #fN' : '');
   const tail = total > n ? '\n... ' + (total - n) + ' more (scroll, or use text=true)' : '';
   return head + '\n' + rows.join('\n') + tail;
 })()
@@ -267,6 +267,11 @@ fn text_js() -> String {
 pub async fn snapshot(cdp: &Cdp, full: bool) -> Result<String> {
     let js = SNAPSHOT_JS.replace("__MAX__", &MAX_ROWS.to_string());
     let mut out = cdp.eval_str(&js).await?;
+    // A cross-origin frame is a separate CDP target, not a wall: its fields are
+    // listed here so the agent can fill a card number that the DOM cannot see.
+    if let Ok(rows) = super::frames::rows(cdp).await {
+        out.push_str(&rows);
+    }
     if full {
         let text = cdp.eval_str(&text_js()).await?;
         if !text.is_empty() {
@@ -525,6 +530,11 @@ async fn centre_of(cdp: &Cdp, expr: &str) -> Result<(f64, f64, String)> {
 pub async fn click(cdp: &Cdp, target: &str) -> Result<String> {
     focus(cdp).await.ok();
 
+    // A ref handed out for a cross-origin frame only exists inside that frame.
+    if super::frames::is_foreign_ref(target) {
+        return super::frames::click(cdp, target).await;
+    }
+
     // A raw `x,y` is already a point on screen. Resolving it to an element and
     // scrolling that element into view would move the page and the click would
     // land somewhere else entirely.
@@ -551,7 +561,14 @@ pub async fn click(cdp: &Cdp, target: &str) -> Result<String> {
     }
 
     let expr = resolve_js(target)?;
-    let (x, y, what) = centre_of(cdp, &expr).await?;
+    let (x, y, what) = match centre_of(cdp, &expr).await {
+        Ok(v) => v,
+        // Not in this document: it may be a field inside a cross-origin frame.
+        Err(e) => match super::frames::click(cdp, target).await {
+            Ok(r) => return Ok(r),
+            Err(_) => return Err(e),
+        },
+    };
 
     // Scrolling moves the element, and a page that reflows on scroll moves it
     // again. Give the layout a frame to settle, then take the centre again.
@@ -697,6 +714,9 @@ pub async fn set_checked(cdp: &Cdp, target: &str, want: bool) -> Result<String> 
 /// because React and Vue keep their own copy of the value and ignore a plain
 /// assignment. Then the caret is put at the end so a following `type` appends.
 pub async fn fill(cdp: &Cdp, target: &str, value: &str) -> Result<String> {
+    if super::frames::is_foreign_ref(target) {
+        return super::frames::fill(cdp, target, value).await;
+    }
     let expr = resolve_js(target)?;
     let payload = serde_json::to_string(value)?;
     let js = format!(
@@ -726,6 +746,10 @@ pub async fn fill(cdp: &Cdp, target: &str, value: &str) -> Result<String> {
     );
     let got = cdp.eval_str(&js).await?;
     if got == "no-match" {
+        // A card field inside a cross-origin frame is not in this document.
+        if let Ok(r) = super::frames::fill(cdp, target, value).await {
+            return Ok(r);
+        }
         return Err(anyhow!("nothing matches that target"));
     }
     Ok(format!("filled with {got:?}"))

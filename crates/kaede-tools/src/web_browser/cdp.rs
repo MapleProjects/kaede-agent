@@ -106,6 +106,15 @@ impl Cdp {
         self.call_within(method, params, CALL_TIMEOUT).await
     }
 
+    /// Like [`call`], but inside an attached child target (a cross-origin
+    /// iframe, an OOPIF). The session id comes from `Target.attachToTarget`
+    /// with `flatten: true`; without it the command lands on the top document
+    /// and a card field that lives in another process is unreachable.
+    pub async fn call_in(&self, session: Option<&str>, method: &str, params: Value) -> Result<Value> {
+        self.call_within_in(session, method, params, CALL_TIMEOUT)
+            .await
+    }
+
     /// Like [`call`], but gives up after `budget`.
     ///
     /// Optional setup commands (`Page.enable` and friends) are why this exists:
@@ -118,10 +127,24 @@ impl Cdp {
         params: Value,
         budget: Duration,
     ) -> Result<Value> {
+        self.call_within_in(None, method, params, budget).await
+    }
+
+    /// [`call_within`] with an optional child-target session.
+    pub async fn call_within_in(
+        &self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+        budget: Duration,
+    ) -> Result<Value> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(id, tx);
-        let msg = json!({"id": id, "method": method, "params": params}).to_string();
+        let msg = match session {
+            Some(s) => json!({"id": id, "method": method, "params": params, "sessionId": s}).to_string(),
+            None => json!({"id": id, "method": method, "params": params}).to_string(),
+        };
         self.tx
             .send(msg)
             .map_err(|_| anyhow!("the CDP socket is closed"))?;
@@ -180,8 +203,14 @@ impl Cdp {
     /// silently evaluates to `undefined` reads as "the element is gone" when
     /// the truth is "the script was wrong".
     pub async fn eval(&self, expr: &str) -> Result<Value> {
+        self.eval_in(None, expr).await
+    }
+
+    /// [`eval`] inside an attached child target (cross-origin iframe).
+    pub async fn eval_in(&self, session: Option<&str>, expr: &str) -> Result<Value> {
         let r = self
-            .call(
+            .call_in(
+                session,
                 "Runtime.evaluate",
                 json!({
                     "expression": expr,
@@ -208,7 +237,12 @@ impl Cdp {
 
     /// Evaluate and return the value as a string, whatever it was.
     pub async fn eval_str(&self, expr: &str) -> Result<String> {
-        let v = self.eval(expr).await?;
+        self.eval_str_in(None, expr).await
+    }
+
+    /// [`eval_str`] inside an attached child target (cross-origin iframe).
+    pub async fn eval_str_in(&self, session: Option<&str>, expr: &str) -> Result<String> {
+        let v = self.eval_in(session, expr).await?;
         Ok(match v {
             Value::String(s) => s,
             Value::Null => String::new(),

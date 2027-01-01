@@ -483,7 +483,30 @@ fn button_name(code: u16) -> &'static str {
 }
 
 /// Mueve el puntero a coordenadas absolutas del escritorio.
+/// Mueve el cursor con el IPC de Hyprland: es exacto, sin aceleración ni
+/// deriva. Devuelve false si el compositor no responde (entonces se usa uinput).
+fn hypr_move_cursor(x: i32, y: i32) -> bool {
+    let cmd = format!("eval hl.dispatch(hl.dsp.cursor.move({{ x = {x}, y = {y} }}))");
+    if hypr_query(&cmd).is_err() {
+        return false;
+    }
+    // El compositor aplica el movimiento en el siguiente frame.
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(15));
+        if let Ok((cx, cy)) = cursor_pos() {
+            if (cx - x).abs() <= 2 && (cy - y).abs() <= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn move_to(dev: &Uinput, x: i32, y: i32) -> Result<()> {
+    // Camino preferido: IPC del compositor. Exacto y sin deriva.
+    if hypr_move_cursor(x, y) {
+        return Ok(());
+    }
     let (ox, oy, w, h) = desktop_bounds()?;
     let w = w.max(1);
     let h = h.max(1);
@@ -1042,6 +1065,13 @@ fn ui_mouse(args: &Value) -> Result<String> {
             move_to(&dev, x, y)?;
             std::thread::sleep(Duration::from_millis(60));
 
+            // Red de seguridad: si un clic anterior dejó un botón pulsado (por
+            // un corte del daemon, un timeout o un `down` huérfano), el
+            // compositor ignora todos los clics siguientes. Se suelta todo
+            // antes de pulsar.
+            dev.release_all();
+            std::thread::sleep(Duration::from_millis(20));
+
             for i in 0..count {
                 // El guard suelta el botón aunque algo falle entre medias.
                 let guard = PressGuard::new(&dev, button, 2000)?;
@@ -1096,6 +1126,9 @@ fn ui_mouse(args: &Value) -> Result<String> {
             }
             move_to(&dev, x, y)?;
             std::thread::sleep(Duration::from_millis(60));
+            // Misma red de seguridad que en `click`: nada de botones colgados.
+            dev.release_all();
+            std::thread::sleep(Duration::from_millis(20));
             for i in 0..count {
                 let guard = PressGuard::new(&dev, button, 2000)?;
                 std::thread::sleep(Duration::from_millis(45));

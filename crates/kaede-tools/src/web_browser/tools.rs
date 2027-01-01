@@ -761,7 +761,22 @@ async fn web(a: &Value) -> Result<String> {
   }
   return out.length ? out.join('\n') : 'no iframes on this page';
 })()"##;
-            cdp.eval_str(js).await?
+            let mut out = cdp.eval_str(js).await?;
+            // A cross-origin frame is a separate CDP target: say which ones can
+            // be driven, because those are the ones holding the card fields.
+            if let Ok(list) = super::frames::foreign(&cdp).await {
+                for f in list {
+                    // The src of a tracking frame can be tens of kilobytes of
+                    // percent-encoded bank URLs; the host and the name are what
+                    // identify it.
+                    let short: String = f.src.chars().take(120).collect();
+                    out.push_str(&format!(
+                        "\n  cross-origin: {} name={} (reachable as a CDP target)",
+                        short, f.name
+                    ));
+                }
+            }
+            out
         }
         other => return Err(anyhow!("unknown action {other:?}")),
     };
