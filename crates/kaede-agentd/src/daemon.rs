@@ -4040,10 +4040,9 @@ impl DaemonApp {
             tracing::info!("resume_on_start disabled; skipping interrupted-session recovery");
             return Ok(0);
         }
-        let candidates = self.store.list_interrupted_sessions(
-            self.cfg.daemon.resume_max_age_hours,
-            self.cfg.daemon.resume_max_attempts,
-        )?;
+        let candidates = self
+            .store
+            .list_interrupted_sessions(self.cfg.daemon.resume_max_attempts)?;
         if candidates.is_empty() {
             tracing::info!("no interrupted sessions to resume");
             return Ok(0);
@@ -7285,7 +7284,7 @@ mod tests {
         let roles: Vec<&str> = msgs.iter().map(|m| m.role.as_str()).collect();
         assert_eq!(roles, vec!["user", "assistant", "tool", "user", "assistant"]);
         // Only the excluded one-shot cli session remains untouched.
-        assert!(app.store.list_interrupted_sessions(24, 3).unwrap().is_empty());
+        assert!(app.store.list_interrupted_sessions(3).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 

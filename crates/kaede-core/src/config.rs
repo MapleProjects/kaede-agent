@@ -143,8 +143,6 @@ pub struct DaemonConfig {
     pub fresh_session_idle_minutes: u64,
     /// Auto-resume sessions that were mid-flight when the daemon last stopped.
     pub resume_on_start: bool,
-    /// Ignore interrupted sessions older than this many hours.
-    pub resume_max_age_hours: u64,
     /// Maximum number of sessions resumed per daemon start.
     pub resume_max_sessions: usize,
     /// Give up auto-resuming a session after this many consecutive attempts.
@@ -195,7 +193,6 @@ impl Default for DaemonConfig {
             max_concurrent_subagents: 0,
             fresh_session_idle_minutes: 120,
             resume_on_start: true,
-            resume_max_age_hours: 6,
             resume_max_sessions: 5,
             resume_max_attempts: 0,
             resume_delay_secs: 8,

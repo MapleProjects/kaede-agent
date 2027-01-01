@@ -386,10 +386,8 @@ impl StateStore {
     /// (`tui`, `telegram`, `discord`, `whatsapp`) are eligible for auto-resume.
     pub fn list_interrupted_sessions(
         &self,
-        max_age_hours: u64,
         max_attempts: u32,
     ) -> anyhow::Result<Vec<InterruptedSession>> {
-        let cutoff = Utc::now() - chrono::Duration::hours(max_age_hours as i64);
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT s.id, s.title, s.cwd, s.steps_json, s.updated_at, s.resume_attempts,
@@ -398,8 +396,7 @@ impl StateStore {
              LEFT JOIN messages m ON m.id = (
                  SELECT MAX(id) FROM messages WHERE session_id = s.id
              )
-             WHERE s.updated_at >= ?1
-               AND (
+             WHERE (
                    s.id NOT LIKE 'cli-%'
                    OR EXISTS (
                        SELECT 1 FROM messages pm
@@ -410,7 +407,7 @@ impl StateStore {
              ORDER BY s.updated_at DESC",
         )?;
         let rows = stmt
-            .query_map(params![cutoff.to_rfc3339()], |r| {
+            .query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -1575,18 +1572,40 @@ mod tests {
         }
 
         // Con limite 3, la sesion se descarta.
-        let limited = store.list_interrupted_sessions(24, 3).unwrap();
+        let limited = store.list_interrupted_sessions(3).unwrap();
         assert!(
             limited.iter().all(|s| s.session_id != "tg-x"),
             "con limite 3 no deberia aparecer tras 50 intentos"
         );
 
         // Con 0 (sin limite), se reanuda siempre.
-        let unlimited = store.list_interrupted_sessions(24, 0).unwrap();
+        let unlimited = store.list_interrupted_sessions(0).unwrap();
         assert!(
             unlimited.iter().any(|s| s.session_id == "tg-x"),
             "con 0 debe reanudarse aunque haya 50 intentos: {unlimited:?}"
         );
+    }
+
+    #[test]
+    fn interrupted_session_resumes_regardless_of_age() {
+        let (store, _tmp) = tmp_store();
+        store
+            .ensure_session("tg-old", "Old", "/tmp", "m")
+            .unwrap();
+        store
+            .append_message("tg-old", "user", "pendiente", "", &[], None, None, &[], None, ChannelKind::Telegram)
+            .unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE sessions SET updated_at = '2020-01-01T00:00:00+00:00' WHERE id = 'tg-old'",
+                [],
+            )
+            .unwrap();
+        }
+        let found = store.list_interrupted_sessions(0).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].session_id, "tg-old");
     }
 
     #[test]
@@ -1595,7 +1614,7 @@ mod tests {
         store
             .append_message("s1", "user", "haz la tarea", "", &[], None, None, &[], None, ChannelKind::Telegram)
             .unwrap();
-        let found = store.list_interrupted_sessions(24, 3).unwrap();
+        let found = store.list_interrupted_sessions(3).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].session_id, "s1");
         assert_eq!(found[0].last_role, "user");
@@ -1611,7 +1630,7 @@ mod tests {
         store
             .append_message("s1", "assistant", "listo", "", &[], None, None, &[], None, ChannelKind::Telegram)
             .unwrap();
-        assert!(store.list_interrupted_sessions(24, 3).unwrap().is_empty());
+        assert!(store.list_interrupted_sessions(3).unwrap().is_empty());
     }
 
     #[test]
@@ -1628,7 +1647,7 @@ mod tests {
         store
             .append_message("s1", "assistant", "", "", &calls, None, None, &[], None, ChannelKind::Telegram)
             .unwrap();
-        let found = store.list_interrupted_sessions(24, 3).unwrap();
+        let found = store.list_interrupted_sessions(3).unwrap();
         assert_eq!(found.len(), 1);
         assert!(found[0].reason.contains("tool calls sin ejecutar"));
     }
@@ -1652,13 +1671,13 @@ mod tests {
             )
             .unwrap();
         // Terminal assistant reply wins: a dirty checklist alone is not interrupted work.
-        assert!(store.list_interrupted_sessions(24, 3).unwrap().is_empty());
+        assert!(store.list_interrupted_sessions(3).unwrap().is_empty());
 
         // But it does enrich the prompt when the turn was actually cut.
         store
             .append_message("s1", "user", "sigue", "", &[], None, None, &[], None, ChannelKind::Telegram)
             .unwrap();
-        let found = store.list_interrupted_sessions(24, 3).unwrap();
+        let found = store.list_interrupted_sessions(3).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].pending_steps.len(), 1);
         assert_eq!(found[0].pending_steps[0].title, "desplegar");
@@ -1674,16 +1693,16 @@ mod tests {
         assert_eq!(store.bump_resume_attempts("s1").unwrap(), 1);
         assert_eq!(store.bump_resume_attempts("s1").unwrap(), 2);
         assert_eq!(store.bump_resume_attempts("s1").unwrap(), 3);
-        assert!(store.list_interrupted_sessions(24, 3).unwrap().is_empty());
+        assert!(store.list_interrupted_sessions(3).unwrap().is_empty());
         store.reset_resume_attempts("s1").unwrap();
-        assert_eq!(store.list_interrupted_sessions(24, 3).unwrap().len(), 1);
+        assert_eq!(store.list_interrupted_sessions(3).unwrap().len(), 1);
     }
 
     #[test]
     fn empty_sessions_are_skipped() {
         let (store, _tmp) = tmp_store();
         store.ensure_session("empty", "Empty", "/tmp", "m").unwrap();
-        assert!(store.list_interrupted_sessions(24, 3).unwrap().is_empty());
+        assert!(store.list_interrupted_sessions(3).unwrap().is_empty());
     }
 
     #[test]
@@ -1711,7 +1730,7 @@ mod tests {
         assert_eq!(store.last_user_channel("s1").unwrap(), Some(ChannelKind::Telegram));
 
         store.mark_turn_in_progress("s1", true).unwrap();
-        let found = store.list_interrupted_sessions(24, 3).unwrap();
+        let found = store.list_interrupted_sessions(3).unwrap();
         assert_eq!(found.len(), 1);
         store.mark_turn_in_progress("s1", false).unwrap();
 
@@ -1719,14 +1738,14 @@ mod tests {
         // while interactive TUI sessions (ChannelKind::Tui) must auto-resume when interrupted.
         store.ensure_session("cli-1209-abcd", "CLI shot", "/tmp", "m").unwrap();
         store.mark_turn_in_progress("cli-1209-abcd", true).unwrap();
-        assert_eq!(store.list_interrupted_sessions(24, 3).unwrap().len(), 1);
+        assert_eq!(store.list_interrupted_sessions(3).unwrap().len(), 1);
 
         store.ensure_session("cli-1209-oneshot", "CLI prompt", "/tmp", "m").unwrap();
         store
             .append_message("cli-1209-oneshot", "user", "ping", "", &[], None, None, &[], None, ChannelKind::Cli)
             .unwrap();
         store.mark_turn_in_progress("cli-1209-oneshot", true).unwrap();
-        assert_eq!(store.list_interrupted_sessions(24, 3).unwrap().len(), 1);
+        assert_eq!(store.list_interrupted_sessions(3).unwrap().len(), 1);
 
         store.ensure_session("cli-1217-tui", "Interactive TUI", "/tmp", "m").unwrap();
         store
@@ -1736,7 +1755,7 @@ mod tests {
             .append_message("cli-1217-tui", "assistant", "", "", &calls[..1], None, None, &[], None, ChannelKind::Tui)
             .unwrap();
         store.mark_turn_in_progress("cli-1217-tui", true).unwrap();
-        let tui_found = store.list_interrupted_sessions(24, 3).unwrap();
+        let tui_found = store.list_interrupted_sessions(3).unwrap();
         assert_eq!(tui_found.len(), 2);
         assert!(tui_found.iter().any(|s| s.session_id == "cli-1217-tui"));
         assert_eq!(store.last_user_channel("cli-1217-tui").unwrap(), Some(ChannelKind::Tui));
